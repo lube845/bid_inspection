@@ -29,6 +29,9 @@ class AnalysisTask(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     analysis_config: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     tender_file_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     company_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # 任务完成时的项目输入快照（公司/文件集合、页数/字数、算法版本），
+    # 之后任何增删文件或重新解析都通过它判断结果是否过期。
+    input_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     algorithm_version: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     progress: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     # 本次任务使用的模板库片段（id 列表 + 捕获时间）。单独存列而不是塞进
@@ -99,6 +102,10 @@ class ComparisonPair(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     company_a_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     company_b_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    # 文本组合级指标：加权相似度 = Σ(similarity × effective_chars) / Σ effective_chars
+    weighted_similarity: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    max_similarity: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    matched_chars: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     text_risk: Mapped[str] = mapped_column(String(16), nullable=False, default=RiskLevel.NONE.value)
     personnel_risk: Mapped[str] = mapped_column(String(16), nullable=False, default=RiskLevel.NONE.value)
     price_risk: Mapped[str] = mapped_column(String(16), nullable=False, default=RiskLevel.NONE.value)

@@ -16,7 +16,7 @@ from app.models import (
     User,
 )
 from app.models.enums import EvidenceType, ReviewStatus, RiskLevel, TaskStatus
-from app.services import audit, evidence_context
+from app.services import audit, evidence_context, staleness
 
 try:
     from zoneinfo import ZoneInfo
@@ -208,6 +208,8 @@ def overview(db: Session, project: Project, task_id: str | None = None) -> dict:
     if task is None:
         return {
             "task": None,
+            "is_stale": False,
+            "stale_reasons": [],
             "stats": {
                 "participant_count": 0,
                 "pair_count": 0,
@@ -263,6 +265,9 @@ def overview(db: Session, project: Project, task_id: str | None = None) -> dict:
             "company_b_id": pair.company_b_id,
             "company_a": names.get(pair.company_a_id, pair.company_a_id),
             "company_b": names.get(pair.company_b_id, pair.company_b_id),
+            "weighted_similarity": pair.weighted_similarity,
+            "max_similarity": pair.max_similarity,
+            "matched_chars": pair.matched_chars,
             "text_risk": pair.text_risk,
             "personnel_risk": pair.personnel_risk,
             "price_risk": pair.price_risk,
@@ -334,7 +339,10 @@ def overview(db: Session, project: Project, task_id: str | None = None) -> dict:
             }
         )
 
+    stale_reasons = staleness.stale_reasons(db, task)
     return {
+        "is_stale": bool(stale_reasons),
+        "stale_reasons": stale_reasons,
         "task": {
             "id": task.id,
             "task_no": task.task_no,
@@ -343,6 +351,8 @@ def overview(db: Session, project: Project, task_id: str | None = None) -> dict:
             "finished_at": task.finished_at,
             "dimensions": task.analysis_config.get("dimensions", []),
             "algorithm_version": task.algorithm_version,
+            "is_stale": bool(stale_reasons),
+            "stale_reasons": stale_reasons,
         },
         "stats": {
             "participant_count": len(names),
@@ -354,10 +364,14 @@ def overview(db: Session, project: Project, task_id: str | None = None) -> dict:
                 for e in text_evidences
                 if not e.evidence_data.get("excluded_by_tender")
                 and not e.evidence_data.get("excluded_by_template")
+                and not e.evidence_data.get("low_information")
                 and not e.evidence_data.get("cover_only")
             ),
             "template_text_count": sum(
-                1 for e in text_evidences if e.evidence_data.get("excluded_by_template")
+                1
+                for e in text_evidences
+                if e.evidence_data.get("excluded_by_template")
+                or e.evidence_data.get("low_information")
             ),
             "cover_text_count": sum(
                 1 for e in text_evidences if e.evidence_data.get("cover_only")
@@ -436,6 +450,8 @@ def task_history(db: Session, project_id: str) -> list[dict]:
             "finished_at": t.finished_at,
             "algorithm_version": t.algorithm_version,
             "company_count": len((t.company_snapshot or {}).get("companies", [])),
+            "is_stale": bool(staleness.stale_reasons(db, t)),
+            "stale_reasons": staleness.stale_reasons(db, t),
         }
         for t in tasks
     ]
@@ -693,7 +709,10 @@ def pair_detail(db: Session, pair: ComparisonPair) -> dict:
         1 for e in text_evidences if (e.evidence_data or {}).get("excluded_by_tender")
     )
     templated = sum(
-        1 for e in text_evidences if (e.evidence_data or {}).get("excluded_by_template")
+        1
+        for e in text_evidences
+        if (e.evidence_data or {}).get("excluded_by_template")
+        or (e.evidence_data or {}).get("low_information")
     )
     return {
         "pair": {
@@ -704,6 +723,9 @@ def pair_detail(db: Session, pair: ComparisonPair) -> dict:
             "company_b_id": pair.company_b_id,
             "company_a": names.get(pair.company_a_id, pair.company_a_id),
             "company_b": names.get(pair.company_b_id, pair.company_b_id),
+            "weighted_similarity": pair.weighted_similarity,
+            "max_similarity": pair.max_similarity,
+            "matched_chars": pair.matched_chars,
             "text_risk": pair.text_risk,
             "personnel_risk": pair.personnel_risk,
             "price_risk": pair.price_risk,
@@ -727,9 +749,19 @@ def pair_detail(db: Session, pair: ComparisonPair) -> dict:
                 "identified": len(text_evidences),
                 "excluded_by_tender": excluded,
                 "excluded_by_template": templated,
-                "effective": len(text_evidences) - excluded - templated,
+                # 直接按三类排除都未命中计数，避免同一证据同时命中两类时被减两次
+                "effective": sum(
+                    1
+                    for e in text_evidences
+                    if not (e.evidence_data or {}).get("excluded_by_tender")
+                    and not (e.evidence_data or {}).get("excluded_by_template")
+                    and not (e.evidence_data or {}).get("low_information")
+                    and not (e.evidence_data or {}).get("cover_only")
+                ),
             }
         },
+        "is_stale": bool(staleness.stale_reasons(db, task)),
+        "stale_reasons": staleness.stale_reasons(db, task),
         "evidences": _with_group_positions([_evidence_summary(e) for e in evidences]),
     }
 
@@ -807,8 +839,12 @@ def pair_evidences(
         )
         items.append(summary)
     _with_group_positions(items)
+    task = db.get(AnalysisTask, pair.analysis_task_id)
+    stale_reasons = staleness.stale_reasons(db, task)
     return {
         "pair_id": pair.id,
+        "is_stale": bool(stale_reasons),
+        "stale_reasons": stale_reasons,
         "items": items,
         "total": total,
         "page": page,
@@ -877,7 +913,14 @@ def _evidence_summary(evidence: ComparisonEvidence) -> dict:
         # 同一组候选文本块可能命中多处相似片段，用候选标识分组展示
         "group_key": _group_key(data),
         "matched_chars": data.get("matched_chars"),
+        # v5 文本证据：局部一致度 + 分块相似度；单条证据不再展示风险等级
         "similarity_percent": data.get("similarity_percent"),
+        "local_ratio": data.get("local_ratio"),
+        "local_similarity_percent": data.get("local_similarity_percent"),
+        "chunk_similarity": data.get("chunk_similarity"),
+        "effective_chars": data.get("effective_chars"),
+        "public_ratio": data.get("public_ratio") or data.get("exclusion_ratio") or 0,
+        "low_information": bool(data.get("low_information")),
         "match_interval_count": data.get("match_interval_count"),
         # 线索（聚类）：同一段落的跨页/跨块命中合成一条，审核按线索进行
         "cluster_id": evidence.cluster_id,
@@ -1300,9 +1343,41 @@ def export_excel(
     task_id: str | None = None,
     pair_id: str | None = None,
 ) -> tuple[bytes, str]:
+    import re
+
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
-    from openpyxl.utils import get_column_letter
+    from openpyxl.utils import get_column_letter, quote_sheetname
+    from openpyxl.worksheet.hyperlink import Hyperlink
+
+    # Excel 单元格/工作表名限制。PDF/Word 提取的原文可能包含 XML 不接受的控制字符，
+    # 不清理会让整个导出以 500 失败。
+    cell_max = 32000
+    sheet_name_max = 31
+    illegal = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
+    bad_sheet = re.compile(r"[:\\/?*\[\]']")
+
+    def clip(value):
+        if not isinstance(value, str):
+            return value
+        clean = illegal.sub("", value)
+        return clean if len(clean) <= cell_max else clean[:cell_max] + "…（原文过长，已截断）"
+
+    def page_label(start, end):
+        if not start:
+            return "页码未知"
+        return f"第 {start}–{end} 页" if end and end != start else f"第 {start} 页"
+
+    def text_note(data: dict) -> str:
+        if data.get("excluded_by_tender"):
+            return "招标文件公共内容，不计入相似度"
+        if data.get("excluded_by_template"):
+            return "模板化重复文本，不计入相似度"
+        if data.get("low_information"):
+            return "模板化重复文本，不计入相似度"
+        if float(data.get("public_ratio") or 0) > 0:
+            return f"其中 {float(data.get('public_ratio') or 0):.0%} 出自招标文件，已按比例扣减"
+        return ""
 
     target_pair = None
     if pair_id:
@@ -1314,6 +1389,12 @@ def export_excel(
     task = get_task(db, project.id, task_id, finished_only=True)
     if task is None:
         raise ValueError("项目还没有可导出的分析结果")
+    # 过期结果可以只读查看，但不允许作为正式材料导出
+    stale_reasons = staleness.stale_reasons(db, task)
+    if stale_reasons:
+        raise ValueError(
+            "本次比对结果已过期，请重新比对后再导出（" + "；".join(stale_reasons) + "）"
+        )
 
     names = _snapshot_names(task)
     pairs = list(
@@ -1351,6 +1432,34 @@ def export_excel(
     for evidence in evidences:
         if evidence.comparison_pair_id:
             counts[evidence.comparison_pair_id][evidence.evidence_type] += 1
+
+    used_sheet_names = {
+        "投标人比对概览",
+        "文本雷同汇总表",
+        "人员姓名重复表",
+        "报价汇总表",
+        "价格异常分析表",
+        "逐项单价对比表",
+        "文件取证表",
+        "审核记录表",
+    }
+
+    def pair_sheet_name(pair: ComparisonPair) -> str:
+        base = illegal.sub(
+            "",
+            f"{names.get(pair.company_a_id, '')} × {names.get(pair.company_b_id, '')} 文本明细",
+        )
+        base = bad_sheet.sub("_", base).strip("'").strip() or "组合文本明细"
+        candidate = base[:sheet_name_max]
+        suffix = 2
+        while candidate.casefold() in {name.casefold() for name in used_sheet_names}:
+            tail = f" ({suffix})"
+            candidate = base[: sheet_name_max - len(tail)] + tail
+            suffix += 1
+        used_sheet_names.add(candidate)
+        return candidate
+
+    pair_sheets = {pair.id: pair_sheet_name(pair) for pair in pairs}
 
     # 全系统统一的证据编号：报告里的编号必须能直接在详情弹窗查到同一条证据
     codes = evidence_codes(db, evidences)
@@ -1452,6 +1561,9 @@ def export_excel(
                 index,
                 names.get(pair.company_a_id, ""),
                 names.get(pair.company_b_id, ""),
+                pair.weighted_similarity,
+                pair.max_similarity,
+                pair.matched_chars,
                 counts[pair.id][EvidenceType.TEXT.value],
                 counts[pair.id][EvidenceType.PERSONNEL.value],
                 price_count,
@@ -1471,6 +1583,9 @@ def export_excel(
             "序号",
             "企业A",
             "企业B",
+            "加权相似度",
+            "最高相似度",
+            "相似字符",
             "文本证据数",
             "人员重复数",
             "价格异常规则数",
@@ -1484,8 +1599,25 @@ def export_excel(
             "状态",
         ],
         overview_rows,
-        [8, 26, 26, 12, 12, 16, 12, 14, 10, 10, 10, 10, 12, 10],
+        [8, 26, 26, 12, 12, 12, 12, 12, 16, 12, 14, 10, 10, 10, 10, 12, 10],
     )
+    link_font = Font(color="0563C1", underline="single", bold=True)
+    for row_index, pair in enumerate(pairs, start=2):
+        ws.cell(row=row_index, column=4).number_format = "0.0%"
+        ws.cell(row=row_index, column=5).number_format = "0.0%"
+        # 公司名跳转到该组合的文本明细表。必须用 location（工作簿内部链接），
+        # 不能用 "#Sheet!A1" 的 target，否则会被写成外部链接。
+        sheet_name = pair_sheets[pair.id]
+        for column in (2, 3):
+            cell = ws.cell(row=row_index, column=column)
+            cell.hyperlink = Hyperlink(
+                ref=cell.coordinate, location=f"{quote_sheetname(sheet_name)}!A1"
+            )
+            cell.font = link_font
+    if pairs:
+        hint = ws.cell(row=len(pairs) + 3, column=1)
+        hint.value = "提示：点击「企业A / 企业B」可跳转到该组合的文本比对明细表"
+        hint.font = Font(color="666666", size=10)
 
     # 2. 文本雷同汇总表
     ws = wb.create_sheet("文本雷同汇总表")
@@ -1506,9 +1638,12 @@ def export_excel(
                 source_b.get("file_name", ""),
                 source_b.get("printed_page_number") or source_b.get("page_index", ""),
                 data.get("matched_chars", 0),
-                data.get("similarity_percent", 0),
+                data.get("local_similarity_percent", data.get("similarity_percent", 0)),
+                data.get("chunk_similarity", 0) * 100,
+                data.get("matched_chars", 0),
+                data.get("effective_chars", 0),
                 "是" if data.get("excluded_by_tender") else "否",
-                "是" if data.get("excluded_by_template") else "否",
+                "是" if data.get("excluded_by_template") or data.get("low_information") else "否",
                 REVIEW_LABELS.get(evidence.review_status, evidence.review_status),
                 reviewer_summary(evidence),
                 reviewed_at(evidence),
@@ -1528,7 +1663,10 @@ def export_excel(
             "企业B文件",
             "企业B页码",
             "雷同字数",
-            "相似指标(%)",
+            "局部一致度(%)",
+            "分块相似度(%)",
+            "相似字符",
+            "有效字数",
             "公共内容排除",
             "共同模板",
             "审核状态",
@@ -1537,7 +1675,7 @@ def export_excel(
             "审核说明",
         ],
         text_rows,
-        [8, 26, 60, 22, 20, 10, 22, 20, 10, 10, 12, 14, 12, 16, 16, 18, 40],
+        [8, 26, 60, 22, 20, 10, 22, 20, 10, 10, 14, 14, 10, 10, 12, 12, 16, 16, 18, 40],
     )
 
     # 3. 人员姓名重复表
@@ -1861,6 +1999,99 @@ def export_excel(
             review_rows,
             [8, 26, 14, 60, 16, 16, 16, 50, 20],
         )
+
+    # 7. 每个企业组合一张文本比对明细表：顶部组合指标 + 逐条证据原文。
+    #    概览里的企业名通过工作簿内部超链接跳到这里。
+    warn_fill = PatternFill("solid", fgColor="FFF2CC")
+    for pair in pairs:
+        detail_ws = wb.create_sheet(pair_sheets[pair.id])
+        title = (
+            f"{names.get(pair.company_a_id, '')} × "
+            f"{names.get(pair.company_b_id, '')}"
+        )
+        detail_ws["A1"] = illegal.sub("", title)
+        detail_ws["A1"].font = Font(bold=True, size=14)
+        detail_ws.merge_cells("A1:M1")
+        detail_ws["A2"] = (
+            f"加权相似度 {pair.weighted_similarity:.1%} · "
+            f"最高相似度 {pair.max_similarity:.1%} · "
+            f"相似字符 {pair.matched_chars} · "
+            f"文本风险 {RISK_LABELS.get(pair.text_risk, pair.text_risk)}"
+        )
+        detail_ws["A2"].font = Font(color="666666", size=10)
+        detail_ws.merge_cells("A2:M2")
+
+        detail_headers = [
+            "序号",
+            "A方文件",
+            "A方页码",
+            "B方文件",
+            "B方页码",
+            "局部一致度",
+            "分块相似度",
+            "相似字符",
+            "有效字数",
+            "备注",
+            "审核状态",
+            "A方原文",
+            "B方原文",
+        ]
+        header_row = 4
+        for column, value in enumerate(detail_headers, start=1):
+            cell = detail_ws.cell(row=header_row, column=column, value=value)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+        pair_texts = [
+            evidence
+            for evidence in evidences
+            if evidence.evidence_type == EvidenceType.TEXT.value
+            and evidence.comparison_pair_id == pair.id
+        ]
+        pair_texts.sort(key=lambda e: (e.evidence_data or {}).get("matched_chars", 0), reverse=True)
+        for index, evidence in enumerate(pair_texts, start=1):
+            data = evidence.evidence_data or {}
+            source_a = evidence.source_a or {}
+            source_b = evidence.source_b or {}
+            row = header_row + index
+            values = [
+                index,
+                source_a.get("file_name", ""),
+                page_label(
+                    source_a.get("page_start") or source_a.get("page_index"),
+                    source_a.get("page_end") or source_a.get("page_index"),
+                ),
+                source_b.get("file_name", ""),
+                page_label(
+                    source_b.get("page_start") or source_b.get("page_index"),
+                    source_b.get("page_end") or source_b.get("page_index"),
+                ),
+                float(data.get("local_ratio") or data.get("similarity") or 0),
+                float(data.get("chunk_similarity") or 0),
+                int(data.get("matched_chars") or 0),
+                int(data.get("effective_chars") or 0),
+                text_note(data),
+                REVIEW_LABELS.get(evidence.review_status, evidence.review_status),
+                data.get("matched_text") or source_a.get("snippet") or "",
+                data.get("matched_text_b") or source_b.get("snippet") or "",
+            ]
+            for column, value in enumerate(values, start=1):
+                cell = detail_ws.cell(row=row, column=column, value=clip(safe_cell(value)))
+                cell.alignment = wrap
+            detail_ws.cell(row=row, column=6).number_format = "0.0%"
+            detail_ws.cell(row=row, column=7).number_format = "0.0%"
+            if data.get("excluded_by_tender") or data.get("excluded_by_template") or data.get("low_information"):
+                for column in range(1, len(detail_headers) + 1):
+                    detail_ws.cell(row=row, column=column).fill = warn_fill
+            detail_ws.row_dimensions[row].height = 90
+        widths = [6, 24, 12, 24, 12, 11, 11, 10, 10, 26, 12, 56, 56]
+        for column, width in enumerate(widths, start=1):
+            detail_ws.column_dimensions[get_column_letter(column)].width = width
+        if pair_texts:
+            detail_ws.auto_filter.ref = (
+                f"A{header_row}:M{header_row + len(pair_texts)}"
+            )
+            detail_ws.freeze_panes = f"A{header_row + 1}"
 
     stream = BytesIO()
     wb.save(stream)
