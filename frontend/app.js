@@ -139,7 +139,10 @@ function uploadWithProgress(path, files, onProgress) {
         reject(new Error("登录已过期，请重新登录"));
       } else {
         const detail = data && (typeof data.detail === "string" ? data.detail : data.detail ? JSON.stringify(data.detail) : "");
-        reject(new Error(detail || `上传失败 (${xhr.status})`));
+        const error = new Error(detail || `上传失败 (${xhr.status})`);
+        error.status = xhr.status;
+        error.rejected = data?.rejected || [];
+        reject(error);
       }
     });
     xhr.addEventListener("error", () => reject(new Error("网络异常，上传失败，请重试")));
@@ -220,6 +223,23 @@ function pill(value, label) {
 }
 function riskPill(value) {
   return `<span class="pill ${esc(value || "none")}">${RISK[value] || "无"}</span>`;
+}
+/* v5 文本证据：单条证据不再定级，展示局部一致度与分块相似度 */
+function textEvidenceMetric(item) {
+  const local = item.local_similarity_percent != null
+    ? num(item.local_similarity_percent)
+    : num(item.local_ratio) * 100;
+  const chunk = num(item.chunk_similarity) * 100;
+  return `局部一致度 ${local.toFixed(1)}% · 分块相似度 ${chunk.toFixed(1)}%`;
+}
+function textEvidenceFlags(item) {
+  const flags = [];
+  if (item.excluded_by_tender) flags.push(`<div class="flag tender">招标文件公共内容，不计入相似度</div>`);
+  else if (num(item.public_ratio) > 0) flags.push(`<div class="flag tender">其中 ${(num(item.public_ratio) * 100).toFixed(0)}% 出自招标文件，已按比例扣减</div>`);
+  if (item.excluded_by_template || item.low_information) {
+    flags.push(`<div class="flag tender">模板化重复文本，不计入相似度</div>`);
+  }
+  return flags.join("");
 }
 function filePill(value) {
   return `<span class="pill ${esc(value)}">${FILE_STATUS[value] || value}</span>`;
@@ -1136,11 +1156,47 @@ async function renderOverview(container, project) {
 
 /* ---------- 上传弹窗 ---------- */
 /* 只列出**真正能解析**的格式：DOC 与旧版二进制 WPS 解析必失败，
-   不再接受上传，否则用户要经历「上传成功 → 解析失败」才知道不支持。 */
-const UPLOAD_ACCEPT = ".pdf,.docx,.txt,.md,.wps";
-const UPLOAD_EXTENSIONS = UPLOAD_ACCEPT.split(",");
+   不再接受上传，否则用户要经历「上传成功 → 解析失败」才知道不支持。
+   压缩包由服务端安全展开成独立文档。 */
+const UPLOAD_EXTENSIONS = [".pdf", ".docx", ".txt", ".md", ".wps"];
+const UPLOAD_ARCHIVE_EXTENSIONS = [".zip", ".7z"];
+const UPLOAD_ACCEPT = [...UPLOAD_EXTENSIONS, ...UPLOAD_ARCHIVE_EXTENSIONS].join(",");
 const UPLOAD_UNSUPPORTED_HINT = "不支持旧版 DOC 文件，请先在 Word / WPS 中另存为 DOCX 或 PDF 后上传";
-const UPLOAD_MAX_BYTES = 500 * 1024 * 1024;
+const MB = 1024 * 1024;
+/* 上限从 /upload-config 读取；加载失败时退回服务端部署默认值 */
+let uploadConfig = {
+  max_file_mb: 500,
+  max_archive_mb: 500,
+  max_batch_mb: 500,
+  max_archive_entries: 500,
+  allowed_extensions: ["pdf", "docx", "txt", "md", "wps"],
+  archive_extensions: ["zip", "7z"],
+};
+let uploadConfigPromise = null;
+function loadUploadConfig() {
+  if (!uploadConfigPromise) {
+    uploadConfigPromise = api("/upload-config")
+      .then((config) => {
+        if (config) uploadConfig = { ...uploadConfig, ...config };
+        return uploadConfig;
+      })
+      .catch(() => uploadConfig);
+  }
+  return uploadConfigPromise;
+}
+
+/* 上传失败条目弹窗：压缩包内不合规的条目、部分成功跳过项都列清楚 */
+function showUploadSkipped(rejected) {
+  if (!rejected || !rejected.length) return;
+  openModal({
+    title: `有 ${rejected.length} 个文件被跳过`,
+    body: `<div class="warn-box small" style="margin-bottom:10px">合规文件已入库，以下条目未保存：</div>
+      <div class="table-scroll"><table><thead><tr><th>文件</th><th>原因</th></tr></thead><tbody>
+      ${rejected.map((item) => `<tr><td>${esc(item.file_name)}</td><td class="small">${esc(item.reason)}</td></tr>`).join("")}
+      </tbody></table></div>`,
+    footer: `<button type="button" class="btn primary" data-close>知道了</button>`,
+  });
+}
 
 /* 统一的文件上传弹窗：点击打开本地文件选择，或拖入文件批量上传 */
 function openUploadModal({ title, hint = "", endpoint, onDone }) {
@@ -1151,7 +1207,7 @@ function openUploadModal({ title, hint = "", endpoint, onDone }) {
         aria-label="点击选择文件，或将文件拖放到此处批量上传">
         <div class="upload-dropzone-icon">${icon("upload")}</div>
         <div class="upload-dropzone-title">点击选择文件，或将文件拖放到此处</div>
-        <div class="small muted">支持 PDF / DOCX / TXT / MD / WPS，可批量上传，单个文件不超过 500MB；旧版 DOC 请先另存为 DOCX 或 PDF</div>
+        <div class="small muted" id="upload-limit-hint">支持 PDF / DOCX / TXT / MD / WPS，以及 ZIP / 7Z 压缩包（服务端自动安全展开）；可批量上传</div>
         ${hint ? `<div class="small muted" style="margin-top:6px">${esc(hint)}</div>` : ""}
       </div>
       <input type="file" id="upload-modal-input" multiple accept="${UPLOAD_ACCEPT}" hidden />
@@ -1199,8 +1255,10 @@ function openUploadModal({ title, hint = "", endpoint, onDone }) {
     files.forEach((file) => {
       const ext = `.${file.name.split(".").pop() || ""}`.toLowerCase();
       if (ext === ".doc") { legacyDoc += 1; return; }
-      if (!UPLOAD_EXTENSIONS.includes(ext)) { unsupported += 1; return; }
-      if (file.size > UPLOAD_MAX_BYTES) { oversized += 1; return; }
+      const isArchive = UPLOAD_ARCHIVE_EXTENSIONS.includes(ext);
+      if (!isArchive && !UPLOAD_EXTENSIONS.includes(ext)) { unsupported += 1; return; }
+      const limitMb = isArchive ? num(uploadConfig.max_archive_mb, 500) : num(uploadConfig.max_file_mb, 500);
+      if (file.size > limitMb * MB) { oversized += 1; return; }
       const key = `${file.name}:${file.size}:${file.lastModified}`;
       if (selected.some((item) => `${item.name}:${item.size}:${item.lastModified}` === key)) return;
       selected.push(file);
@@ -1208,8 +1266,16 @@ function openUploadModal({ title, hint = "", endpoint, onDone }) {
     renderSelected();
     if (unsupported) toast(`已跳过 ${unsupported} 个不支持的文件格式`, "error");
     if (legacyDoc) toast(`已跳过 ${legacyDoc} 个旧版 DOC 文件：${UPLOAD_UNSUPPORTED_HINT}`, "error");
-    if (oversized) toast(`已跳过 ${oversized} 个超过 500MB 的文件`, "error");
+    if (oversized) toast(`已跳过 ${oversized} 个超过大小上限的文件`, "error");
   };
+
+  loadUploadConfig().then((config) => {
+    const hintEl = $("#upload-limit-hint", modal.root);
+    if (hintEl) {
+      hintEl.textContent = `支持 PDF / DOCX / TXT / MD / WPS，以及 ZIP / 7Z 压缩包（服务端自动安全展开）；`
+        + `单个文档不超过 ${num(config.max_file_mb, 500)}MB，压缩包不超过 ${num(config.max_archive_mb, 500)}MB`;
+    }
+  });
 
   dropzone.addEventListener("click", () => input.click());
   dropzone.addEventListener("keydown", (event) => {
@@ -1248,24 +1314,83 @@ function openUploadModal({ title, hint = "", endpoint, onDone }) {
       }
       status.textContent = text;
     });
+    const config = await loadUploadConfig();
+    const maxBatchBytes = Math.max(1, num(config.max_batch_mb, 500)) * MB;
+    /* 按批次上限拆包：单个大压缩包允许独占一批，保证它总能传上去 */
+    const batches = [];
+    let current = [];
+    let currentBytes = 0;
+    selected.forEach((file) => {
+      if (current.length && currentBytes + file.size > maxBatchBytes) {
+        batches.push(current);
+        current = [];
+        currentBytes = 0;
+      }
+      current.push(file);
+      currentBytes += file.size;
+    });
+    if (current.length) batches.push(current);
+
+    const merged = { items: [], rejected: [], archives: [] };
+    let finishedBytes = 0;
+    const totalBytes = selected.reduce((sum, file) => sum + file.size, 0) || 1;
+    const updateProgress = (ratio) => {
+      const percent = Math.min(99, Math.round(((finishedBytes / totalBytes) + (ratio * (batches[batchIndex]?.reduce((s, f) => s + f.size, 0) || 0)) / totalBytes) * 100));
+      progressFill.style.width = `${percent}%`;
+      progressFill.parentElement?.setAttribute("aria-valuenow", String(percent));
+      progressText.textContent = `正在上传 ${finishedBytes === 0 ? "" : `（已完成 ${Math.round(finishedBytes / totalBytes * 100)}%）`}`;
+    };
+    let batchIndex = 0;
+
+    /* 请求体超限（413 / nginx 拒绝）时二分重试，避免整批文件一起失败 */
+    const sendBatch = async (files) => {
+      try {
+        return await uploadWithProgress(endpoint, files, updateProgress);
+      } catch (error) {
+        const tooLarge = error.status === 413 || /超过|过大|too large|request entity/i.test(error.message || "");
+        if (tooLarge && files.length > 1) {
+          const middle = Math.ceil(files.length / 2);
+          const left = await sendBatch(files.slice(0, middle));
+          const right = await sendBatch(files.slice(middle));
+          return {
+            items: [...(left.items || []), ...(right.items || [])],
+            rejected: [...(left.rejected || []), ...(right.rejected || [])],
+            archives: [...(left.archives || []), ...(right.archives || [])],
+          };
+        }
+        throw error;
+      }
+    };
+
     progressBox.hidden = false;
     setStatus("上传中…");
     try {
-      const result = await uploadWithProgress(endpoint, selected, (ratio) => {
-        const percent = Math.round(ratio * 100);
-        progressFill.style.width = `${percent}%`;
-        progressFill.parentElement?.setAttribute("aria-valuenow", String(percent));
-        progressText.textContent = `正在上传 ${selected.length} 个文件 · ${percent}%`;
-      });
+      for (const batch of batches) {
+        const result = await sendBatch(batch);
+        merged.items.push(...(result.items || []));
+        merged.rejected.push(...(result.rejected || []));
+        merged.archives.push(...(result.archives || []));
+        finishedBytes += batch.reduce((sum, file) => sum + file.size, 0);
+        batchIndex += 1;
+        updateProgress(0);
+      }
+      progressFill.style.width = "100%";
+      progressFill.parentElement?.setAttribute("aria-valuenow", "100");
       setStatus("已完成");
-      progressText.textContent = `已完成：${result?.message || `已上传 ${selected.length} 份文件`}`;
-      toast(result.message, "success");
+      const extracted = merged.archives.reduce((sum, item) => sum + num(item.extracted), 0);
+      const message = `已上传 ${merged.items.length} 份文件`
+        + (extracted ? `（压缩包展开 ${extracted} 份）` : "")
+        + (merged.rejected.length ? `，跳过 ${merged.rejected.length} 个条目` : "");
+      progressText.textContent = `已完成：${message}`;
+      toast(message, "success");
       modal.close();
+      if (merged.rejected.length) showUploadSkipped(merged.rejected);
       if (onDone) onDone();
     } catch (error) {
       setStatus("失败");
       progressText.textContent = `上传失败：${error.message}`;
       toast(error.message, "error");
+      if (error.rejected?.length) showUploadSkipped(error.rejected);
     }
   }, "上传中…"));
 }
@@ -1795,6 +1920,7 @@ async function openPagesModal(fileId, fileName) {
 async function renderCompare(container, project, options = {}) {
   const overview = await api(`/projects/${project.id}/results/overview`);
   const pairs = overview.pairs || [];
+  const staleReasons = overview.stale_reasons || [];
 
   const companyMap = new Map();
   pairs.forEach((pair) => {
@@ -1816,9 +1942,13 @@ async function renderCompare(container, project, options = {}) {
         <select id="cmp-company-b" aria-label="选择企业B" ${companies.length ? "" : "disabled"}></select>
         <span id="cmp-risk"></span>
         <span class="spacer"></span>
-        <button class="btn small" id="cmp-export" ${pairs.length ? "" : "disabled"}>${icon("download")}导出本组合 Excel</button>
+        <button class="btn small" id="cmp-export" ${pairs.length && !overview.is_stale ? "" : "disabled"} title="${overview.is_stale ? "结果已过期，需重新比对后才能导出" : ""}">${icon("download")}导出本组合 Excel</button>
       </div>
       <div class="small muted" style="margin-top:8px" id="cmp-hint"></div>
+      ${overview.is_stale ? `<div class="warn-box" style="margin-top:12px" role="alert">
+        <strong>结果已过期，导出已禁用：</strong>${staleReasons.map(esc).join("；")}。
+        <a class="btn small primary" style="margin-left:8px" href="#/projects/${project.id}?tab=task">重新比对</a>
+      </div>` : ""}
     </div>
     <div id="cmp-viewer"></div>`;
 
@@ -1841,6 +1971,9 @@ async function renderCompare(container, project, options = {}) {
     $("#cmp-risk", container).innerHTML = pair ? `综合风险 ${riskPill(pair.overall_risk)}` : "";
     $("#cmp-hint", container).textContent = pair
       ? [
+          `加权相似度 ${(num(pair.weighted_similarity) * 100).toFixed(1)}%`,
+          `最高相似度 ${(num(pair.max_similarity) * 100).toFixed(1)}%`,
+          `相似字符 ${num(pair.matched_chars)}`,
           `文本证据 ${pair.text_count} 条`,
           `人员重复 ${pair.personnel_count} 条`,
           `价格异常 ${pair.price_count} 条`,
@@ -1914,7 +2047,7 @@ async function renderTaskPage(container, project) {
   const taskCards = (tasks.items || []).map((task) => `
     <div class="check-item">
       <div class="grow">
-        <div><strong>任务 #${task.task_no}</strong> ${taskPill(task.status)} <span class="small muted">${task.company_count} 家企业 · ${esc(task.algorithm_version || "")}</span></div>
+        <div><strong>任务 #${task.task_no}</strong> ${taskPill(task.status)}${task.is_stale ? ` <span class="pill warn" title="${esc((task.stale_reasons || []).join("；"))}">结果已过期</span>` : ""} <span class="small muted">${task.company_count} 家企业 · ${esc(task.algorithm_version || "")}</span></div>
         <div class="small muted">创建 ${fmtDate(task.created_at)} · 完成 ${fmtDate(task.finished_at)}</div>
       </div>
       <a class="btn small" href="#/projects/${project.id}?tab=task&task=${task.id}">查看进度</a>
@@ -2007,6 +2140,12 @@ async function renderTaskDetail(container, project, taskId) {
         <button class="btn small primary" id="rerun-stale-quotes">按最新报价重新分析</button>
       </div>
     </div>` : "";
+  const staleTaskReasons = task.stale_reasons || [];
+  const staleTaskHtml = task.is_stale ? `
+    <div class="warn-box" style="margin-top:14px" role="alert">
+      <strong>本次结果已过期：</strong>${staleTaskReasons.map(esc).join("；")}。
+      历史结果可只读查看，但导出已被禁用；请按当前项目资料重新比对。
+    </div>` : "";
   const failedPairs = (task.pairs || []).filter((pair) => pair.status === "failed");
   const failedHtml = failedPairs.length ? `
     <div class="warn-box" style="margin-top:14px">
@@ -2031,6 +2170,7 @@ async function renderTaskDetail(container, project, taskId) {
       ${task.error_message ? `<div class="warn-box">${esc(task.error_message)}</div>` : ""}
       ${staleTenderHtml}
       ${staleHtml}
+      ${staleTaskHtml}
       ${progressRows || `<div class="empty">暂无进度</div>`}
       ${priceCoverageHtml}
       ${failedHtml}
@@ -2142,9 +2282,22 @@ async function renderResults(container, project) {
     ? `未识别 ${priceMissing} 家，可在文件管理补录价格`
     : [num(priceCoverage.manual_count) ? `人工 ${num(priceCoverage.manual_count)} 家` : "", num(priceCoverage.auto_count) ? `识别 ${num(priceCoverage.auto_count)} 家` : ""].filter(Boolean).join(" · ");
   const excludedNote = textCountNote(stats);
+  const staleReasons = data.stale_reasons || [];
+  const staleBanner = data.is_stale ? `
+    <div class="warn-box" style="margin-top:16px" role="alert">
+      <strong>本次比对结果已过期：</strong>${staleReasons.map(esc).join("；")}。
+      结果可只读查看，但已禁用导出；请重新比对后再引用。
+      <div class="row small" style="margin-top:8px">
+        <span class="spacer"></span>
+        <a class="btn small primary" href="#/projects/${project.id}?tab=task">重新比对</a>
+      </div>
+    </div>` : "";
   const pairRows = data.pairs.map((pair) => `
     <tr>
       <td class="cell-main"><a href="#/projects/${project.id}?tab=analysis&pair=${pair.pair_id}">${esc(pair.company_a)} ↔ ${esc(pair.company_b)}</a></td>
+      <td class="num">${(num(pair.weighted_similarity) * 100).toFixed(1)}%</td>
+      <td class="num">${(num(pair.max_similarity) * 100).toFixed(1)}%</td>
+      <td class="num">${num(pair.matched_chars)}</td>
       <td class="num">${pair.text_count}</td><td class="num">${pair.personnel_count}</td><td class="num">${pair.price_count}</td>
       <td class="num">${pair.file_count || 0}</td><td class="num">${pair.metadata_count || 0}</td>
       <td class="col-secondary">${riskPill(pair.text_risk)}</td><td class="col-secondary">${riskPill(pair.personnel_risk)}</td><td class="col-secondary">${riskPill(pair.price_risk)}</td><td class="col-secondary">${riskPill(pair.forensic_risk)}</td>
@@ -2153,7 +2306,7 @@ async function renderResults(container, project) {
     </tr>`).join("");
   const top = data.top_evidences.map((evidence) => `
     <div class="evidence-item">
-      <div class="row"><span class="pill ${esc(evidence.severity)}">${RISK[evidence.severity] || "无"}</span>
+      <div class="row">${evidence.evidence_type === "text" ? "" : `<span class="pill ${esc(evidence.severity)}">${RISK[evidence.severity] || "无"}</span>`}
         <span class="small muted">${TYPE[evidence.evidence_type] || evidence.evidence_type} · ${esc(evidence.companies.join("、"))}</span>
         <span class="spacer"></span><span class="pill">${REVIEW[evidence.review_status] || evidence.review_status}</span></div>
       <div class="summary">${esc(evidence.summary)}</div>
@@ -2176,6 +2329,7 @@ async function renderResults(container, project) {
       ${statCard("价格异常企业", stats.price_abnormal_company_count, "coins", "high", priceCoverage.expected ? `已识别报价 ${num(priceCoverage.recognized)} / ${num(priceCoverage.expected)} 家${priceNote ? ` · ${priceNote}` : ""}` : "")}
     </div>
     ${priceWarning}
+    ${staleBanner}
     ${(data.tasks || []).length > 1 ? `<div class="card" style="margin-top:16px" id="task-diff-card">
       <div class="row" style="justify-content:space-between">
         <div>
@@ -2196,6 +2350,8 @@ async function renderResults(container, project) {
           <a class="matrix-cell" href="#/projects/${project.id}?tab=analysis&pair=${pair.pair_id}" aria-label="查看 ${esc(pair.company_a)} 与 ${esc(pair.company_b)} 的比对证据">
             <div class="pair">${esc(pair.company_a)} ↔ ${esc(pair.company_b)}</div>
             <div class="meta">${[
+              `加权相似度 ${(num(pair.weighted_similarity) * 100).toFixed(1)}%`,
+              `最高 ${(num(pair.max_similarity) * 100).toFixed(1)}%`,
               `文本 ${pair.text_count}`,
               `人员 ${pair.personnel_count}`,
               `价格 ${pair.price_count}`,
@@ -2208,8 +2364,8 @@ async function renderResults(container, project) {
     </div>
     <div class="card">
       <h2>企业组合列表</h2>
-      <table><thead><tr><th>企业组合</th><th class="num">文本证据</th><th class="num">人员重复</th><th class="num">价格异常</th><th class="num">文件指纹</th><th class="num">元数据</th><th class="col-secondary">文本风险</th><th class="col-secondary">人员风险</th><th class="col-secondary">价格风险</th><th class="col-secondary">取证风险</th><th>综合风险</th><th>操作</th></tr></thead>
-        <tbody>${pairRows || `<tr><td colspan="12"><div class="empty">暂无结果</div></td></tr>`}</tbody></table>
+      <table><thead><tr><th>企业组合</th><th class="num">加权相似度</th><th class="num">最高相似度</th><th class="num">相似字符</th><th class="num">文本证据</th><th class="num">人员重复</th><th class="num">价格异常</th><th class="num">文件指纹</th><th class="num">元数据</th><th class="col-secondary">文本风险</th><th class="col-secondary">人员风险</th><th class="col-secondary">价格风险</th><th class="col-secondary">取证风险</th><th>综合风险</th><th>操作</th></tr></thead>
+        <tbody>${pairRows || `<tr><td colspan="15"><div class="empty">暂无结果</div></td></tr>`}</tbody></table>
     </div>
     <div class="card">
       <div class="row" style="justify-content:space-between"><h2 style="margin:0">重点异常证据</h2><span class="small muted">待审核 ${stats.pending_review_count} 条</span></div>
@@ -2473,12 +2629,18 @@ async function renderReport(container, project) {
   const data = await api(`/projects/${project.id}/results/overview`);
   const stats = data.stats || {};
   const task = data.task;
+  const staleReasons = data.stale_reasons || [];
   const priceCoverage = stats.price_coverage || {};
   const priceMissing = priceCoverage.expected > 0 ? Math.max(0, num(priceCoverage.expected) - num(priceCoverage.recognized)) : 0;
   container.innerHTML = `
     <div class="card">
       <h2>分析报告</h2>
-      ${task ? `<div class="info-box">当前报告基于任务 #${task.task_no}（${TASK_STATUS[task.status] || task.status}）生成，算法版本 ${esc(task.algorithm_version)}。报告包含 6～7 个工作表（审核记录表在有审核数据时出现）。</div>` : `<div class="warn-box">项目还没有可导出的分析结果。</div>`}
+      ${task ? `<div class="info-box">当前报告基于任务 #${task.task_no}（${TASK_STATUS[task.status] || task.status}）生成，算法版本 ${esc(task.algorithm_version)}。报告包含多张工作表，并为每个企业组合生成独立的文本比对明细表。</div>` : `<div class="warn-box">项目还没有可导出的分析结果。</div>`}
+      ${data.is_stale ? `<div class="warn-box" style="margin-top:12px" role="alert">
+        <strong>结果已过期，导出已禁用：</strong>${staleReasons.map(esc).join("；")}。
+        请重新比对后再生成正式报告。
+        <a class="btn small primary" style="margin-left:8px" href="#/projects/${project.id}?tab=task">重新比对</a>
+      </div>` : ""}
       ${priceMissing ? `<div class="warn-box" style="margin-top:12px" role="alert"><strong>价格维度未完全覆盖：</strong>${priceMissing} 家企业未识别到投标总报价，报告中价格异常表不包含这些企业。</div>` : ""}
       <div class="grid cols-4">
         ${statCard("参与企业", num(stats.participant_count), "users")}
@@ -2501,7 +2663,7 @@ async function renderReport(container, project) {
         </div>
         <div>
           <h3>导出</h3>
-          <button class="btn primary" id="download-report" ${task ? "" : "disabled"}>${icon("download")}下载 Excel 报告</button>
+          <button class="btn primary" id="download-report" ${task && !data.is_stale ? "" : "disabled"}>${icon("download")}下载 Excel 报告</button>
           <p class="small muted" style="margin-top:10px">报告内容为疑似异常线索，不构成围标串标认定结论；所有证据均保留原始文件、页码和文本位置。</p>
         </div>
       </div>
@@ -2509,10 +2671,11 @@ async function renderReport(container, project) {
     <div class="card">
       <h2>历史分析任务</h2>
       <table><thead><tr><th>任务</th><th>状态</th><th>企业数</th><th>创建时间</th><th>完成时间</th><th class="col-secondary">算法版本</th></tr></thead>
-        <tbody>${(data.tasks || []).map((t) => `<tr><td>#${t.task_no}</td><td>${taskPill(t.status)}</td><td>${t.company_count}</td><td>${fmtDate(t.created_at)}</td><td>${fmtDate(t.finished_at)}</td><td class="mono col-secondary">${esc(t.algorithm_version)}</td></tr>`).join("") || `<tr><td colspan="6"><div class="empty">暂无任务</div></td></tr>`}</tbody></table>
+        <tbody>${(data.tasks || []).map((t) => `<tr><td>#${t.task_no}</td><td>${taskPill(t.status)}${t.is_stale ? ` <span class="pill warn" title="${esc((t.stale_reasons || []).join("；"))}">过期</span>` : ""}</td><td>${t.company_count}</td><td>${fmtDate(t.created_at)}</td><td>${fmtDate(t.finished_at)}</td><td class="mono col-secondary">${esc(t.algorithm_version)}</td></tr>`).join("") || `<tr><td colspan="6"><div class="empty">暂无任务</div></td></tr>`}</tbody></table>
     </div>`;
   const downloadBtn = $("#download-report", container);
   downloadBtn?.addEventListener("click", () => withBusy(downloadBtn, async () => {
+    if (data.is_stale) { toast("结果已过期，请重新比对后再导出", "error"); return; }
     try {
       const blob = await api(`/projects/${project.id}/reports/excel`, { blob: true });
       const url = URL.createObjectURL(blob);
@@ -2603,7 +2766,9 @@ function evidenceCardHtml(item, side, index, fallbackName, activeId) {
         <span class="ev-seq">证据 ${index + 1}</span>
         ${group}
         <span class="spacer"></span>
-        <span class="pill ${esc(item.severity)}">${RISK[item.severity] || "无"}</span>
+        ${item.evidence_type === "text"
+          ? `<span class="small muted">${textEvidenceMetric(item)}</span>`
+          : `<span class="pill ${esc(item.severity)}">${RISK[item.severity] || "无"}</span>`}
       </header>
       <div class="ev-source small muted">${sideSourceLine(payload, fallbackName)}</div>
       ${bodyHtml}
@@ -2619,6 +2784,7 @@ function evidenceCardHtml(item, side, index, fallbackName, activeId) {
 async function mountPairViewer(container, pairId, evidenceId) {
   const meta = await api(`/pairs/${pairId}`);
   const pair = meta.pair;
+  const pairStaleReasons = meta.stale_reasons || [];
   const view = {
     type: "text",
     review: evidenceFilterState.review,
@@ -2649,6 +2815,7 @@ async function mountPairViewer(container, pairId, evidenceId) {
       <div class="row">
         <strong>${esc(pair.company_a)} ↔ ${esc(pair.company_b)}</strong>
         ${riskPill(pair.overall_risk)}
+        <span class="small muted">加权相似度 ${(num(pair.weighted_similarity) * 100).toFixed(1)}% · 最高 ${(num(pair.max_similarity) * 100).toFixed(1)}% · 相似字符 ${num(pair.matched_chars)}</span>
         <span class="spacer"></span>
         <select id="ev-filter-review" aria-label="按审核状态筛选证据"><option value="">全部审核状态</option>${Object.entries(REVIEW).map(([v, l]) => `<option value="${v}" ${view.review === v ? "selected" : ""}>${l}</option>`).join("")}</select>
         <select id="ev-filter-severity" aria-label="按风险等级筛选证据"><option value="">全部风险</option>${Object.entries(RISK).map(([v, l]) => `<option value="${v}" ${view.severity === v ? "selected" : ""}>${l}</option>`).join("")}</select>
@@ -2669,6 +2836,9 @@ async function mountPairViewer(container, pairId, evidenceId) {
         <button type="button" class="btn small" id="viewer-focus" aria-pressed="false" title="隐藏右栏证据清单，让两侧原文更宽">专注阅读</button>
       </div>
       <div class="small muted" id="count-note" style="margin-top:8px" aria-live="polite"></div>
+      ${meta.is_stale ? `<div class="warn-box small" style="margin-top:10px" role="alert">
+        <strong>结果已过期（只读）：</strong>${pairStaleReasons.map(esc).join("；")}。导出已禁用，请重新比对。
+      </div>` : ""}
       <div class="small muted" style="margin-top:8px">
         左列与中列只展示命中片段及其前后必要上下文，完整原文按需打开；<span class="flag-inline tender">命中招标说明</span>
         表示内容命中招标文件公共内容，<span class="flag-inline tender">批次共同模板</span> 表示多家企业共有的行业范本套话——
@@ -2718,11 +2888,12 @@ async function mountPairViewer(container, pairId, evidenceId) {
     listEl.innerHTML = view.items.map((item) => `
       <div class="evidence-item review-${esc(item.review_status)} ${item.excluded_by_tender ? "tender-hit" : ""} ${item.id === view.currentId ? "active" : ""}"
         data-evidence-id="${esc(item.id)}" role="button" tabindex="0" aria-pressed="${item.id === view.currentId}" aria-label="查看证据：${esc(item.summary)}">
-        <div class="row"><span class="pill ${esc(item.severity)}">${RISK[item.severity] || "无"}</span>
+        <div class="row">${item.evidence_type === "text"
+          ? `<span class="small muted">${textEvidenceMetric(item)}</span>`
+          : `<span class="pill ${esc(item.severity)}">${RISK[item.severity] || "无"}</span>`}
           <span class="small muted">${esc(subtypeLabel(item.subtype))}</span><span class="spacer"></span>
           <span class="pill">${REVIEW[item.review_status] || item.review_status}</span></div>
-        ${item.excluded_by_tender ? `<div class="flag tender">命中招标说明 · 公共内容已排除</div>` : ""}
-        ${item.excluded_by_template ? `<div class="flag tender">${item.template_source === "library" ? "经验模板" : "批次共同模板"} · 不计入风险${item.template_source === "library" ? "" : `（${num(item.template_presence)} 家企业共现）`}</div>` : ""}
+        ${item.evidence_type === "text" ? textEvidenceFlags(item) : ""}
         <div class="summary">${esc(item.summary)}</div>
         ${item.cluster_size > 1 ? `<div class="meta"><span class="flag">线索 · ${num(item.cluster_size)} 处命中</span>${item.cluster_index ? ` 第 ${num(item.cluster_index)}/${num(item.cluster_size)}` : ""}</div>` : ""}
       </div>`).join("") || `<div class="empty" style="padding:18px">没有符合筛选条件的证据</div>`;
@@ -3136,19 +3307,26 @@ function evidenceDetailHtml(evidence) {
   const sideB = sidePayloadOf(evidence, "b");
   let fields = "";
   if (evidence.evidence_type === "text") {
-    const effective = data.effective_similarity != null ? `（有效 ${num(data.effective_similarity)}）` : "";
+    const local = data.local_similarity_percent != null ? num(data.local_similarity_percent) : num(data.local_ratio) * 100;
+    const chunk = num(data.chunk_similarity) * 100;
+    const publicRatio = num(data.public_ratio != null ? data.public_ratio : data.exclusion_ratio);
     const chapterA = [sideA.chapter, sideA.section].filter(Boolean).join(" / ");
     const chapterB = [sideB.chapter, sideB.section].filter(Boolean).join(" / ");
+    const tenderNote = data.excluded_by_tender
+      ? `<span class="pill warn">招标文件公共内容，不计入相似度</span>`
+      : publicRatio > 0
+        ? `其中 ${(publicRatio * 100).toFixed(0)}% 出自招标文件，已按比例扣减`
+        : "否";
     fields = `
-      <dt>相似指标</dt><dd><strong>${num(data.similarity_percent)}%</strong>${effective} · 雷同 ${num(data.matched_chars)} 字</dd>
-      <dt>相似度</dt><dd>块级 ${num(data.similarity)}（局部 ${num(data.local_ratio)}）</dd>
+      <dt>局部一致度</dt><dd><strong>${local.toFixed(1)}%</strong> · 雷同 ${num(data.matched_chars)} 字 · 有效 ${num(data.effective_chars)} 字</dd>
+      <dt>分块相似度</dt><dd>${chunk.toFixed(1)}%（仅作上下文参考，不参与定级）</dd>
       <dt>命中区间</dt><dd>${num(data.match_interval_count, 1)} 处相似片段${data.match_interval_count > 1 ? "（已分别高亮）" : ""}</dd>
       <dt>差异说明</dt><dd class="small">${esc(sides.diff?.summary || "—")}</dd>
       <dt>来源定位</dt><dd class="small">A：${sideSourceLine(sideA, evidence.company_a) || "—"}<br>B：${sideSourceLine(sideB, evidence.company_b) || "—"}</dd>
       <dt>章节定位</dt><dd class="small">A：${esc(chapterA || "—")}<br>B：${esc(chapterB || "—")}</dd>
-      <dt>公共内容排除</dt><dd>${data.excluded_by_tender ? `<span class="pill warn">命中招标文件公共内容</span> 排除比例 ${num(data.exclusion_ratio)}` : "否"}</dd>
+      <dt>招标文件扣减</dt><dd>${tenderNote}</dd>
       <dt>其他提示</dt><dd>${[
-        data.excluded_by_template ? `<span class="pill">批次共同模板</span>` : "",
+        data.excluded_by_template || data.low_information ? `<span class="pill">模板化重复文本，不计入相似度</span>` : "",
         data.cover_only ? `<span class="pill">封面字段雷同（不计入风险）</span>` : "",
       ].filter(Boolean).join(" ") || "—"}</dd>
       <dt>匹配文本</dt><dd><div class="marker" style="max-height:160px; overflow:auto">${esc(data.matched_text || "")}</div></dd>`;
@@ -3697,10 +3875,10 @@ const RULE_SECRET_MASK = "********";
 /* 各维度的参数分组：把一长串阈值拆成可读的板块 */
 const RULE_PARAM_GROUPS = {
   text: [
-    { title: "相似度判定", keys: ["text_similarity", "text_min_match_chars", "text_min_block_chars", "tender_exclusion_ratio"] },
+    { title: "召回与局部对齐", keys: ["text_shingle_size", "text_min_match_chars", "text_min_block_chars", "max_candidate_pairs", "max_matches_per_pair", "merge_gap_chars", "text_cross_type_guard_chars"] },
     { title: "文本分块", keys: ["text_chunk_target_min", "text_chunk_target_max", "text_chunk_max_chars", "text_chunk_min_chars"] },
-    { title: "算法参数", keys: ["text_shingle_size", "text_minhash_num_perm", "text_lsh_threshold", "max_candidate_pairs", "max_matches_per_pair"] },
-    { title: "风险分级", keys: ["risk_text_high_count", "risk_text_high_similarity", "risk_text_medium_count", "risk_text_medium_similarity"] },
+    { title: "招标公共内容与模板", keys: ["tender_exclusion_ratio", "text_similarity", "template_min_companies", "template_max_informativeness", "template_max_chars_guard"] },
+    { title: "风险分级（加权相似度）", keys: ["risk_text_high_similarity", "risk_text_medium_similarity"] },
     { title: "文档结构指纹", keys: ["structure_min_titles", "structure_title_ratio", "structure_table_min"] },
   ],
   personnel: [
@@ -3721,23 +3899,21 @@ const RULE_PARAM_GROUPS = {
 
 /* 参数说明：规则页只解释「这个参数管什么」，具体口径见各维度文档 */
 const RULE_PARAM_HINTS = {
-  text_similarity: "块级相似度达到该值即视为雷同",
-  text_min_match_chars: "相似片段的最短字数",
+  text_similarity: "批次共同模板识别时，两个文本块的整块相似度达到该值视为近似副本",
+  text_min_match_chars: "单条局部相似片段的最短字数",
   text_min_block_chars: "参与比较的文本块最短长度",
-  tender_exclusion_ratio: "命中招标文件公共内容的比例达到该值即排除",
+  tender_exclusion_ratio: "命中招标文件的比例达到该值即标记公共内容；权重始终按实际占比连续扣减",
   text_chunk_target_min: "文本块目标长度下限",
   text_chunk_target_max: "文本块目标长度上限",
-  text_chunk_max_chars: "单个文本块的长度上限",
-  text_chunk_min_chars: "低于该长度的段落会与相邻段落合并",
-  text_shingle_size: "字符级 Shingle 长度",
-  text_minhash_num_perm: "MinHash 签名数，越大越精确",
-  text_lsh_threshold: "LSH 召回阈值，越低召回越多",
+  text_chunk_max_chars: "按规范化字符数切块的单块上限（默认 400）",
+  text_chunk_min_chars: "尾块低于该长度时并入前一块",
+  text_shingle_size: "字符级 Shingle 长度（默认 3-gram）",
   max_candidate_pairs: "单个企业组合的候选文本块对上限",
-  max_matches_per_pair: "单个企业组合保留的最大匹配数",
-  risk_text_high_count: "达到该条数判为高风险",
-  risk_text_high_similarity: "同时满足该相似度才判为高风险",
-  risk_text_medium_count: "达到该条数判为中风险",
-  risk_text_medium_similarity: "同时满足该相似度才判为中风险",
+  max_matches_per_pair: "单个企业组合保留的最大证据数",
+  merge_gap_chars: "同一对文件两侧间隔不超过该字数时，相邻证据融合为连续片段",
+  text_cross_type_guard_chars: "跨章节类型（技术标 vs 商务标）的命中需达到的长度",
+  risk_text_high_similarity: "组合加权相似度达到该值判为高风险",
+  risk_text_medium_similarity: "组合加权相似度达到该值判为中风险",
   structure_min_titles: "至少几个非公共标题按相同顺序命中",
   structure_title_ratio: "命中标题占各自标题的最低比例",
   structure_table_min: "列数与表头一致的表格最少张数",
@@ -3798,15 +3974,13 @@ function ruleParamLabel(key) {
     text_chunk_max_chars: "文本块最大长度",
     text_chunk_min_chars: "文本块最小有效长度",
     text_shingle_size: "Shingle 长度",
-    text_minhash_num_perm: "MinHash 签名数",
-    text_lsh_threshold: "LSH 召回阈值",
     max_candidate_pairs: "候选召回上限",
-    max_matches_per_pair: "每组合最大匹配数",
-    tender_exclusion_ratio: "招标公共内容排除阈值",
-    risk_text_high_count: "文本高风险条数阈值",
-    risk_text_high_similarity: "文本高风险相似度阈值",
-    risk_text_medium_count: "文本中风险条数阈值",
-    risk_text_medium_similarity: "文本中风险相似度阈值",
+    max_matches_per_pair: "每组合最大证据数",
+    merge_gap_chars: "相邻证据融合间隔",
+    text_cross_type_guard_chars: "跨章节命中长度门槛",
+    tender_exclusion_ratio: "招标公共内容豁免阈值",
+    risk_text_high_similarity: "文本高风险加权相似度阈值",
+    risk_text_medium_similarity: "文本中风险加权相似度阈值",
     similar_name_ratio: "近名相似度阈值",
     name_match_modes: "姓名匹配方式",
     key_positions: "关键岗位范围（留空 = 不筛选）",
@@ -3869,11 +4043,10 @@ const RULE_PARAM_BOUND = {
   text_chunk_max_chars: { min: 1, max: 20000, step: 1 },
   text_chunk_min_chars: { min: 1, max: 5000, step: 1 },
   text_shingle_size: { min: 1, max: 10, step: 1 },
-  text_minhash_num_perm: { min: 16, max: 1024, step: 16 },
   max_candidate_pairs: { min: 1, max: 1000000, step: 100 },
   max_matches_per_pair: { min: 1, max: 10000, step: 1 },
-  risk_text_high_count: { min: 0, max: 1000, step: 1 },
-  risk_text_medium_count: { min: 0, max: 1000, step: 1 },
+  merge_gap_chars: { min: 0, max: 10000, step: 1 },
+  text_cross_type_guard_chars: { min: 0, max: 10000, step: 1 },
   risk_personnel_high_count: { min: 0, max: 1000, step: 1 },
   risk_personnel_medium_count: { min: 0, max: 1000, step: 1 },
   tail_concentration_min_count: { min: 0, max: 100, step: 1 },
