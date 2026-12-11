@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -33,21 +33,66 @@ def _get_file(db: Session, file_id: str, user: User, role: str = access_service.
     return file
 
 
+@router.get("/upload-config")
+def upload_config() -> dict:
+    """前端据此显示上限文案、按批次拆分上传，避免两边各写一份常量。"""
+    return {
+        "max_file_mb": settings.max_upload_size_mb,
+        "max_archive_mb": settings.max_archive_mb,
+        "max_archive_unpacked_mb": settings.max_archive_unpacked_mb,
+        "max_archive_entries": settings.max_archive_entries,
+        "max_batch_mb": settings.effective_max_batch_mb,
+        "max_documents_per_target": settings.max_documents_per_target,
+        "allowed_extensions": sorted(settings.allowed_extensions),
+        "archive_extensions": sorted(settings.archive_extension_set),
+    }
+
+
+def _upload_rejection(rejected: list[dict]) -> JSONResponse:
+    detail = "；".join(f"{item['file_name']}：{item['reason']}" for item in rejected)
+    return JSONResponse(
+        status_code=400,
+        content={
+            "detail": f"有 {len(rejected)} 份文件未通过校验，本次上传未保存任何文件。{detail}",
+            "rejected": rejected,
+        },
+    )
+
+
+async def _finish_upload(db: Session, result: dict, company: Company | None, kind: str) -> dict:
+    for record in result["items"]:
+        dispatch.enqueue_parse(record.id)
+    items = [
+        file_payload(record, company if kind == FileKind.BID.value else None)
+        for record in result["items"]
+    ]
+    label = "招标文件" if kind == FileKind.TENDER.value else "企业文件"
+    skipped = result.get("rejected") or []
+    return {
+        "items": items,
+        "rejected": skipped,
+        # 兼容需求里的 skipped 命名：压缩包内不合规、被跳过的条目
+        "skipped": skipped,
+        "archives": result.get("archives") or [],
+        "message": f"已上传 {len(items)} 份{label}",
+    }
+
+
 @router.post("/projects/{project_id}/tender-files", status_code=201)
 async def upload_tender_files(
     project_id: str,
     files: list[UploadFile] = File(...),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
-) -> dict:
+):
     project = get_project(db, project_id, user, access_service.MANAGE)
-    created = []
-    for upload in files:
-        record = await file_service.create_file(
-            db, project, None, FileKind.TENDER.value, upload, actor=user
+    try:
+        result = await file_service.upload_files(
+            db, project, None, FileKind.TENDER.value, files, actor=user
         )
-        created.append(file_payload(record))
-    return {"items": created, "message": f"已上传 {len(created)} 份招标文件"}
+    except file_service.FileBatchError as exc:
+        return _upload_rejection(exc.rejected)
+    return await _finish_upload(db, result, None, FileKind.TENDER.value)
 
 
 @router.post("/companies/{company_id}/files", status_code=201)
@@ -56,16 +101,16 @@ async def upload_company_files(
     files: list[UploadFile] = File(...),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
-) -> dict:
+):
     company = get_company(db, company_id, user, access_service.MANAGE)
     project = get_project(db, company.project_id)
-    created = []
-    for upload in files:
-        record = await file_service.create_file(
-            db, project, company, FileKind.BID.value, upload, actor=user
+    try:
+        result = await file_service.upload_files(
+            db, project, company, FileKind.BID.value, files, actor=user
         )
-        created.append(file_payload(record, company))
-    return {"items": created, "message": f"已上传 {len(created)} 份企业文件"}
+    except file_service.FileBatchError as exc:
+        return _upload_rejection(exc.rejected)
+    return await _finish_upload(db, result, company, FileKind.BID.value)
 
 
 @router.get("/projects/{project_id}/files")

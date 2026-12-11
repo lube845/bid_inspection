@@ -4,6 +4,7 @@ import hashlib
 import logging
 import os
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import UploadFile
@@ -11,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.services.archive import ArchiveError, StagedArchiveFile, expand_archive
 from app.models import (
     AnalysisTask,
     Company,
@@ -47,24 +49,56 @@ class FileValidationError(Exception):
     pass
 
 
-def _validate_upload(file_name: str, size: int) -> str:
+class FileBatchError(Exception):
+    """批量上传被整体拒绝；``rejected`` 列出每个文件的原因。"""
+
+    def __init__(self, rejected: list[dict]):
+        self.rejected = rejected
+        super().__init__("上传未通过校验")
+
+
+@dataclass
+class _StagedUpload:
+    file_name: str
+    suffix: str
+    temp_path: Path
+    size: int
+    sha256: str
+
+
+def _is_archive(suffix: str) -> bool:
+    return suffix in settings.archive_extension_set
+
+
+def _validate_upload(file_name: str, size: int, *, allow_archive: bool = False) -> str:
     suffix = Path(file_name).suffix.lower().lstrip(".")
-    if suffix not in settings.allowed_extensions:
-        raise FileValidationError(
-            f"不支持的文件格式: {suffix or '未知'}，允许: {', '.join(sorted(settings.allowed_extensions))}"
-        )
+    if _is_archive(suffix):
+        if not allow_archive:
+            raise FileValidationError("压缩包应作为待展开文件上传")
+        limit_mb = settings.max_archive_mb
+    elif suffix in settings.allowed_extensions:
+        limit_mb = settings.max_upload_size_mb
+    else:
+        allowed = "、".join(sorted(settings.allowed_extensions | settings.archive_extension_set))
+        raise FileValidationError(f"不支持的文件格式: {suffix or '未知'}，允许: {allowed}")
     if size <= 0:
         raise FileValidationError("文件为空")
-    if size > settings.max_upload_size_mb * 1024 * 1024:
-        raise FileValidationError(f"单个文件不能超过 {settings.max_upload_size_mb}MB")
+    if size > limit_mb * 1024 * 1024:
+        label = "压缩包" if _is_archive(suffix) else "单个文件"
+        raise FileValidationError(f"{label}不能超过 {limit_mb}MB")
     return suffix
 
 
-async def _stream_to_temp(upload: UploadFile, max_size: int) -> tuple[str, int, str, str]:
-    """流式落盘并计算哈希，避免把 500MB 文件读进内存。"""
+async def _stream_to_temp(
+    upload: UploadFile, max_size: int, *, allow_archive: bool = False
+) -> tuple[str, int, str, str]:
+    """流式落盘并计算哈希，避免把大文件读进内存。
+
+    ``max_size`` 由调用方按文件类型给出；这里只负责读取与哈希。
+    """
     file_name = os.path.basename(upload.filename or "unnamed")
     suffix = Path(file_name).suffix.lower().lstrip(".")
-    _validate_upload(file_name, 1)
+    _validate_upload(file_name, 1, allow_archive=allow_archive)
 
     hasher = hashlib.sha256()
     size = 0
@@ -76,7 +110,9 @@ async def _stream_to_temp(upload: UploadFile, max_size: int) -> tuple[str, int, 
                 break
             size += len(chunk)
             if size > max_size:
-                raise FileValidationError(f"单个文件不能超过 {settings.max_upload_size_mb}MB")
+                label = "压缩包" if _is_archive(suffix) else "单个文件"
+                limit_mb = max_size // (1024 * 1024)
+                raise FileValidationError(f"{label}不能超过 {limit_mb}MB")
             hasher.update(chunk)
             temp.write(chunk)
         temp.close()
@@ -98,30 +134,22 @@ def _next_sort_order(db: Session, company_id: str) -> int:
     return (current or 0) + 1
 
 
-async def create_file(
+def _persist_staged_file(
     db: Session,
     project: Project,
     company: Company | None,
     kind: str,
-    upload: UploadFile,
+    item: _StagedUpload | StagedArchiveFile,
     actor: User | None = None,
     replaces: OriginalFile | None = None,
+    *,
+    commit: bool = True,
 ) -> OriginalFile:
-    file_name = os.path.basename(upload.filename or "unnamed")
-    suffix = Path(file_name).suffix.lower().lstrip(".")
-    if suffix not in settings.allowed_extensions:
-        raise FileValidationError(f"不支持的文件格式: {suffix or '未知'}")
-
-    max_bytes = settings.max_upload_size_mb * 1024 * 1024
-    temp_path, size, file_hash, file_name = await _stream_to_temp(upload, max_bytes)
-    _validate_upload(file_name, size)
-
+    """把已落盘的临时文件搬进存储并建立 OriginalFile 记录。"""
+    file_name = item.file_name
+    suffix = item.suffix
     storage_key = f"{project.id}/{os.urandom(16).hex()}.{suffix}"
-    try:
-        get_storage().save_from_path(temp_path, storage_key)
-    except Exception:
-        Path(temp_path).unlink(missing_ok=True)
-        raise
+    get_storage().save_from_path(str(item.temp_path), storage_key)
 
     version = 1
     previous = replaces
@@ -147,8 +175,8 @@ async def create_file(
         file_name=file_name,
         file_type=suffix,
         storage_key=storage_key,
-        file_size=size,
-        file_hash=file_hash,
+        file_size=item.size,
+        file_hash=item.sha256,
         version=version,
         page_count=0,
         parse_status=FileParseStatus.PENDING.value,
@@ -168,7 +196,6 @@ async def create_file(
             logical_document_service.mark_logical_document_outdated(db, company)
             project_service.refresh_company_status(db, company)
 
-    db.add(record)
     if company is not None:
         logical_document_service.mark_logical_document_outdated(db, company)
         company.confirmed_at = None
@@ -185,13 +212,176 @@ async def create_file(
             "kind": kind,
             "company_id": company.id if company else None,
             "version": version,
-            "size": size,
+            "size": item.size,
         },
     )
     project_service.refresh_project_status(db, project)
-    db.commit()
-    db.refresh(record)
+    if commit:
+        db.commit()
+        db.refresh(record)
     return record
+
+
+async def create_file(
+    db: Session,
+    project: Project,
+    company: Company | None,
+    kind: str,
+    upload: UploadFile,
+    actor: User | None = None,
+    replaces: OriginalFile | None = None,
+) -> OriginalFile:
+    file_name = os.path.basename(upload.filename or "unnamed")
+    suffix = Path(file_name).suffix.lower().lstrip(".")
+    if suffix not in settings.allowed_extensions:
+        raise FileValidationError(f"不支持的文件格式: {suffix or '未知'}")
+
+    max_bytes = settings.max_upload_size_mb * 1024 * 1024
+    temp_path, size, file_hash, file_name = await _stream_to_temp(upload, max_bytes)
+    _validate_upload(file_name, size)
+    staged = _StagedUpload(file_name, suffix, Path(temp_path), size, file_hash)
+    try:
+        return _persist_staged_file(
+            db, project, company, kind, staged, actor=actor, replaces=replaces
+        )
+    except BaseException:
+        staged.temp_path.unlink(missing_ok=True)
+        raise
+
+
+async def upload_files(
+    db: Session,
+    project: Project,
+    company: Company | None,
+    kind: str,
+    uploads: list[UploadFile],
+    actor: User | None = None,
+) -> dict:
+    """批量上传：普通文件 + ZIP/7Z 压缩包展开，要么全部成功，要么全部拒绝。
+
+    - 普通文件任一不合规：整批拒绝，返回 ``rejected`` 明细；
+    - 压缩包损坏 / 加密 / 超总量：整包按硬失败处理，整批拒绝；
+    - 压缩包内个别条目不安全或格式不支持：只跳过该条目，在 ``rejected``
+      中标记 ``skipped=True``，其余合规文件照常入库；
+    - 展开后的文件与普通文件一样建立独立的 OriginalFile 记录，沿用现有
+      Celery 异步解析链路（解析由 API 层统一排队）。
+    """
+    staged: list[_StagedUpload | StagedArchiveFile] = []
+    archives: list[_StagedUpload] = []
+    rejected: list[dict] = []
+    created: list[OriginalFile]
+    saved_keys: list[str] = []
+
+    try:
+        for upload in uploads:
+            file_name = os.path.basename(upload.filename or "unnamed")
+            suffix = Path(file_name).suffix.lower().lstrip(".")
+            is_archive = suffix in settings.archive_extension_set
+            limit_mb = settings.max_archive_mb if is_archive else settings.max_upload_size_mb
+            try:
+                temp_path, size, file_hash, actual_name = await _stream_to_temp(
+                    upload,
+                    limit_mb * 1024 * 1024,
+                    allow_archive=True,
+                )
+                _validate_upload(actual_name, size, allow_archive=True)
+            except FileValidationError as exc:
+                rejected.append({"file_name": file_name, "reason": str(exc)})
+                continue
+            item = _StagedUpload(actual_name, suffix, Path(temp_path), size, file_hash)
+            (archives if is_archive else staged).append(item)
+
+        if rejected:
+            raise FileBatchError(rejected)
+
+        unpacked: list[dict] = []
+        for archive in archives:
+            try:
+                result = expand_archive(
+                    archive.temp_path,
+                    archive.suffix,
+                    allowed=settings.allowed_extensions,
+                    max_file_bytes=settings.max_upload_size_mb * 1024 * 1024,
+                    max_total_bytes=settings.max_archive_unpacked_mb * 1024 * 1024,
+                    max_entries=settings.max_archive_entries,
+                )
+            except ArchiveError as exc:
+                rejected.append({"file_name": archive.file_name, "reason": str(exc)})
+                continue
+            finally:
+                archive.temp_path.unlink(missing_ok=True)
+            staged.extend(result.documents)
+            if result.documents:
+                unpacked.append(
+                    {"file_name": archive.file_name, "extracted": len(result.documents)}
+                )
+            for item in result.skipped:
+                rejected.append(
+                    {
+                        "file_name": f"{archive.file_name} 内的 {item['file_name']}",
+                        "reason": item["reason"],
+                        "skipped": True,
+                    }
+                )
+
+        hard = [item for item in rejected if not item.get("skipped")]
+        if hard:
+            raise FileBatchError(hard)
+
+        existing = db.scalar(
+            select(func.count())
+            .select_from(OriginalFile)
+            .where(
+                OriginalFile.project_id == project.id,
+                OriginalFile.company_id == (company.id if company else None),
+                OriginalFile.kind == kind,
+                OriginalFile.is_active.is_(True),
+            )
+        ) or 0
+        total = existing + len(staged)
+        if total > settings.max_documents_per_target:
+            raise FileBatchError(
+                [
+                    {
+                        "file_name": "本次上传",
+                        "reason": (
+                            f"{'招标文件' if company is None else '该公司的标书'}最多 "
+                            f"{settings.max_documents_per_target} 份（已有 {existing} 份，"
+                            f"本次 {len(staged)} 份，共 {total} 份），请先删除部分文件再上传"
+                        ),
+                    }
+                ]
+            )
+
+        created = []
+        for item in staged:
+            try:
+                record = _persist_staged_file(
+                    db, project, company, kind, item, actor=actor, commit=False
+                )
+            except BaseException:
+                item.temp_path.unlink(missing_ok=True)
+                raise
+            created.append(record)
+            saved_keys.append(record.storage_key)
+        db.commit()
+        for record in created:
+            db.refresh(record)
+    except BaseException:
+        for item in staged:
+            item.temp_path.unlink(missing_ok=True)
+        for archive in archives:
+            archive.temp_path.unlink(missing_ok=True)
+        db.rollback()
+        for key in saved_keys:
+            get_storage().delete(key)
+        raise
+
+    return {
+        "items": created,
+        "rejected": [item for item in rejected if item.get("skipped")],
+        "archives": unpacked,
+    }
 
 
 async def replace_file(
