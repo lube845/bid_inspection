@@ -127,6 +127,9 @@ class TextChunk:
     segments: list[ChunkSegment] = field(default_factory=list)
     text: str = ""
     normalized: str = ""
+    # 本块在所属文件「分块文本流」中的起点（按块文本顺序累加）。
+    # 相邻证据融合时用它把块内偏移换算成全局偏移。
+    stream_start: int = 0
 
     @property
     def page_start(self) -> int:
@@ -484,11 +487,20 @@ def _expand_lines(block: BlockRef, max_chars: int, target_min: int) -> list[_Lin
 
 
 def build_chunks(blocks: list[BlockRef], rules: dict) -> list[TextChunk]:
-    """按章节 + 段落 + 长度规则生成文本块。"""
-    target_min = int(rules.get("text_chunk_target_min", 300))
-    target_max = int(rules.get("text_chunk_target_max", 500))
-    max_chars = max(int(rules.get("text_chunk_max_chars", 800)), target_max)
-    min_chars = int(rules.get("text_chunk_min_chars", 50))
+    """按规范化字符数切分文本块，切点与段落/空行排版无关。
+
+    已上线版本的比对引擎以「连续字符流」为单位：同一份内容，一方段间有空行、
+    另一方没有，按段落切块会得到完全不同的块序列，块对相似度被稀释到阈值以下。
+    这里先把同一文件的正文行拼成字符流，每累积到 ``text_chunk_max_chars``
+    就切开；尾块过短时并入前一块。章节标题只作为结构元数据（用于聚类与定位），
+    不进入正文。
+
+    行内的长段仍会先按句子边界拆开，保证单个块不会超过上限。
+    """
+    target_min = int(rules.get("text_chunk_target_min", 150))
+    target_max = int(rules.get("text_chunk_target_max", 400))
+    max_chars = max(int(rules.get("text_chunk_max_chars", 400)), target_max)
+    min_chars = int(rules.get("text_chunk_min_chars", 150))
 
     # 先按行展开：解析器产出的块常常是整页文本，段落结构要在行粒度上还原。
     # 行按文件归拢，这样「下一行」的上下文判断可以跨块、跨页延续。
@@ -513,7 +525,7 @@ def build_chunks(blocks: list[BlockRef], rules: dict) -> list[TextChunk]:
                     (line.block.file_id, line.block.page_index)
                 )
 
-    units: list[tuple[list[ChunkSegment], str, str, str]] = []
+    chunks: list[TextChunk] = []
     for file_id in file_order:
         chapter = ""
         section = ""
@@ -528,17 +540,25 @@ def build_chunks(blocks: list[BlockRef], rules: dict) -> list[TextChunk]:
                 continue  # 页眉/页脚
             kept.append(line)
 
-        # 逐行识别标题，并把正文行归并成段落
         buffer: list[_Line] = []
         buffer_length = 0
+        buffer_meta: tuple[str, str, str] = ("", "", "general")
+        stream_start = 0
 
-        def flush_buffer() -> None:
-            nonlocal buffer, buffer_length
+        def flush() -> None:
+            nonlocal buffer, buffer_length, buffer_meta, stream_start
             if not buffer:
                 return
             segments = _segments_from_lines(buffer)
             if segments:
-                units.append((segments, chapter, section, content_type))
+                chapter_value, section_value, type_value = buffer_meta
+                chunk = _new_chunk(
+                    segments, chapter_value, section_value, type_value, len(chunks)
+                )
+                chunk.stream_start = stream_start
+                chunks.append(chunk)
+                # 块之间以 \n 连接，全局偏移与 _text_between 的口径一致
+                stream_start += len(chunk.text) + 1
             buffer, buffer_length = [], 0
 
         for index, line in enumerate(kept):
@@ -546,20 +566,18 @@ def build_chunks(blocks: list[BlockRef], rules: dict) -> list[TextChunk]:
             if line.heading is not None:
                 # 行内标题（「一、项目实施方案。正文……」）已在展开时切出来
                 level, label = line.heading
-                flush_buffer()
                 if level == "chapter":
+                    # 章节边界才断开，段落边界不影响切块（切点只由字符数决定）
+                    flush()
                     chapter, section = label, ""
                 else:
                     section = label
                 content_type = classify_content(chapter, section)
                 continue
-            heading = _classify_line(
-                line.text, next_text, line.block.block_type
-            )
+            heading = _classify_line(line.text, next_text, line.block.block_type)
             if heading is not None:
-                if heading.strip:
-                    flush_buffer()
                 if heading.level == "chapter":
+                    flush()
                     chapter, section = heading.label, ""
                 else:
                     section = heading.label
@@ -567,77 +585,46 @@ def build_chunks(blocks: list[BlockRef], rules: dict) -> list[TextChunk]:
                 continue
 
             content_type = classify_content(chapter, section)
-            starts_paragraph = bool(
-                buffer
-                and (
-                    line.indented
-                    or _LIST_START.match(line.text.strip())
-                    or buffer[-1].indented
-                )
-            )
-            if starts_paragraph:
-                flush_buffer()
-            buffer.append(line)
-            buffer_length += len(normalize_with_map(line.text)[0])
-            if buffer_length >= target_max:
-                flush_buffer()
-
-        flush_buffer()
-
-    # 段落归并成文本块：同一章节、同一内容类型、同一文件的段落可以合并到一个块，
-    # 小节只是块的元数据，不作为块的边界，避免每遇到一个小标题就切出一个短块。
-    chunks: list[TextChunk] = []
-    buffer: list[ChunkSegment] = []
-    buffer_sections: list[str] = []
-    buffer_key: tuple[str, str, str] | None = None
-
-    def flush() -> None:
-        nonlocal buffer, buffer_key, buffer_sections
-        if not buffer:
-            return
-        chapter_value, type_value, _ = buffer_key  # type: ignore[misc]
-        section_value = "；".join(part for part in buffer_sections if part)
-        length = sum(len(segment.normalized) for segment in buffer)
-        if length < min_chars and chunks:
-            previous = chunks[-1]
-            previous_length = len(previous.normalized)
-            # 短块优先与同章节、同内容类型的前一块合并；允许跨小节，但不跨章节
-            if (
-                previous.chapter == chapter_value
-                and previous.content_type == type_value
-                and previous.file_id == buffer[0].block.file_id
-                and previous_length + length <= max_chars
-            ):
-                previous.segments.extend(buffer)
-                previous.normalized += "".join(segment.normalized for segment in buffer)
-                previous.text += "\n" + "\n".join(segment.content for segment in buffer)
-                for part in buffer_sections:
-                    if part and part not in previous.section.split("；"):
-                        previous.section = "；".join(
-                            item for item in (previous.section, part) if item
-                        )
-                buffer, buffer_key, buffer_sections = [], None, []
-                return
-        chunks.append(_new_chunk(buffer, chapter_value, section_value, type_value, len(chunks)))
-        buffer, buffer_key, buffer_sections = [], None, []
-
-    for segments, chapter_value, section_value, type_value in units:
-        key = (chapter_value, type_value, segments[0].block.file_id)
-        if buffer_key is not None and key != buffer_key:
-            flush()
-        buffer_key = key
-        current_length = sum(len(item.normalized) for item in buffer)
-        next_length = sum(len(item.normalized) for item in segments)
-        if buffer and current_length + next_length > target_max:
-            if not (current_length < target_min and current_length + next_length <= max_chars):
+            line_length = len(normalize_with_map(line.text)[0])
+            # 先判断「再加这一行是否超上限」：否则一个接近上限的缓冲再塞进
+            # 一整行，会切出超过 max_chars 的块。
+            if buffer and buffer_length + line_length > max_chars:
                 flush()
-                buffer_key = key
-        buffer.extend(segments)
-        if section_value and section_value not in buffer_sections:
-            buffer_sections.append(section_value)
+            if not buffer:
+                # 块的元数据取「这一块开始时」的章节，避免标题恰好落在块中间时
+                # 把整块都标成下一章。
+                buffer_meta = (chapter, section, content_type)
+            buffer.append(line)
+            buffer_length += line_length
+            if buffer_length >= max_chars:
+                flush()
+        flush()
 
-    flush()
-    return chunks
+    # 尾块过短时并入前一块（仅限同一文件、合并后不超上限）
+    merged: list[TextChunk] = []
+    for chunk in chunks:
+        if (
+            merged
+            and len(chunk.normalized) < min_chars
+            and merged[-1].file_id == chunk.file_id
+            and len(merged[-1].normalized) + len(chunk.normalized) <= max_chars
+        ):
+            previous = merged[-1]
+            previous.segments.extend(chunk.segments)
+            previous.normalized += chunk.normalized
+            previous.text += "\n" + chunk.text
+            if chunk.section and chunk.section not in previous.section.split("；"):
+                previous.section = "；".join(
+                    item for item in (previous.section, chunk.section) if item
+                )
+            continue
+        merged.append(chunk)
+    # 合并短块会改变后续块的全局偏移，统一按文件重新累计
+    cursor: dict[str, int] = {}
+    for chunk in merged:
+        chunk.stream_start = cursor.get(chunk.file_id, 0)
+        cursor[chunk.file_id] = chunk.stream_start + len(chunk.text) + 1
+    return merged
 
 
 def _segments_from_lines(lines: list[_Line]) -> list[ChunkSegment]:

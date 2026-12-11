@@ -38,14 +38,24 @@ def _build_fragment_from_real_match(db, task: AnalysisTask) -> TemplateFragment:
         db, task, blocks, thresholds
     )
     company_ids = list(snapshot)
-    matches, _ = match_chunks(
-        index.candidates_between(chunks[company_ids[0]], chunks[company_ids[1]]),
-        tender,
-        thresholds=thresholds,
-    )
-    short = [m for m in matches if 0 < m.matched_chars < _MAX_CHARS_GUARD]
+    # 遍历所有企业组合：新引擎会把相邻命中融合成长片段，不能假设前两家
+    # 之间一定存在 <200 字的短命中（短命中可能出现在其它组合里）。
+    short: list[tuple[object, str, str]] = []
+    for i, company_a in enumerate(company_ids):
+        for company_b in company_ids[i + 1 :]:
+            pair_matches, _ = match_chunks(
+                index.candidates_between(chunks[company_a], chunks[company_b]),
+                tender,
+                thresholds=thresholds,
+            )
+            short.extend(
+                (match, company_a, company_b)
+                for match in pair_matches
+                if 0 < match.matched_chars < _MAX_CHARS_GUARD
+            )
     assert short, "种子数据里应至少有一条短于 200 字的命中可供构造模板"
-    text = normalize(short[0].text).strip()
+    chosen, company_a, company_b = min(short, key=lambda item: item[0].matched_chars)
+    text = normalize(chosen.text).strip()
     assert len(text) >= 30, "模板片段至少要 30 字"
 
     fragment = TemplateFragment(
@@ -61,7 +71,8 @@ def _build_fragment_from_real_match(db, task: AnalysisTask) -> TemplateFragment:
     )
     db.add(fragment)
     db.commit()
-    return fragment
+    # 一并返回短命中所在的企业组合，重试单组测试要选这一组才能命中模板
+    return fragment, (company_a, company_b)
 
 
 def _use_fragment(db, task: AnalysisTask, fragment: TemplateFragment) -> None:
@@ -77,7 +88,7 @@ def test_template_hits_do_not_break_pairs(db):
 
     seed_demo(db)
     task = db.scalars(select(AnalysisTask)).first()
-    fragment = _build_fragment_from_real_match(db, task)
+    fragment, _company_pair = _build_fragment_from_real_match(db, task)
     _use_fragment(db, task, fragment)
     # run_task 对已完成任务直接返回；这里要验证的是「重跑整任务」，
     # 因此先把状态改回排队，重跑清理逻辑在 run_task 内部。
@@ -106,11 +117,16 @@ def test_retry_pair_accumulates_template_hits(db):
 
     seed_demo(db)
     task = db.scalars(select(AnalysisTask)).first()
-    fragment = _build_fragment_from_real_match(db, task)
+    fragment, company_pair = _build_fragment_from_real_match(db, task)
     _use_fragment(db, task, fragment)
-    pair = db.scalars(
-        select(ComparisonPair).where(ComparisonPair.analysis_task_id == task.id)
-    ).first()
+    wanted = set(company_pair)
+    pair = next(
+        pair
+        for pair in db.scalars(
+            select(ComparisonPair).where(ComparisonPair.analysis_task_id == task.id)
+        )
+        if {pair.company_a_id, pair.company_b_id} == wanted
+    )
 
     analysis_service.retry_pair(db, task, pair)
     db.refresh(pair)

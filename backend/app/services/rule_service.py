@@ -27,18 +27,20 @@ TEXT_PARAMS = {
     "text_similarity": 0.6,
     "text_min_match_chars": 40,
     "text_min_block_chars": 50,
-    "text_chunk_target_min": 300,
-    "text_chunk_target_max": 500,
-    "text_chunk_max_chars": 800,
-    "text_chunk_min_chars": 50,
+    # 按规范化字符数每 150～400 字切块，切点与段落边界无关
+    "text_chunk_target_min": 150,
+    "text_chunk_target_max": 400,
+    "text_chunk_max_chars": 400,
+    "text_chunk_min_chars": 150,
     # 字符级 Shingle，不依赖中文分词；3-gram 对少量标点/空格变化有容忍度
     "text_shingle_size": 3,
-    "text_minhash_num_perm": 128,
-    "text_lsh_threshold": 0.5,
-    "max_candidate_pairs": 20000,
-    "max_matches_per_pair": 200,
-    # 招标文件公共内容排除：命中招标文件的指纹占比阈值
-    "tender_exclusion_ratio": 0.9,
+    "max_candidate_pairs": 800,
+    "max_matches_per_pair": 100,
+    # 相邻证据融合：两侧间隔不超过该字符数时合并为连续片段
+    "merge_gap_chars": 60,
+    # 招标文件公共内容排除：命中招标文件的 3-gram 占比达到该值即标记豁免，
+    # 权重始终按实际占比连续扣减
+    "tender_exclusion_ratio": 0.85,
     # 批次共同模板：至少几家企业共现、信息量上限、长段豁免长度
     "template_min_companies": 3,
     "template_max_informativeness": 0.12,
@@ -49,11 +51,9 @@ TEXT_PARAMS = {
     "structure_min_titles": 3,
     "structure_title_ratio": 0.5,
     "structure_table_min": 3,
-    # 风险等级分级阈值（PRD 4.10.8：等级必须可解释、可配置）
-    "risk_text_high_count": 5,
-    "risk_text_high_similarity": 0.95,
-    "risk_text_medium_count": 2,
-    "risk_text_medium_similarity": 0.85,
+    # 文本风险按加权相似度定级（高 / 中两个阈值均可配置）
+    "risk_text_high_similarity": 0.80,
+    "risk_text_medium_similarity": 0.60,
 }
 
 PERSONNEL_PARAMS = {
@@ -138,11 +138,10 @@ def default_params(dimension: str) -> dict:
             "text_chunk_max_chars": settings.text_chunk_max_chars,
             "text_chunk_min_chars": settings.text_chunk_min_chars,
             "text_shingle_size": settings.text_shingle_size,
-            "text_minhash_num_perm": settings.text_minhash_num_perm,
-            "text_lsh_threshold": settings.text_lsh_threshold,
             "max_candidate_pairs": settings.max_candidate_pairs,
             "max_matches_per_pair": settings.max_matches_per_pair,
-            "tender_exclusion_ratio": 0.9,
+            "merge_gap_chars": settings.merge_gap_chars,
+            "tender_exclusion_ratio": 0.85,
             "template_min_companies": 3,
             "template_max_informativeness": 0.12,
             "template_max_chars_guard": 200,
@@ -151,10 +150,8 @@ def default_params(dimension: str) -> dict:
             "structure_min_titles": 3,
             "structure_title_ratio": 0.5,
             "structure_table_min": 3,
-            "risk_text_high_count": 5,
-            "risk_text_high_similarity": 0.95,
-            "risk_text_medium_count": 2,
-            "risk_text_medium_similarity": 0.85,
+            "risk_text_high_similarity": settings.text_weighted_high_threshold,
+            "risk_text_medium_similarity": settings.text_weighted_medium_threshold,
         }
     if dimension == "price":
         return {
@@ -191,31 +188,38 @@ ENGINE_PARAM_KEYS = {
     "text_chunk_max_chars",
     "text_chunk_min_chars",
     "text_shingle_size",
-    "text_minhash_num_perm",
-    "text_lsh_threshold",
+    "max_candidate_pairs",
+    "max_matches_per_pair",
+    "merge_gap_chars",
 }
+# v5 不再使用近似召回；旧版本里的这两个键在升级时移除，避免规则页继续展示
+LEGACY_TEXT_ENGINE_KEYS = {"text_minhash_num_perm", "text_lsh_threshold"}
 
 
 def ensure_engine_version(db: Session, actor: User | None = None) -> DetectionRuleVersion | None:
     """把旧版文本规则升级到当前检测引擎配置。
 
-    判定依据是旧版参数里没有 MinHash 相关键；升级时新建一个规则版本并生效，
-    旧版本保留为历史版本。管理员之后调整参数不会再触发自动升级。
+    判定依据是旧版参数里没有 ``merge_gap_chars``（v5 新增）或仍带 MinHash/LSH
+    键；升级时新建一个规则版本并生效，旧版本保留为历史版本。管理员之后调整
+    参数不会再触发自动升级。
     """
     active = active_version(db, "text")
     if active is None:
         return None
     params = dict(active.params or {})
-    if "text_minhash_num_perm" in params:
+    if "merge_gap_chars" in params and not (LEGACY_TEXT_ENGINE_KEYS & params.keys()):
         return None
+    for key in LEGACY_TEXT_ENGINE_KEYS:
+        params.pop(key, None)
     factory = default_params("text")
-    merged = dict(params)
-    merged.update({key: factory[key] for key in ENGINE_PARAM_KEYS if key in factory})
+    params.update({key: factory[key] for key in ENGINE_PARAM_KEYS if key in factory})
+    params.setdefault("risk_text_high_similarity", factory["risk_text_high_similarity"])
+    params.setdefault("risk_text_medium_similarity", factory["risk_text_medium_similarity"])
     record = create_version(
         db,
         "text",
-        merged,
-        "文本相似度引擎升级：字符级 3-gram + MinHash/LSH",
+        params,
+        "文本相似度引擎升级：共享 3-gram 精确召回 + 局部对齐 + 相邻证据融合（v5）",
         actor,
         activate=True,
     )
@@ -406,24 +410,26 @@ def _validate_text_params(params: dict) -> None:
     """算法参数合法性校验，避免管理员误填导致分析任务运行中断。"""
     try:
         shingle = int(params.get("text_shingle_size", 3))
-        num_perm = int(params.get("text_minhash_num_perm", 128))
-        threshold = float(params.get("text_lsh_threshold", 0.5))
-        target_min = int(params.get("text_chunk_target_min", 300))
-        target_max = int(params.get("text_chunk_target_max", 500))
-        max_chars = int(params.get("text_chunk_max_chars", 800))
-        min_chars = int(params.get("text_chunk_min_chars", 50))
+        target_min = int(params.get("text_chunk_target_min", 150))
+        target_max = int(params.get("text_chunk_target_max", 400))
+        max_chars = int(params.get("text_chunk_max_chars", 400))
+        min_chars = int(params.get("text_chunk_min_chars", 150))
+        merge_gap = int(params.get("merge_gap_chars", 60))
+        max_candidates = int(params.get("max_candidate_pairs", 800))
+        high = float(params.get("risk_text_high_similarity", 0.80))
+        medium = float(params.get("risk_text_medium_similarity", 0.60))
     except (TypeError, ValueError) as exc:
         raise RuleError("文本算法参数必须是数值") from exc
     if not 1 <= shingle <= 8:
         raise RuleError("Shingle 长度必须在 1～8 之间")
-    if not 8 <= num_perm <= 4096:
-        raise RuleError("MinHash 签名数必须在 8～4096 之间")
-    if not 0 < threshold < 1:
-        raise RuleError("LSH 召回阈值必须在 0～1 之间")
+    if not 0 < target_min <= target_max <= max_chars:
+        raise RuleError("文本块长度需满足 0 < 目标下限 ≤ 目标上限 ≤ 最大长度")
     if min_chars > target_min:
         raise RuleError("最小有效长度不能大于文本块目标长度下限")
-    if not target_min <= target_max <= max_chars:
-        raise RuleError("文本块长度需满足 目标下限 ≤ 目标上限 ≤ 最大长度")
+    if min_chars < 0 or merge_gap < 0 or max_candidates < 1:
+        raise RuleError("融合间隔与候选上限必须为非负/正数")
+    if not 0 <= medium <= high <= 1:
+        raise RuleError("文本风险阈值需满足 0 ≤ 中阈值 ≤ 高阈值 ≤ 1")
 
 
 def _normalize_ocr_params(params: dict) -> None:
@@ -585,11 +591,10 @@ def resolve_thresholds(snapshot: dict[str, dict]) -> dict:
         "text_chunk_max_chars": settings.text_chunk_max_chars,
         "text_chunk_min_chars": settings.text_chunk_min_chars,
         "text_shingle_size": settings.text_shingle_size,
-        "text_minhash_num_perm": settings.text_minhash_num_perm,
-        "text_lsh_threshold": settings.text_lsh_threshold,
         "max_candidate_pairs": settings.max_candidate_pairs,
         "max_matches_per_pair": settings.max_matches_per_pair,
-        "tender_exclusion_ratio": 0.9,
+        "merge_gap_chars": settings.merge_gap_chars,
+        "tender_exclusion_ratio": 0.85,
         "template_min_companies": 3,
         "template_max_informativeness": 0.12,
         "template_max_chars_guard": 200,
@@ -606,10 +611,8 @@ def resolve_thresholds(snapshot: dict[str, dict]) -> dict:
         "structure_min_titles": 3,
         "structure_title_ratio": 0.5,
         "structure_table_min": 3,
-        "risk_text_high_count": 5,
-        "risk_text_high_similarity": 0.95,
-        "risk_text_medium_count": 2,
-        "risk_text_medium_similarity": 0.85,
+        "risk_text_high_similarity": settings.text_weighted_high_threshold,
+        "risk_text_medium_similarity": settings.text_weighted_medium_threshold,
         "risk_personnel_high_count": 3,
         "risk_personnel_medium_count": 1,
         "key_positions": [],

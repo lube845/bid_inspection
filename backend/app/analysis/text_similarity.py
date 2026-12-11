@@ -1,69 +1,72 @@
-"""文本相似度检测（方案第 8～10 章）.
+"""文本相似度检测（v5：shared-shingle + SequenceMatcher + merged-evidence）。
 
-完整链路：
+流程：结构化分块 → 字符级 3-gram 倒排精确召回 → SequenceMatcher 局部对齐
+→ 相邻证据融合 → 招标文件公共内容连续扣减 → 模板化重复识别 → 证据生成。
 
-    结构化分块 → MinHash 签名 → LSH 候选召回 → Jaccard 精确计算
-    → 招标文件基准排除 → 局部文本对齐 → 证据生成
+与旧版（MinHash/LSH + 整块 Jaccard）的关键差异：
 
-关键约束：
+- **召回**只看两块有没有实质重叠：共享 3-gram 的绝对数量与占短块的比例，
+  不受各自独有内容稀释；
+- **打分**用局部对齐得到的重合比例（``local_ratio``），单条证据不再单独
+  定级；组合等级由加权相似度决定；
+- 招标公共内容按占比连续折算有效字数，两侧分别计算后取较小值，保证 A/B
+  顺序无关；
+- 同对文件、同类别的相邻证据（两侧间隔不超过 ``MERGE_GAP_CHARS``）融合成
+  一条连续片段，避免同一段雷同被 400 字分块切碎。
 
-- LSH 只负责“召回”，不能把 LSH 命中当作异常；
-- Jaccard 在完整 Shingle 集合上计算，同时计算剔除招标文件指纹后的
-  ``effective_jaccard``，风险判定优先使用有效相似度；
-- 局部对齐使用 SequenceMatcher 找连续相似片段，并把偏移量映射回原文；
-- 所有参数来自分析任务启动时的规则快照；
-- 算法版本、规范化版本、Shingle 参数随证据一起保存，历史结果可复现。
+兼容保留：``TextIndex`` 的候选召回接口、``build_text_evidences`` 的证据结构、
+批次共同模板（``template.py``）与经验模板库、聚类所需的 chunk 元数据。
 """
 
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-
-import numpy as np
 
 from app.analysis.base import EvidenceDraft
 from app.analysis.baseline import TenderBaseline
 from app.analysis.chunking import TextChunk, build_chunks
-from app.analysis.shingling import (
-    MinHashLSH,
-    MinHasher,
-    optimal_bands,
-    shingle_set,
-)
 from app.analysis.sources import BlockRef
 from app.analysis.template import TemplateProfile
 from app.analysis.thresholds import text_thresholds
 from app.core.config import settings
 from app.models.enums import EvidenceType, RiskLevel
-from app.utils.text import stable_hash
+from app.utils.text import compact_snippet, normalize_with_map, stable_hash
 
-# 局部对齐：允许的编辑间隔（规范化字符数）与局部密度下限
+SHINGLE_SIZE = 3
+# 单条证据的最低相似字符数：太短的雷同（如「投标人盖章」）没有举证价值
+MIN_MATCH_CHARS = 40
+# 召回门槛：共享 3-gram 绝对数与占短块比例
+MIN_SHARED_SHINGLES = 8
+MIN_SHARED_RATIO = 0.08
+_MIN_INFORMATIVE_SHINGLES = 8
+# 命中片段落在招标文件基线里的比例达到此值即标记公共内容（权重按实际占比扣减）
+TENDER_EXCLUSION_RATIO = 0.85
+# 局部对齐参数
 _GAP_TOLERANCE = 30
 _MIN_LOCAL_RATIO = 0.65
-# 局部片段所在块对的最低包含度：避免几十个通用字的零散重合形成证据
+_MIN_GROUP_BRIDGE = 8
+# 局部对齐失败时的整块兜底
+WHOLE_CHUNK_RATIO = 0.6
+# 去重 3-gram 占比低于此值视为模板化重复文本
+LOW_INFO_REPETITION = 0.5
+# 相邻证据融合
+_MERGE_OVERLAP_TOLERANCE = 8
+# 候选与证据数量闸门
+_MAX_CANDIDATE_PAIRS = 800
+_MAX_MATCHES_PER_PAIR = 100
+# 兼容旧调用方
 _MIN_BLOCK_CONTAINMENT = 0.2
 _MIN_LONG_MATCH_CHARS = 100
 
-ALGORITHM_NAME = "minhash_lsh+jaccard+sequence_matcher"
-# 规范化版本：规则一变，分数就不再与旧规则下的结果同口径，必须升版本区分。
-# norm-v3：忽略字符集补齐纯排版符号（货币、百分号、公式、表格竖线等）。
-# norm-v4：丢弃零宽/格式控制字符（U+200B 等）与组合标记，并把西里尔/希腊
-#          同形字母映射回拉丁字母——这是「插几个不可见字符绕过查重」的入口
-#          对抗层，文字层与渲染结果在这之后才可比。
+ALGORITHM_NAME = "shared_shingle+sequence_matcher+merged_evidence_v5"
 NORMALIZATION_VERSION = "norm-v4"
 
 
 @dataclass
 class AlignedGroup:
-    """一组连续的相似片段。
-
-    ``blocks`` 保存组内每一段匹配区间（规范化坐标），用于把「相似」精确
-    还原到原文：一段证据里可能包含多个不连续的相似区间，界面需要分别
-    高亮，不能合并成一整块。
-    """
-
     a_start: int
     a_end: int
     b_start: int
@@ -82,133 +85,199 @@ class TextMatch:
     b_start: int
     b_end: int
     matched_chars: int
+    # 单条证据的相似度就是局部一致度；chunk_similarity 供展示参考
     similarity: float
-    effective_similarity: float
-    containment: float
-    effective_containment: float
     local_ratio: float
-    intersection_size: int
-    union_size: int
-    effective_intersection_size: int
-    effective_union_size: int
-    baseline_ratio: float
+    chunk_similarity: float
+    effective_chars: int
+    repetition: float
+    low_information: bool
     excluded_by_tender: bool
+    public_ratio: float
+    # 合并后两侧的规范化文本
     text: str
+    text_b: str
+    # 合并后两侧的原文（展示与导出使用）
+    original_a: str = ""
+    original_b: str = ""
     localization_status: str = "local"
-    # 组内每一段相似区间在规范化文本上的坐标（两侧各一份）
-    intervals_a: list[tuple[int, int]] = field(default_factory=list)
-    intervals_b: list[tuple[int, int]] = field(default_factory=list)
+    # 成员证据：单条证据时只有自己；融合后保留全部成员用于定位
+    members: list["TextMatch"] = field(default_factory=list)
+    # 全局字符流偏移（用于相邻融合）
+    a_stream_start: int = 0
+    a_stream_end: int = 0
+    b_stream_start: int = 0
+    b_stream_end: int = 0
+    # 去重阶段被本证据吸收的同内容命中数（展示为「合并重复 N 处」）
+    duplicate_count: int = 0
 
+    @property
+    def intervals_a(self) -> list[tuple[int, int]]:
+        return [(member.a_start, member.a_end) for member in (self.members or [self])]
 
-@dataclass
-class SimilarityStats:
-    jaccard: float
-    effective_jaccard: float
-    containment: float
-    effective_containment: float
-    intersection_size: int
-    union_size: int
-    effective_intersection_size: int
-    effective_union_size: int
-    baseline_ratio: float
+    @property
+    def intervals_b(self) -> list[tuple[int, int]]:
+        return [(member.b_start, member.b_end) for member in (self.members or [self])]
 
+    # ---- 兼容旧字段：历史结果与导出模板仍可能读取这些名字 ----
+    @property
+    def effective_similarity(self) -> float:
+        return round(self.similarity * (1 - self.public_ratio), 4)
 
-def _stats(set_a: set[int], set_b: set[int], tender: set[int]) -> SimilarityStats:
-    intersection = set_a & set_b
-    union = set_a | set_b
-    effective_intersection = intersection - tender
-    effective_union = union - tender
-    min_size = min(len(set_a), len(set_b))
-    effective_min_size = min(len(set_a - tender), len(set_b - tender))
-    return SimilarityStats(
-        jaccard=len(intersection) / len(union) if union else 0.0,
-        effective_jaccard=(
-            len(effective_intersection) / len(effective_union) if effective_union else 0.0
-        ),
-        containment=len(intersection) / min_size if min_size else 0.0,
-        effective_containment=(
-            len(effective_intersection) / effective_min_size if effective_min_size else 0.0
-        ),
-        intersection_size=len(intersection),
-        union_size=len(union),
-        effective_intersection_size=len(effective_intersection),
-        effective_union_size=len(effective_union),
-        baseline_ratio=len(union & tender) / len(union) if union else 0.0,
-    )
+    @property
+    def baseline_ratio(self) -> float:
+        return self.public_ratio
+
+    @property
+    def containment(self) -> float:
+        return self.chunk_similarity
 
 
 class TextIndex:
-    """项目级文本索引：同一任务的所有投标人 Chunk 进入统一候选检索范围。
+    """项目级文本索引：字符级 3-gram 倒排，精确召回共享数达标的块对。
 
-    索引键含算法参数版本（由 MinHashLSH 实例承载），不同配置的签名不会混用。
-    只保存签名和 Chunk 引用，Shingle 集合在比较时按需计算，控制内存占用。
+    只保存 Shingle 集合和 Chunk 引用；不同的规则快照各建一个索引，签名不会混用。
     """
 
     def __init__(self, rules: dict):
         self.rules = rules
         self.shingle_size = int(rules["text_shingle_size"])
-        self.num_perm = int(rules["text_minhash_num_perm"])
-        self.threshold = float(rules["text_lsh_threshold"])
-        self.hasher = MinHasher(self.num_perm)
-        self.lsh = MinHashLSH(self.num_perm, self.threshold)
         self.chunks: dict[str, TextChunk] = {}
-        self.signatures: dict[str, np.ndarray] = {}
+        self.shingle_sets: dict[str, set[int]] = {}
+        self._buckets: dict[int, list[str]] = defaultdict(list)
 
     def add_chunks(self, chunks: list[TextChunk]) -> None:
         for chunk in chunks:
             if not chunk.normalized:
                 continue
-            signature = self.hasher.signature(
-                shingle_set(chunk.normalized, self.shingle_size)
-            )
+            values = _shingle_set(chunk.normalized, self.shingle_size)
             self.chunks[chunk.chunk_id] = chunk
-            self.signatures[chunk.chunk_id] = signature
-            self.lsh.add(chunk.chunk_id, signature)
-
-    @property
-    def lsh_params(self) -> dict:
-        return {
-            "bands": self.lsh.params.bands,
-            "rows": self.lsh.params.rows,
-            "threshold": self.threshold,
-            "num_perm": self.num_perm,
-        }
+            self.shingle_sets[chunk.chunk_id] = values
+            for value in values:
+                self._buckets[value].append(chunk.chunk_id)
 
     def candidates_between(
         self,
         chunks_a: list[TextChunk],
         chunks_b: list[TextChunk],
     ) -> list[tuple[TextChunk, TextChunk, int]]:
-        """A、B 两家投标人之间的候选 Chunk 对，按 LSH 命中 band 数排序。"""
+        """按共享 3-gram 的绝对数量召回块对，从多到少截断。"""
         target_ids = {chunk.chunk_id for chunk in chunks_b}
         if not target_ids:
             return []
-        votes_by_pair: dict[tuple[str, str], int] = {}
+        counts: dict[tuple[str, str], int] = defaultdict(int)
         for chunk in chunks_a:
-            signature = self.signatures.get(chunk.chunk_id)
-            if signature is None:
+            values = self.shingle_sets.get(chunk.chunk_id)
+            if values is None or len(values) < _MIN_INFORMATIVE_SHINGLES:
                 continue
-            for candidate_id, votes in self.lsh.query(signature, exclude=chunk.chunk_id).items():
-                if candidate_id not in target_ids:
-                    continue
-                key = (chunk.chunk_id, candidate_id)
-                if votes > votes_by_pair.get(key, 0):
-                    votes_by_pair[key] = votes
+            for value in values:
+                for candidate_id in self._buckets.get(value, ()):  # 倒排精确召回
+                    if candidate_id in target_ids:
+                        counts[(chunk.chunk_id, candidate_id)] += 1
 
-        ordered = sorted(votes_by_pair.items(), key=lambda item: item[1], reverse=True)
-        limit = int(self.rules["max_candidate_pairs"])
-        if len(ordered) > limit:
-            ordered = ordered[:limit]
+        ranked: list[tuple[tuple[str, str], int]] = []
+        for pair, shared in counts.items():
+            if shared < MIN_SHARED_SHINGLES:
+                continue
+            smaller = min(
+                len(self.shingle_sets[pair[0]]), len(self.shingle_sets[pair[1]])
+            )
+            if smaller and shared / smaller < MIN_SHARED_RATIO:
+                continue
+            ranked.append((pair, shared))
+        ranked.sort(key=lambda item: item[1], reverse=True)
+        limit = int(self.rules.get("max_candidate_pairs", _MAX_CANDIDATE_PAIRS))
         return [
-            (self.chunks[key[0]], self.chunks[key[1]], votes)
-            for key, votes in ordered
+            (self.chunks[key[0]], self.chunks[key[1]], shared)
+            for key, shared in ranked[:limit]
         ]
+
+    def candidates_for(self, chunk_id: str) -> list[TextChunk]:
+        """返回与指定块共享 3-gram 达标的其它块（模板画像使用）。"""
+        values = self.shingle_sets.get(chunk_id)
+        if not values or len(values) < _MIN_INFORMATIVE_SHINGLES:
+            return []
+        counts: dict[str, int] = defaultdict(int)
+        for value in values:
+            for candidate_id in self._buckets.get(value, ()):
+                if candidate_id != chunk_id:
+                    counts[candidate_id] += 1
+        result = []
+        for candidate_id, shared in counts.items():
+            other = self.shingle_sets[candidate_id]
+            if shared < MIN_SHARED_SHINGLES:
+                continue
+            smaller = min(len(values), len(other))
+            if smaller and shared / smaller >= MIN_SHARED_RATIO:
+                result.append(self.chunks[candidate_id])
+        return result
+
+
+# --------------------------------------------------------------------------- 基础度量
+
+
+def _shingle_set(text: str, size: int) -> set[int]:
+    if not text:
+        return set()
+    if len(text) < size:
+        return {stable_hash(text)}
+    return {stable_hash(text[i : i + size]) for i in range(len(text) - size + 1)}
+
+
+def repetition_ratio(normalized: str, size: int = SHINGLE_SIZE) -> float:
+    total = len(normalized) - size + 1
+    if total <= 0:
+        return 1.0
+    return len(_shingle_set(normalized, size)) / total
+
+
+def content_profile(
+    text_a: str, text_b: str, size: int = SHINGLE_SIZE
+) -> tuple[int, float, bool]:
+    """返回 (有效字数, 重复度, 是否模板化重复文本)。
+
+    有效字数取两侧「去重 3-gram 数」的较小值；同一句样板话复制多遍时，
+    去重后信息量很小，不能凭原始字数刷出高相似度。
+    """
+    norm_a = normalize_with_map(text_a)[0]
+    norm_b = normalize_with_map(text_b)[0]
+    unique_a = len(_shingle_set(norm_a, size))
+    unique_b = len(_shingle_set(norm_b, size))
+    repetition = round(
+        min(repetition_ratio(norm_a, size), repetition_ratio(norm_b, size)), 3
+    )
+    return min(unique_a, unique_b), repetition, repetition < LOW_INFO_REPETITION
+
+
+def _tender_coverage(text: str, tender: TenderBaseline | None) -> float:
+    if tender is None or not text:
+        return 0.0
+    return float(tender.coverage_ratio(text))
+
+
+def _deduct_public(
+    effective_chars: int,
+    norm_a: str,
+    norm_b: str,
+    tender: TenderBaseline | None,
+    exclusion_ratio: float,
+) -> tuple[int, bool, float]:
+    """按两侧公共占比折算有效字数；取较小值保证 A/B 顺序无关。"""
+    if tender is None:
+        return effective_chars, False, 0.0
+    public = min(_tender_coverage(norm_a, tender), _tender_coverage(norm_b, tender))
+    if public <= 0:
+        return effective_chars, False, 0.0
+    remaining = max(0, round(effective_chars * (1 - public)))
+    return remaining, public >= exclusion_ratio, round(public, 4)
+
+
+# --------------------------------------------------------------------------- 局部对齐
 
 
 def _align_chunks(
     chunk_a: TextChunk, chunk_b: TextChunk, rules: dict
 ) -> list[AlignedGroup]:
-    """返回局部对齐得到的连续相似片段组。"""
     na, nb = chunk_a.normalized, chunk_b.normalized
     if not na or not nb:
         return []
@@ -222,21 +291,16 @@ def _align_chunks(
         if groups:
             group = groups[-1]
             last = group[-1]
-            last_a_end = last.a + last.size
-            last_b_end = last.b + last.size
             gap_ok = (
-                match.a - last_a_end <= _GAP_TOLERANCE
-                and match.b - last_b_end <= _GAP_TOLERANCE
+                match.a - (last.a + last.size) <= _GAP_TOLERANCE
+                and match.b - (last.b + last.size) <= _GAP_TOLERANCE
             )
-            if gap_ok:
-                # 只有合并后仍保持足够局部密度时才合并，避免把零散的单字命中
-                # 串成一个跨越整段文本的“伪相似片段”
+            # 桥接块本身要够长，否则「本项目」这类巧合会串起两段无关文本
+            if gap_ok and match.size >= _MIN_GROUP_BRIDGE:
                 first = group[0]
-                new_a_end = match.a + match.size
-                new_b_end = match.b + match.size
-                new_span = max(new_a_end - first.a, new_b_end - first.b)
-                new_matched = sum(item.size for item in group) + match.size
-                if new_span and new_matched / new_span >= _MIN_LOCAL_RATIO:
+                span = max(match.a + match.size - first.a, match.b + match.size - first.b)
+                matched = sum(item.size for item in group) + match.size
+                if span and matched / span >= _MIN_LOCAL_RATIO:
                     group.append(match)
                     continue
         groups.append([match])
@@ -244,10 +308,15 @@ def _align_chunks(
     minimum = int(rules["text_min_match_chars"])
     results: list[AlignedGroup] = []
     for group in groups:
+        # 修剪组首尾的短块：边界处的巧合重合会把两侧真正不同的文字框进来
+        while len(group) > 1 and group[0].size < _MIN_GROUP_BRIDGE:
+            group.pop(0)
+        while len(group) > 1 and group[-1].size < _MIN_GROUP_BRIDGE:
+            group.pop()
         first, last = group[0], group[-1]
         a_start, a_end = first.a, last.a + last.size
         b_start, b_end = first.b, last.b + last.size
-        matched = sum(match.size for match in group)
+        matched = sum(item.size for item in group)
         if matched < minimum:
             continue
         span = max(a_end - a_start, b_end - b_start)
@@ -271,203 +340,433 @@ def _align_chunks(
     return results
 
 
+# --------------------------------------------------------------------------- 匹配
+
+
+def _cross_type_noise(chunk_a: TextChunk, chunk_b: TextChunk, matched: int, rules: dict) -> bool:
+    if chunk_a.content_type == chunk_b.content_type:
+        return False
+    if "general" in (chunk_a.content_type, chunk_b.content_type):
+        return False
+    return matched < int(rules.get("text_cross_type_guard_chars", 120))
+
+
+def _make_match(
+    chunk_a: TextChunk,
+    chunk_b: TextChunk,
+    a_start: int,
+    a_end: int,
+    b_start: int,
+    b_end: int,
+    matched: int,
+    similarity: float,
+    chunk_similarity: float,
+    rules: dict,
+    tender: TenderBaseline | None,
+) -> TextMatch:
+    norm_a = chunk_a.normalized[a_start:a_end]
+    norm_b = chunk_b.normalized[b_start:b_end]
+    shingle_size = int(rules["text_shingle_size"])
+    effective, repetition, low_info = content_profile(norm_a, norm_b, shingle_size)
+    effective, excluded, public = _deduct_public(
+        effective,
+        norm_a,
+        norm_b,
+        tender,
+        float(rules.get("tender_exclusion_ratio", TENDER_EXCLUSION_RATIO)),
+    )
+    return TextMatch(
+        chunk_a=chunk_a,
+        chunk_b=chunk_b,
+        a_start=a_start,
+        a_end=a_end,
+        b_start=b_start,
+        b_end=b_end,
+        matched_chars=matched,
+        similarity=round(similarity, 4),
+        local_ratio=round(similarity, 4),
+        chunk_similarity=round(chunk_similarity, 4),
+        effective_chars=effective,
+        repetition=repetition,
+        low_information=low_info,
+        excluded_by_tender=excluded,
+        public_ratio=public,
+        text=norm_a,
+        text_b=norm_b,
+        original_a=_original_slice(chunk_a, a_start, a_end),
+        original_b=_original_slice(chunk_b, b_start, b_end),
+        a_stream_start=getattr(chunk_a, "stream_start", 0)
+        + _chunk_text_offset(chunk_a, a_start),
+        a_stream_end=getattr(chunk_a, "stream_start", 0)
+        + _chunk_text_offset(chunk_a, a_end),
+        b_stream_start=getattr(chunk_b, "stream_start", 0)
+        + _chunk_text_offset(chunk_b, b_start),
+        b_stream_end=getattr(chunk_b, "stream_start", 0)
+        + _chunk_text_offset(chunk_b, b_end),
+        localization_status="local",
+    )
+
+
+def _chunk_text_offset(chunk: TextChunk, norm_offset: int) -> int:
+    """规范化偏移 → 块文本（chunk.text）偏移。
+
+    ``ChunkSegment.index_map`` 记录规范化字符到 block 原文的映射；块文本由各
+    segment 的原文切片以换行连接而成，这里逐段累计即可换算。
+
+    测试里常用只带 ``normalized`` 的轻量 chunk，没有 segments 时按规范化
+    偏移近似即可，不能因此让整个比对失败。
+    """
+    total = len(chunk.normalized)
+    if norm_offset <= 0:
+        return 0
+    segments = getattr(chunk, "segments", None)
+    if not segments:
+        return min(norm_offset, total)
+    if norm_offset >= total:
+        return len(getattr(chunk, "text", ""))
+    cursor_norm = 0
+    cursor_text = 0
+    for segment in segments:
+        size = len(segment.normalized)
+        if norm_offset < cursor_norm + size:
+            local = max(0, min(norm_offset - cursor_norm, size - 1))
+            if not segment.index_map:
+                return cursor_text
+            original = segment.index_map[local]
+            return cursor_text + max(0, original - segment.start)
+        cursor_norm += size
+        cursor_text += len(segment.content) + 1
+    return len(getattr(chunk, "text", ""))
+
+
+def _original_slice(chunk: TextChunk, start: int, end: int) -> str:
+    """把规范化区间直接映射回原文片段（跨 segment 时用换行连接）。"""
+    if not hasattr(chunk, "_iter_original"):
+        # 轻量 chunk（测试/兼容旧调用）没有原文映射，退回规范化文本切片
+        return chunk.normalized[max(0, start) : max(0, end)]
+    pieces = []
+    for segment, orig_start, orig_end in chunk._iter_original(start, end):  # noqa: SLF001
+        pieces.append(segment.block.content[orig_start:orig_end])
+    return "\n".join(pieces)
+
+
 def match_chunks(
     candidates: list[tuple[TextChunk, TextChunk, int]],
     tender: TenderBaseline | None = None,
     *,
     thresholds: dict | None = None,
 ) -> tuple[list[TextMatch], dict]:
-    """对 LSH 候选做 Jaccard 精确计算和局部对齐。"""
+    """对候选块对做局部对齐、公共内容扣减与证据融合。"""
     rules = text_thresholds(thresholds)
     shingle_size = int(rules["text_shingle_size"])
     minimum_block = int(rules["text_min_block_chars"])
-    similarity_floor = float(rules["text_similarity"])
-    tender_hashes = tender.hashes if tender else set()
-
-    cross_type_guard = int(rules["text_cross_type_guard_chars"])
+    tender_baseline = tender if isinstance(tender, TenderBaseline) else None
+    exclusion_ratio = float(rules.get("tender_exclusion_ratio", TENDER_EXCLUSION_RATIO))
 
     shingle_cache: dict[int, set[int]] = {}
+
+    def set_of(chunk: TextChunk) -> set[int]:
+        key = id(chunk)
+        if key not in shingle_cache:
+            shingle_cache[key] = _shingle_set(chunk.normalized, shingle_size)
+        return shingle_cache[key]
+
     matches: list[TextMatch] = []
     stats = {
         "candidate_count": len(candidates),
         "local_match_count": 0,
         "result_count": 0,
         "block_level_count": 0,
-        # 跨章节类型（如技术标 vs 商务标）的零散命中被判定为噪声而不成证据
         "cross_type_skipped": 0,
+        "merged_group_count": 0,
     }
-
-    def cross_type_noise(chunk_a: TextChunk, chunk_b: TextChunk, matched: int) -> bool:
-        """跨章节类型的命中是否需要「长段」才成立。
-
-        同一段套话同时出现在甲公司技术标和乙公司商务标里，多数是通用表述，
-        不是可举证的同源编写；但真正整段搬家（≥ cross_type_guard 字）的情形
-        仍然保留——那反而说明两家连章节归属都抄错了。
-        """
-        if chunk_a.content_type == chunk_b.content_type:
-            return False
-        # 任一侧未能归类时按「同类型」处理，避免因为分类失败而丢证据
-        if "general" in (chunk_a.content_type, chunk_b.content_type):
-            return False
-        return matched < cross_type_guard
 
     for chunk_a, chunk_b, _votes in candidates:
         if len(chunk_a.normalized) < minimum_block or len(chunk_b.normalized) < minimum_block:
             continue
-        # 用对象身份做缓存键：即使调用方传入的 chunk_id 重复，也不能串用 Shingle 集合
-        set_a = shingle_cache.get(id(chunk_a))
-        if set_a is None:
-            set_a = shingle_set(chunk_a.normalized, shingle_size)
-            shingle_cache[id(chunk_a)] = set_a
-        set_b = shingle_cache.get(id(chunk_b))
-        if set_b is None:
-            set_b = shingle_set(chunk_b.normalized, shingle_size)
-            shingle_cache[id(chunk_b)] = set_b
-
-        similarity = _stats(set_a, set_b, tender_hashes)
+        set_a, set_b = set_of(chunk_a), set_of(chunk_b)
+        union = set_a | set_b
+        chunk_similarity = len(set_a & set_b) / len(union) if union else 0.0
 
         local = _align_chunks(chunk_a, chunk_b, rules)
         if local:
             for group in local:
-                a_start, a_end = group.a_start, group.a_end
-                b_start, b_end = group.b_start, group.b_end
-                matched, local_ratio = group.matched, group.local_ratio
-                if (
-                    similarity.jaccard < _MIN_BLOCK_CONTAINMENT
-                    and similarity.containment < _MIN_BLOCK_CONTAINMENT
-                    and matched < _MIN_LONG_MATCH_CHARS
-                ):
-                    continue
-                if cross_type_noise(chunk_a, chunk_b, matched):
+                if _cross_type_noise(chunk_a, chunk_b, group.matched, rules):
                     stats["cross_type_skipped"] += 1
                     continue
                 stats["local_match_count"] += 1
-                text = chunk_a.normalized[a_start:a_end]
-                baseline_ratio = tender.coverage_ratio(text) if tender else 0.0
-                matches.append(
-                    TextMatch(
-                        chunk_a=chunk_a,
-                        chunk_b=chunk_b,
-                        a_start=a_start,
-                        a_end=a_end,
-                        b_start=b_start,
-                        b_end=b_end,
-                        matched_chars=matched,
-                        similarity=round(similarity.jaccard, 4),
-                        effective_similarity=round(similarity.effective_jaccard, 4),
-                        containment=round(similarity.containment, 4),
-                        effective_containment=round(similarity.effective_containment, 4),
-                        local_ratio=round(local_ratio, 4),
-                        intersection_size=similarity.intersection_size,
-                        union_size=similarity.union_size,
-                        effective_intersection_size=similarity.effective_intersection_size,
-                        effective_union_size=similarity.effective_union_size,
-                        baseline_ratio=round(baseline_ratio, 4),
-                        excluded_by_tender=(
-                            baseline_ratio >= float(rules["tender_exclusion_ratio"])
-                        ),
-                        text=text,
-                        intervals_a=[(item[0], item[1]) for item in group.blocks],
-                        intervals_b=[(item[2], item[3]) for item in group.blocks],
-                    )
+                match = _make_match(
+                    chunk_a,
+                    chunk_b,
+                    group.a_start,
+                    group.a_end,
+                    group.b_start,
+                    group.b_end,
+                    group.matched,
+                    group.local_ratio,
+                    chunk_similarity,
+                    rules,
+                    tender_baseline,
                 )
+                matches.append(match)
             continue
 
-        # 局部对齐没有可用片段，但块级相似度足够高：保留块级结果并标记定位方式
-        full_pass = (
-            similarity.jaccard >= similarity_floor
-            or similarity.containment >= 0.8
-            or similarity.effective_jaccard >= similarity_floor
-            or similarity.effective_containment >= 0.8
-        )
-        block_matched = min(len(chunk_a.normalized), len(chunk_b.normalized))
-        if (
-            full_pass
-            and block_matched >= int(rules["text_min_match_chars"])
-            and not cross_type_noise(chunk_a, chunk_b, block_matched)
-        ):
-            text = chunk_a.normalized
-            baseline_ratio = tender.coverage_ratio(text) if tender else 0.0
+        # 局部对齐失败时的整块兜底：两块几乎就是一个整体，却被分块边界切碎
+        smaller = min(len(set_a), len(set_b))
+        if smaller and len(set_a & set_b) / smaller >= WHOLE_CHUNK_RATIO:
+            matched = len(set_a & set_b)
+            ratio = matched / max(1, len(union))
+            if matched < int(rules["text_min_match_chars"]):
+                continue
+            if _cross_type_noise(chunk_a, chunk_b, matched, rules):
+                stats["cross_type_skipped"] += 1
+                continue
             stats["block_level_count"] += 1
-            matches.append(
-                TextMatch(
-                    chunk_a=chunk_a,
-                    chunk_b=chunk_b,
-                    a_start=0,
-                    a_end=len(chunk_a.normalized),
-                    b_start=0,
-                    b_end=len(chunk_b.normalized),
-                    matched_chars=block_matched,
-                    similarity=round(similarity.jaccard, 4),
-                    effective_similarity=round(similarity.effective_jaccard, 4),
-                    containment=round(similarity.containment, 4),
-                    effective_containment=round(similarity.effective_containment, 4),
-                    local_ratio=round(similarity.jaccard, 4),
-                    intersection_size=similarity.intersection_size,
-                    union_size=similarity.union_size,
-                    effective_intersection_size=similarity.effective_intersection_size,
-                    effective_union_size=similarity.effective_union_size,
-                    baseline_ratio=round(baseline_ratio, 4),
-                    excluded_by_tender=(
-                        baseline_ratio >= float(rules["tender_exclusion_ratio"])
-                    ),
-                    text=text,
-                    localization_status="block_level",
-                    intervals_a=[(0, len(chunk_a.normalized))],
-                    intervals_b=[(0, len(chunk_b.normalized))],
+            match = _make_match(
+                chunk_a,
+                chunk_b,
+                0,
+                len(chunk_a.normalized),
+                0,
+                len(chunk_b.normalized),
+                matched,
+                ratio,
+                chunk_similarity,
+                rules,
+                tender_baseline,
+            )
+            match.localization_status = "block_level"
+            matches.append(match)
+
+    # 相邻证据融合：同对文件、同类别、两侧间隔都不超过 MERGE_GAP_CHARS
+    chunks_a = sorted(
+        {id(m.chunk_a): m.chunk_a for m in matches}.values(),
+        key=lambda c: getattr(c, "stream_start", 0),
+    )
+    chunks_b = sorted(
+        {id(m.chunk_b): m.chunk_b for m in matches}.values(),
+        key=lambda c: getattr(c, "stream_start", 0),
+    )
+    matches, merged_groups = _merge_adjacent_matches(
+        matches, chunks_a, chunks_b, tender_baseline, exclusion_ratio, rules
+    )
+    stats["merged_group_count"] = merged_groups
+    matches.sort(key=lambda m: (m.matched_chars, m.local_ratio), reverse=True)
+
+    deduped: list[TextMatch] = []
+    seen: dict[tuple[int, int], TextMatch] = {}
+    for match in matches:
+        # 用完整文本指纹而不是前 80 字：开头相同、结尾不同的两段证据不能误合并。
+        key = (stable_hash(match.text), stable_hash(match.text_b))
+        existing = seen.get(key)
+        if existing is not None:
+            existing.duplicate_count += 1 + match.duplicate_count
+            continue
+        seen[key] = match
+        deduped.append(match)
+    limit = int(rules.get("max_matches_per_pair", _MAX_MATCHES_PER_PAIR))
+    deduped = deduped[:limit]
+    stats["result_count"] = len(deduped)
+    return deduped, stats
+
+
+# --------------------------------------------------------------------------- 相邻证据融合
+
+
+def _text_between(chunks: list[TextChunk], start: int, end: int) -> str:
+    if end <= start:
+        return ""
+    parts: list[str] = []
+    for chunk in chunks:
+        chunk_start = chunk.stream_start
+        chunk_end = chunk_start + len(chunk.text)
+        if chunk_end <= start:
+            continue
+        if chunk_start >= end:
+            break
+        lo = max(start, chunk_start) - chunk_start
+        hi = min(end, chunk_end) - chunk_start
+        if lo < hi:
+            parts.append(chunk.text[lo:hi])
+    return "".join(parts)
+
+
+def _can_merge(left: TextMatch, right: TextMatch, gap: int) -> bool:
+    if getattr(left.chunk_a, "file_id", "") != getattr(right.chunk_a, "file_id", ""):
+        return False
+    if getattr(left.chunk_b, "file_id", "") != getattr(right.chunk_b, "file_id", ""):
+        return False
+    if right.b_stream_start < left.b_stream_start:
+        return False
+    # 只融合同类证据：公共内容与有效雷同混在一起会丢失豁免标记
+    if right.excluded_by_tender != left.excluded_by_tender:
+        return False
+    if right.low_information != left.low_information:
+        return False
+    a_gap = right.a_stream_start - left.a_stream_end
+    b_gap = right.b_stream_start - left.b_stream_end
+    if a_gap < -_MERGE_OVERLAP_TOLERANCE or b_gap < -_MERGE_OVERLAP_TOLERANCE:
+        return False
+    return a_gap <= gap and b_gap <= gap
+
+
+def _finalize_group(
+    group: list[TextMatch],
+    chunks_a: list[TextChunk],
+    chunks_b: list[TextChunk],
+    tender: TenderBaseline | None,
+    exclusion_ratio: float,
+    rules: dict,
+) -> TextMatch:
+    if len(group) == 1:
+        return group[0]
+    first = group[0]
+    a_start = min(m.a_stream_start for m in group)
+    a_end = max(m.a_stream_end for m in group)
+    b_start = min(m.b_stream_start for m in group)
+    b_end = max(m.b_stream_end for m in group)
+    original_a = _text_between(chunks_a, a_start, a_end)
+    original_b = _text_between(chunks_b, b_start, b_end)
+    norm_a = normalize_with_map(original_a)[0]
+    norm_b = normalize_with_map(original_b)[0]
+    denominator = max(1, len(norm_a), len(norm_b))
+    matched = min(sum(m.matched_chars for m in group), denominator)
+    similarity = matched / denominator
+    shingle_size = int(rules["text_shingle_size"])
+    effective, repetition, low_info = content_profile(norm_a, norm_b, shingle_size)
+    effective, excluded, public = _deduct_public(
+        effective, norm_a, norm_b, tender, exclusion_ratio
+    )
+    set_a = _shingle_set(norm_a, shingle_size)
+    set_b = _shingle_set(norm_b, shingle_size)
+    union = set_a | set_b
+    return TextMatch(
+        chunk_a=first.chunk_a,
+        chunk_b=first.chunk_b,
+        a_start=first.a_start,
+        a_end=first.a_end,
+        b_start=first.b_start,
+        b_end=first.b_end,
+        matched_chars=matched,
+        similarity=round(similarity, 4),
+        local_ratio=round(similarity, 4),
+        chunk_similarity=round(len(set_a & set_b) / len(union), 4) if union else 0.0,
+        effective_chars=effective,
+        repetition=repetition,
+        low_information=low_info,
+        excluded_by_tender=excluded,
+        public_ratio=public,
+        text=norm_a,
+        text_b=norm_b,
+        original_a=original_a,
+        original_b=original_b,
+        localization_status=first.localization_status,
+        members=list(group),
+        a_stream_start=a_start,
+        a_stream_end=a_end,
+        b_stream_start=b_start,
+        b_stream_end=b_end,
+    )
+
+
+def _covers(outer: TextMatch, inner: TextMatch) -> bool:
+    """长片段是否完整覆盖短片段（两侧区间都要被包住）。"""
+    if outer is inner:
+        return False
+    outer_span = (outer.a_stream_end - outer.a_stream_start) + (
+        outer.b_stream_end - outer.b_stream_start
+    )
+    inner_span = (inner.a_stream_end - inner.a_stream_start) + (
+        inner.b_stream_end - inner.b_stream_start
+    )
+    return (
+        outer_span > inner_span
+        and outer.a_stream_start <= inner.a_stream_start
+        and inner.a_stream_end <= outer.a_stream_end
+        and outer.b_stream_start <= inner.b_stream_start
+        and inner.b_stream_end <= outer.b_stream_end
+    )
+
+
+def _merge_adjacent_matches(
+    matches: list[TextMatch],
+    chunks_a: list[TextChunk],
+    chunks_b: list[TextChunk],
+    tender: TenderBaseline | None,
+    exclusion_ratio: float,
+    rules: dict,
+) -> tuple[list[TextMatch], int]:
+    if not matches:
+        return matches, 0
+    gap = int(rules.get("merge_gap_chars", settings.merge_gap_chars))
+    by_pair: dict[tuple[str, str], list[TextMatch]] = defaultdict(list)
+    for match in matches:
+        by_pair[
+            (
+                getattr(match.chunk_a, "file_id", ""),
+                getattr(match.chunk_b, "file_id", ""),
+            )
+        ].append(match)
+
+    merged: list[TextMatch] = []
+    group_count = 0
+    for group_matches in by_pair.values():
+        group_matches.sort(key=lambda m: (m.a_stream_start, m.b_stream_start))
+        # 不能只和「上一条」比较：同一段文字的多处局部命中会交错排序，
+        # 一条短命中夹在两条首尾相接的长命中之间时，按链式贪心就永远合不上。
+        # 这里对每条命中尝试并入所有已存在的组，取两侧间隔最小的那个。
+        groups: list[list[TextMatch]] = []
+        for match in group_matches:
+            best: list[TextMatch] | None = None
+            best_distance: int | None = None
+            for group in groups:
+                left = group[-1]
+                if not _can_merge(left, match, gap):
+                    continue
+                distance = max(
+                    match.a_stream_start - left.a_stream_end,
+                    match.b_stream_start - left.b_stream_end,
+                )
+                if best is None or best_distance is None or distance < best_distance:
+                    best, best_distance = group, distance
+            if best is None:
+                groups.append([match])
+            else:
+                best.append(match)
+        for group in groups:
+            if len(group) > 1:
+                group_count += 1
+            merged.append(
+                _finalize_group(
+                    group, chunks_a, chunks_b, tender, exclusion_ratio, rules
                 )
             )
 
-    matches.sort(key=lambda item: (item.matched_chars, item.local_ratio), reverse=True)
-    matches = matches[: int(rules["max_matches_per_pair"])]
-    stats["result_count"] = len(matches)
-    return matches, stats
+    # 融合后的长片段如果完整覆盖了另一条短命中，后者不再单独成证据；
+    # 计入 duplicate_count，既保留可解释的重复次数，也避免计数虚高。
+    merged.sort(
+        key=lambda m: (m.a_stream_end - m.a_stream_start)
+        + (m.b_stream_end - m.b_stream_start),
+        reverse=True,
+    )
+    retained: list[TextMatch] = []
+    for match in merged:
+        container = next((kept for kept in retained if _covers(kept, match)), None)
+        if container is not None:
+            container.duplicate_count += 1 + match.duplicate_count
+            continue
+        retained.append(match)
+    return retained, group_count
 
 
-def find_text_matches(
-    blocks_a: list[BlockRef],
-    blocks_b: list[BlockRef],
-    tender_shingles: set[int] | TenderBaseline | None = None,
-    *,
-    thresholds: dict | None = None,
-) -> list[TextMatch]:
-    """兼容旧调用：直接传入两家企业的文本块列表。
-
-    新流程（analysis_service）会预先构建 Chunk 和项目级 TextIndex，避免每个
-    企业组合重复计算签名；这个函数主要服务于单测和独立调用。
-    """
-    rules = text_thresholds(thresholds)
-    chunks_a = build_chunks(blocks_a, rules)
-    chunks_b = build_chunks(blocks_b, rules)
-    index = TextIndex(rules)
-    index.add_chunks(chunks_a + chunks_b)
-    tender = _ensure_baseline(tender_shingles, int(rules["text_shingle_size"]))
-    candidates = index.candidates_between(chunks_a, chunks_b)
-    matches, _ = match_chunks(candidates, tender, thresholds=thresholds)
-    return matches
+# --------------------------------------------------------------------------- 证据
 
 
-def _ensure_baseline(
-    tender: set[int] | TenderBaseline | None, shingle_size: int
-) -> TenderBaseline | None:
-    if tender is None:
-        return None
-    if isinstance(tender, TenderBaseline):
-        return tender
-    return TenderBaseline.from_hashes(tender, shingle_size)
+def _severity_placeholder() -> str:
+    """单条文本证据不再定级；等级只属于企业组合（PairResult.text_risk）。"""
+    return RiskLevel.NONE.value
 
 
-def _severity(matched: int, local_ratio: float) -> str:
-    if matched >= 300 and local_ratio >= 0.9:
-        return RiskLevel.HIGH.value
-    if matched >= 120 or local_ratio >= 0.9:
-        return RiskLevel.MEDIUM.value
-    return RiskLevel.LOW.value
-
-
-# 封面/目录类文本：项目名称、投标人名称、日期、编制人这些都是每家都要写的
-# 通用字段，雷同本身没有信息量。判断口径是「标签堆砌 + 没有成句正文」：
-# 封面由多个字段标签与日期组成，几乎没有句末标点；正文段落则相反。
 _COVER_FIELD_PATTERN = re.compile(
     r"投标文件|投标人|投标单位|项目名称|工程名称|采购项目|招标编号|项目编号"
     r"|编制单位|编制人|日期|年月日|正本|副本|标段|包号|封面|投标函|目录"
@@ -481,38 +780,49 @@ def _cover_only(text: str) -> bool:
     """文本是否是封面/目录字段的堆砌（而非成句正文）。"""
     if not text:
         return False
-    # 有成句正文的段落不是封面，即使顺带提到了「投标人」「项目名称」
     if len(_SENTENCE_END.findall(text)) >= 2:
         return False
     markers = len(set(_COVER_FIELD_PATTERN.findall(text)))
     if markers < _COVER_MARKER_MIN:
         return False
-    # 去掉标签、日期与数字后，剩下的「实质内容」很少
     stripped = _DATE_PATTERN.sub("", _COVER_FIELD_PATTERN.sub("", text))
     stripped = re.sub(r"[0-9０-９\s:：\-—_.．、（）()]", "", stripped)
     return len(stripped) <= 20
 
 
-def _original_intervals(
-    chunk: TextChunk, intervals: list[tuple[int, int]]
-) -> list[dict]:
-    """把规范化坐标上的相似区间还原成原文坐标。
-
-    返回的每一项都带 block_id 与 page_index，界面可以据此把相似片段
-    精确落到原始文件的文本块上。
-    """
-    result: list[dict] = []
-    for start, end in intervals:
-        for item in chunk.original_ranges(start, end):
-            result.append(
-                {
-                    "block_id": item.get("block_id"),
-                    "page_index": item.get("page_index"),
-                    "start": int(item.get("start") or 0),
-                    "end": int(item.get("end") or 0),
-                }
-            )
-    return result
+def _match_sources(match: TextMatch) -> tuple[dict, dict, list[dict], list[dict]]:
+    """汇总成员证据的原文区间与两侧来源。"""
+    members = match.members or [match]
+    first_a = members[0].chunk_a.source(members[0].a_start, members[0].a_end)
+    last_a = members[-1].chunk_a.source(members[-1].a_start, members[-1].a_end)
+    first_b = members[0].chunk_b.source(members[0].b_start, members[0].b_end)
+    last_b = members[-1].chunk_b.source(members[-1].b_start, members[-1].b_end)
+    source_a = dict(first_a)
+    source_b = dict(first_b)
+    if last_a.get("page_index"):
+        source_a["page_end"] = max(
+            source_a.get("page_start") or source_a.get("page_index") or 0,
+            last_a["page_index"],
+        )
+    if last_b.get("page_index"):
+        source_b["page_end"] = max(
+            source_b.get("page_start") or source_b.get("page_index") or 0,
+            last_b["page_index"],
+        )
+    if match.original_a:
+        source_a["snippet"] = compact_snippet(match.original_a, 300)
+    if match.original_b:
+        source_b["snippet"] = compact_snippet(match.original_b, 300)
+    intervals_a: list[dict] = []
+    intervals_b: list[dict] = []
+    for member in members:
+        intervals_a.extend(
+            member.chunk_a.original_ranges(member.a_start, member.a_end)
+        )
+        intervals_b.extend(
+            member.chunk_b.original_ranges(member.b_start, member.b_end)
+        )
+    return source_a, source_b, intervals_a, intervals_b
 
 
 def build_text_evidences(
@@ -524,25 +834,49 @@ def build_text_evidences(
     library=None,
     library_ratio: float = 0.8,
 ) -> list[EvidenceDraft]:
+    """把匹配结果转成统一的 EvidenceDraft。
+
+    单条证据不再携带风险等级；展示与导出使用局部一致度、分块相似度、招标
+    扣减比例与模板化标记。``excluded_by_tender`` / ``excluded_by_template``
+    仍保留，供审核与统计口径使用。
+    """
     rules = text_thresholds(thresholds)
-    baseline = _ensure_baseline(tender, int(rules["text_shingle_size"]))
-    exclusion_ratio = float(rules["tender_exclusion_ratio"])
+    shingle_size = int(rules["text_shingle_size"])
+    baseline = (
+        tender
+        if isinstance(tender, TenderBaseline)
+        else (
+            TenderBaseline.from_hashes(tender, shingle_size)
+            if tender
+            else None
+        )
+    )
     template_min_companies = int(rules["template_min_companies"])
     template_max_info = float(rules["template_max_informativeness"])
     template_max_chars = int(rules["template_max_chars_guard"])
-    num_perm = int(rules["text_minhash_num_perm"])
-    lsh_threshold = float(rules["text_lsh_threshold"])
-    bands, rows = optimal_bands(num_perm, lsh_threshold)
+    exclusion_ratio = float(
+        rules.get("tender_exclusion_ratio", TENDER_EXCLUSION_RATIO)
+    )
     drafts: list[EvidenceDraft] = []
-    # 同一条线索可能被多个文本块对重复命中（例如同一段文字在文档里出现两次，
-    # 或同一段落被切成了不同的块）。这些重复会让证据列表出现 summary 完全相同
-    # 的多条记录，并把风险计数抬高，必须按「文件对 + 页码 + 匹配文本」归并。
     seen: dict[tuple, int] = {}
 
-    for match in matches[: int(rules["max_matches_per_pair"])]:
-        source_a = match.chunk_a.source(match.a_start, match.a_end)
-        source_b = match.chunk_b.source(match.b_start, match.b_end)
-
+    for match in matches[: int(rules.get("max_matches_per_pair", _MAX_MATCHES_PER_PAIR))]:
+        if baseline is not None:
+            # 兼容旧调用：调用方可能只在生成证据时才提供招标基准，此时在
+            # 这里补算公共内容占比（匹配阶段未传招标文件时 public_ratio 为 0）。
+            public = min(
+                baseline.coverage_ratio(match.text),
+                baseline.coverage_ratio(match.text_b),
+            )
+            match.public_ratio = round(public, 4)
+            match.excluded_by_tender = public >= exclusion_ratio
+            effective, repetition, low_info = content_profile(
+                match.text, match.text_b, shingle_size
+            )
+            match.effective_chars = max(0, round(effective * (1 - public)))
+            match.repetition = repetition
+            match.low_information = low_info
+        source_a, source_b, intervals_a, intervals_b = _match_sources(match)
         dedup_key = (
             match.chunk_a.company_id,
             match.chunk_b.company_id,
@@ -551,42 +885,18 @@ def build_text_evidences(
             source_a.get("page_index"),
             source_b.get("page_index"),
             stable_hash(match.text),
-            stable_hash(match.chunk_b.normalized[match.b_start : match.b_end]),
+            stable_hash(match.text_b),
         )
         existing = seen.get(dedup_key)
         if existing is not None:
             drafts[existing].evidence_data["merged_duplicate_count"] = (
-                drafts[existing].evidence_data.get("merged_duplicate_count", 0) + 1
+                drafts[existing].evidence_data.get("merged_duplicate_count", 0)
+                + 1
+                + match.duplicate_count
             )
             continue
 
-        local_text = match.text
-        local_text_b = match.chunk_b.normalized[match.b_start : match.b_end]
-        if baseline is not None:
-            coverage_a = baseline.coverage_ratio(local_text)
-            coverage_b = baseline.coverage_ratio(local_text_b)
-            local_coverage = max(coverage_a, coverage_b)
-        else:
-            local_coverage = match.baseline_ratio
-        excluded = local_coverage >= exclusion_ratio
-        excluded_ranges_a: list[dict] = []
-        excluded_ranges_b: list[dict] = []
-        baseline_source = None
-        if baseline is not None and local_coverage > 0:
-            baseline_source = baseline.source_for(local_text)
-            for start, end in baseline.covered_ranges(local_text):
-                excluded_ranges_a.extend(
-                    match.chunk_a.original_ranges(match.a_start + start, match.a_start + end)
-                )
-            for start, end in baseline.covered_ranges(local_text_b):
-                excluded_ranges_b.extend(
-                    match.chunk_b.original_ranges(match.b_start + start, match.b_start + end)
-                )
-
-        effective_chars = int(round(match.matched_chars * (1 - local_coverage)))
-        # 批次共同模板：两家以上企业都从行业范本照抄的段落。它既不是招标文件
-        # 公共内容，也不是可证明的串通线索，单独标记为 excluded_by_template，
-        # 与招标对减分开计数，审核人能看到「为什么这条不算数」。
+        # 批次共同模板：多家企业都从行业范本照抄的段落。可见但不计入相似度。
         excluded_by_template = bool(
             template is not None
             and template.is_template(
@@ -598,31 +908,40 @@ def build_text_evidences(
                 max_chars_guard=template_max_chars,
             )
         )
-        # 经验模板库：审核人确认过的片段。与批次共现是「或」的关系，但同样受
-        # 长段豁免约束（matched_chars >= 200 的整段雷同不能被模板吞掉）。
         template_source = "batch" if excluded_by_template else ""
         template_fragment_id = None
         template_ratio = None
         if library is not None and match.matched_chars < template_max_chars:
-            # 双侧都要求命中：一侧是套话、另一侧是新内容时不能豁免
             hit = library.matches(match.text)
             if hit is not None:
-                other = library.matches(match.chunk_b.normalized[match.b_start:match.b_end])
+                other = library.matches(match.text_b)
                 if other is None:
                     hit = None
             if hit is not None:
                 template_fragment_id, template_ratio = hit
                 excluded_by_template = True
                 template_source = "library"
-        severity = _severity(effective_chars, match.local_ratio)
-        if (excluded or excluded_by_template) and severity == RiskLevel.HIGH.value:
-            severity = RiskLevel.MEDIUM.value
-        # 封面/目录字段（项目名称、投标人、日期…）每家都要写，雷同没有信息量：
-        # 只作为提示保留，不参与风险等级判定。
-        cover_only = _cover_only(local_text) and _cover_only(local_text_b)
-        if cover_only:
-            severity = RiskLevel.LOW.value
 
+        cover_only = _cover_only(match.text) and _cover_only(match.text_b)
+        # 兼容旧证据字段：公共内容的原文排除范围与招标文件来源
+        excluded_ranges_a: list[dict] = []
+        excluded_ranges_b: list[dict] = []
+        baseline_source = None
+        if baseline is not None and match.public_ratio > 0:
+            baseline_source = baseline.source_for(match.text)
+            for member in match.members or [match]:
+                for start, end in baseline.covered_ranges(member.text):
+                    excluded_ranges_a.extend(
+                        member.chunk_a.original_ranges(
+                            member.a_start + start, member.a_start + end
+                        )
+                    )
+                for start, end in baseline.covered_ranges(member.text_b):
+                    excluded_ranges_b.extend(
+                        member.chunk_b.original_ranges(
+                            member.b_start + start, member.b_start + end
+                        )
+                    )
         summary = (
             f"{match.chunk_a.company_name}《{match.chunk_a.file_name}》"
             f"第 {source_a.get('page_index')} 页与 "
@@ -632,101 +951,156 @@ def build_text_evidences(
         if match.localization_status != "local":
             summary += "（块级命中，未能精确定位局部片段）"
 
-        # 把每一段相似区间还原成原文坐标，供界面分别高亮「相似」与「差异」
-        match_intervals_a = _original_intervals(match.chunk_a, match.intervals_a)
-        match_intervals_b = _original_intervals(match.chunk_b, match.intervals_b)
-
+        display_text = match.original_a or source_a.get("snippet") or ""
+        display_text_b = match.original_b or source_b.get("snippet") or ""
         draft = EvidenceDraft(
-                evidence_type=EvidenceType.TEXT.value,
-                subtype="text_similarity",
-                severity=severity,
-                summary=summary,
-                evidence_data={
-                    # 块级相似度
-                    "similarity": match.similarity,
-                    "similarity_percent": round(match.similarity * 100, 1),
-                    "effective_similarity": match.effective_similarity,
-                    "containment": match.containment,
-                    "effective_containment": match.effective_containment,
-                    "intersection_size": match.intersection_size,
-                    "union_size": match.union_size,
-                    "effective_intersection_size": match.effective_intersection_size,
-                    "effective_union_size": match.effective_union_size,
-                    # 局部片段
-                    "local_ratio": match.local_ratio,
-                    "local_similarity_percent": round(match.local_ratio * 100, 1),
-                    "matched_chars": match.matched_chars,
-                    "evidence_length": match.a_end - match.a_start,
-                    "matched_text": source_a.get("snippet"),
-                    "matched_text_b": source_b.get("snippet"),
-                    # 命中片段的规范化全文（snippet 只截 300 字且保留原文标点），
-                    # 「记为模板」需要完整、可复现的文本，否则学到的片段会被截断。
-                    "matched_normalized": match.text,
-                    "localization_status": match.localization_status,
-                    # 相似区间（原文坐标）：界面据此区分「相似」与「差异」
-                    "match_intervals_a": match_intervals_a,
-                    "match_intervals_b": match_intervals_b,
-                    "match_interval_count": len(match_intervals_a),
-                    # 基准排除
-                    "baseline_match": bool(local_coverage > 0),
-                    "baseline_ratio": round(local_coverage, 4),
-                    "block_baseline_ratio": match.baseline_ratio,
-                    "baseline_source": baseline_source,
-                    "excluded_ranges_a": excluded_ranges_a,
-                    "excluded_ranges_b": excluded_ranges_b,
-                    "excluded_by_tender": excluded,
-                    "exclusion_ratio": round(local_coverage, 4),
-                    # 封面/目录字段雷同：提示级，不计入风险
-                    "cover_only": cover_only,
-                    # 批次共同模板：非招标公共内容、但多家都照抄的范本段落
-                    "excluded_by_template": excluded_by_template,
-                    "template_source": template_source,
-                    "template_fragment_id": template_fragment_id,
-                    "template_ratio": template_ratio,
-                    "template_presence": (
-                        template.presence.get(match.chunk_a.chunk_id, 1)
-                        if template is not None
-                        else None
-                    ),
-                    # 结构定位
-                    "chunk_a_id": match.chunk_a.chunk_id,
-                    "chunk_b_id": match.chunk_b.chunk_id,
-                    # 块序号与命中区间端点：聚类判断「相邻续接」需要
-                    "chunk_index_a": match.chunk_a.chunk_index,
-                    "chunk_index_b": match.chunk_b.chunk_index,
-                    "a_start": match.a_start,
-                    "a_end": match.a_end,
-                    "b_start": match.b_start,
-                    "b_end": match.b_end,
-                    "chunk_len_a": len(match.chunk_a.normalized),
-                    "chunk_len_b": len(match.chunk_b.normalized),
-                    "file_a_id": match.chunk_a.file_id,
-                    "file_b_id": match.chunk_b.file_id,
-                    "block_a_id": match.chunk_a.first_block.block_id,
-                    "block_b_id": match.chunk_b.first_block.block_id,
-                    "chapter_a": match.chunk_a.chapter,
-                    "chapter_b": match.chunk_b.chapter,
-                    "section_a": match.chunk_a.section,
-                    "section_b": match.chunk_b.section,
-                    "content_type_a": match.chunk_a.content_type,
-                    "content_type_b": match.chunk_b.content_type,
-                    # 算法可追溯
-                    "algorithm": ALGORITHM_NAME,
-                    "algorithm_version": settings.algorithm_version,
-                    "normalization_version": NORMALIZATION_VERSION,
-                    "shingle_size": int(rules["text_shingle_size"]),
-                    "minhash_num_perm": num_perm,
-                    "lsh_threshold": lsh_threshold,
-                    "lsh_bands": bands,
-                    "lsh_rows": rows,
-                    "merged_duplicate_count": 0,
-                },
-                source_a=source_a,
-                source_b=source_b,
-            )
+            evidence_type=EvidenceType.TEXT.value,
+            subtype="text_similarity",
+            severity=_severity_placeholder(),
+            summary=summary,
+            evidence_data={
+                # 局部一致度：单条证据的相似度
+                "similarity": match.similarity,
+                "similarity_percent": round(match.similarity * 100, 1),
+                "local_ratio": match.local_ratio,
+                "local_similarity_percent": round(match.local_ratio * 100, 1),
+                # 所在两块的整块 Jaccard，只作上下文参考
+                "chunk_similarity": match.chunk_similarity,
+                "matched_chars": match.matched_chars,
+                "effective_chars": match.effective_chars,
+                "evidence_length": len(match.text),
+                "matched_text": compact_snippet(display_text, 2000),
+                "matched_text_b": compact_snippet(display_text_b, 2000),
+                "matched_normalized": match.text,
+                "matched_normalized_b": match.text_b,
+                "localization_status": match.localization_status,
+                "match_intervals_a": intervals_a,
+                "match_intervals_b": intervals_b,
+                "match_interval_count": len(intervals_a),
+                # 招标公共内容：按占比连续扣减，达到阈值时标记豁免
+                "effective_similarity": match.effective_similarity,
+                "containment": match.containment,
+                "effective_containment": match.containment,
+                "intersection_size": match.matched_chars,
+                "union_size": match.matched_chars,
+                "baseline_match": match.public_ratio > 0,
+                "baseline_ratio": match.public_ratio,
+                "block_baseline_ratio": match.public_ratio,
+                "exclusion_ratio": match.public_ratio,
+                "public_ratio": match.public_ratio,
+                "baseline_source": baseline_source,
+                "excluded_ranges_a": excluded_ranges_a,
+                "excluded_ranges_b": excluded_ranges_b,
+                "excluded_by_tender": match.excluded_by_tender,
+                # 模板化重复文本
+                "low_information": match.low_information,
+                "repetition": match.repetition,
+                "excluded_by_template": excluded_by_template,
+                "template_source": template_source,
+                "template_fragment_id": template_fragment_id,
+                "template_ratio": template_ratio,
+                "template_presence": (
+                    template.presence.get(match.chunk_a.chunk_id, 1)
+                    if template is not None
+                    else None
+                ),
+                "cover_only": cover_only,
+                # 结构定位（聚类与三栏定位依赖）
+                "chunk_a_id": match.chunk_a.chunk_id,
+                "chunk_b_id": match.chunk_b.chunk_id,
+                "chunk_index_a": match.chunk_a.chunk_index,
+                "chunk_index_b": match.chunk_b.chunk_index,
+                "a_start": match.a_start,
+                "a_end": match.a_end,
+                "b_start": match.b_start,
+                "b_end": match.b_end,
+                "chunk_len_a": len(match.chunk_a.normalized),
+                "chunk_len_b": len(match.chunk_b.normalized),
+                "file_a_id": match.chunk_a.file_id,
+                "file_b_id": match.chunk_b.file_id,
+                "block_a_id": match.chunk_a.first_block.block_id,
+                "block_b_id": match.chunk_b.first_block.block_id,
+                "chapter_a": match.chunk_a.chapter,
+                "chapter_b": match.chunk_b.chapter,
+                "section_a": match.chunk_a.section,
+                "section_b": match.chunk_b.section,
+                "content_type_a": match.chunk_a.content_type,
+                "content_type_b": match.chunk_b.content_type,
+                # 算法可追溯
+                "algorithm": ALGORITHM_NAME,
+                "algorithm_version": settings.algorithm_version,
+                "normalization_version": NORMALIZATION_VERSION,
+                "shingle_size": shingle_size,
+                "min_shared_shingles": MIN_SHARED_SHINGLES,
+                "min_shared_ratio": MIN_SHARED_RATIO,
+                "merge_gap_chars": int(rules.get("merge_gap_chars", settings.merge_gap_chars)),
+                "merged_member_count": len(match.members or [match]),
+                "merged_duplicate_count": match.duplicate_count,
+            },
+            source_a=source_a,
+            source_b=source_b,
+        )
         seen[dedup_key] = len(drafts)
         drafts.append(draft)
     return drafts
+
+
+def summarize_drafts(drafts: list[EvidenceDraft]) -> tuple[float, float, int, int]:
+    """组合级指标：(加权相似度, 最高相似度, 相似字符数, 有效证据条数)。
+
+    只统计未命中招标公共内容、不是模板化重复、不是封面字段的有效证据。
+    加权使用去重后的有效字数。
+    """
+    effective = [
+        draft
+        for draft in drafts
+        if not draft.evidence_data.get("excluded_by_tender")
+        and not draft.evidence_data.get("excluded_by_template")
+        and not draft.evidence_data.get("low_information")
+        and not draft.evidence_data.get("cover_only")
+        and int(draft.evidence_data.get("effective_chars") or 0) > 0
+    ]
+    if not effective:
+        return 0.0, 0.0, 0, 0
+    weight = sum(int(draft.evidence_data.get("effective_chars") or 0) for draft in effective)
+    weighted = (
+        sum(
+            float(draft.evidence_data.get("similarity") or 0)
+            * int(draft.evidence_data.get("effective_chars") or 0)
+            for draft in effective
+        )
+        / weight
+        if weight
+        else 0.0
+    )
+    max_similarity = max(float(draft.evidence_data.get("similarity") or 0) for draft in effective)
+    return (
+        round(weighted, 4),
+        round(max_similarity, 4),
+        sum(int(draft.evidence_data.get("matched_chars") or 0) for draft in effective),
+        len(effective),
+    )
+
+
+def find_text_matches(
+    blocks_a: list[BlockRef],
+    blocks_b: list[BlockRef],
+    tender_shingles: set[int] | TenderBaseline | None = None,
+    *,
+    thresholds: dict | None = None,
+) -> list[TextMatch]:
+    """兼容旧调用：直接传入两家企业的文本块列表。"""
+    rules = text_thresholds(thresholds)
+    chunks_a = build_chunks(blocks_a, rules)
+    chunks_b = build_chunks(blocks_b, rules)
+    index = TextIndex(rules)
+    index.add_chunks(chunks_a + chunks_b)
+    tender = tender_shingles if isinstance(tender_shingles, TenderBaseline) else None
+    if tender is None and tender_shingles:
+        tender = TenderBaseline.from_hashes(tender_shingles, int(rules["text_shingle_size"]))
+    candidates = index.candidates_between(chunks_a, chunks_b)
+    matches, _ = match_chunks(candidates, tender, thresholds=thresholds)
+    return matches
 
 
 def build_tender_baseline(

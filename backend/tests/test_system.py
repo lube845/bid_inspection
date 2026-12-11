@@ -71,8 +71,9 @@ def test_text_rule_rejects_invalid_algorithm_params(db):
     db.commit()
     for params in (
         {"text_shingle_size": 0},
-        {"text_minhash_num_perm": 4},
-        {"text_lsh_threshold": 1.5},
+        # v5 已移除 MinHash/LSH，非法值改由新的融合/定级参数校验
+        {"merge_gap_chars": -1},
+        {"risk_text_high_similarity": 1.5},
         {"text_chunk_target_min": 900, "text_chunk_target_max": 500},
     ):
         try:
@@ -102,7 +103,15 @@ def test_engine_upgrade_creates_new_active_text_version(db):
     assert upgraded is not None
     assert upgraded.status == RuleStatus.ACTIVE.value
     assert upgraded.params["text_shingle_size"] == settings.text_shingle_size
-    assert upgraded.params["text_minhash_num_perm"] == settings.text_minhash_num_perm
+    assert upgraded.params["merge_gap_chars"] == settings.merge_gap_chars
+    assert upgraded.params["max_matches_per_pair"] == settings.max_matches_per_pair
+    assert (
+        upgraded.params["risk_text_high_similarity"]
+        == settings.text_weighted_high_threshold
+    )
+    # v5 不再使用近似召回参数
+    assert "text_minhash_num_perm" not in upgraded.params
+    assert "text_lsh_threshold" not in upgraded.params
     db.refresh(legacy)
     assert legacy.status == RuleStatus.ARCHIVED.value
 

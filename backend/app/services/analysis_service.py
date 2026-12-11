@@ -53,6 +53,7 @@ from app.analysis.sources import BlockRef, load_company_blocks
 from app.analysis.template import TemplateProfile, build_template_profile
 from app.analysis.text_similarity import (
     TextIndex,
+    summarize_drafts,
     build_tender_baseline,
     build_text_evidences,
     match_chunks,
@@ -95,6 +96,7 @@ from app.services import (
     logical_document_service,
     project_service,
     rule_service,
+    staleness,
     template_service,
 )
 from app.services.project_service import FINISHED_TASK_STATUSES
@@ -635,14 +637,26 @@ def _persist_text_results(
                 chunk_b_id=match.chunk_b.chunk_id,
                 file_a_id=match.chunk_a.file_id,
                 file_b_id=match.chunk_b.file_id,
-                jaccard_similarity=match.similarity,
+                # 历史字段名保留：jaccard 列现在存所在的整块相似度（展示参考），
+                # 真实定级使用局部一致度（max_local_ratio / evidence_data）。
+                jaccard_similarity=match.chunk_similarity,
                 effective_similarity=match.effective_similarity,
-                containment=match.containment,
-                intersection_size=match.intersection_size,
-                union_size=match.union_size,
-                effective_intersection_size=match.effective_intersection_size,
-                effective_union_size=match.effective_union_size,
-                baseline_ratio=match.baseline_ratio,
+                containment=match.chunk_similarity,
+                intersection_size=match.matched_chars,
+                # 融合后的证据可以跨多个块，union 取合并片段长度，避免出现
+                # intersection > union 的自相矛盾数据。
+                union_size=max(
+                    len(match.text),
+                    len(match.text_b),
+                    match.matched_chars,
+                ),
+                effective_intersection_size=entry["matched_chars"],
+                effective_union_size=max(
+                    len(match.text),
+                    len(match.text_b),
+                    entry["matched_chars"],
+                ),
+                baseline_ratio=match.public_ratio,
                 matched_chars=entry["matched_chars"],
                 max_local_ratio=entry["max_local_ratio"],
                 excluded_by_tender=entry["excluded_by_tender"],
@@ -762,7 +776,7 @@ def _prepare_text_engine(
     blocks_by_company: dict[str, list[BlockRef]],
     thresholds: dict,
 ) -> tuple[dict, dict[str, list[TextChunk]], TextIndex, TenderBaseline | None, TemplateProfile]:
-    """构建本次任务复用的分块、MinHash/LSH 索引、招标文件基准和模板画像。"""
+    """构建本次任务复用的分块、3-gram 倒排索引、招标文件基准和模板画像。"""
     rules = text_thresholds(thresholds)
     chunks_by_company = {
         company_id: build_chunks(blocks, rules)
@@ -938,13 +952,11 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
                     task,
                     f"{company['company_name']} 生成 {len(chunks_by_company.get(company['company_id'], []))} 个比较文本块",
                 )
-            params = text_index.lsh_params
             _log(
                 db,
                 task,
                 f"文本索引已建立：{len(text_index.chunks)} 个文本块，"
-                f"MinHash num_perm={params['num_perm']}，"
-                f"LSH bands={params['bands']} rows={params['rows']} threshold={params['threshold']}",
+                f"字符级 {int(text_rules['text_shingle_size'])}-gram 精确倒排召回",
             )
             if tender_baseline:
                 _log(
@@ -1098,6 +1110,8 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
             task.error_message = "，".join(reasons)
         else:
             task.status = TaskStatus.COMPLETED.value
+        # 输入快照：之后增删公司/文件、重新解析或算法升级都会据此判定过期
+        task.input_snapshot = staleness.project_snapshot(db, task.project_id)
         _log(db, task, f"分析任务结束：{task.status}")
         if project:
             project_service.refresh_project_status(db, project)
@@ -1221,21 +1235,13 @@ def _run_pair(
             if d.evidence_data.get("excluded_by_tender")
             or d.evidence_data.get("excluded_by_template")
         ]
-        effective = [
-            d
-            for d in drafts
-            if not d.evidence_data.get("excluded_by_tender")
-            and not d.evidence_data.get("excluded_by_template")
-            # 封面/目录字段（项目名称、投标人、日期…）雷同没有信息量，不计入风险
-            and not d.evidence_data.get("cover_only")
-        ]
-        max_similarity = max(
-            (
-                d.evidence_data.get("effective_similarity", d.evidence_data["similarity"])
-                for d in effective
-            ),
-            default=0.0,
-        )
+        # v5：组合等级与展示同源，完全按加权相似度定级
+        (
+            weighted_similarity,
+            max_similarity,
+            matched_chars,
+            effective_count,
+        ) = summarize_drafts(drafts)
         for draft in drafts:
             _draft_to_evidence(
                 db,
@@ -1247,9 +1253,14 @@ def _run_pair(
                     (pair.company_b_id, company_b["company_name"], "b", draft.source_b),
                 ],
             )
-        text_level, text_reasons = text_risk(len(effective), max_similarity, thresholds)
+        text_level, text_reasons = text_risk(
+            weighted_similarity, effective_count, thresholds
+        )
         risk_reasons.extend(text_reasons)
         pair.text_risk = text_level
+        pair.weighted_similarity = weighted_similarity
+        pair.max_similarity = max_similarity
+        pair.matched_chars = matched_chars
         db.add(
             AnalysisPairResult(
                 pair_id=pair.id,
@@ -1259,15 +1270,21 @@ def _run_pair(
                     "candidate_count": match_stats["candidate_count"],
                     "local_match_count": match_stats["local_match_count"],
                     "block_level_count": match_stats["block_level_count"],
+                    "merged_group_count": match_stats.get("merged_group_count", 0),
                     "evidence_count": len(drafts),
-                    "effective_count": len(effective),
+                    "effective_count": effective_count,
                     "excluded_count": len(excluded),
+                    "weighted_similarity": weighted_similarity,
                     "max_similarity": max_similarity,
+                    "matched_chars": matched_chars,
                     "chunk_count_a": len(chunks_a),
                     "chunk_count_b": len(chunks_b),
                     "shingle_size": int(text_rules["text_shingle_size"]),
-                    "minhash_num_perm": int(text_rules["text_minhash_num_perm"]),
-                    "lsh_threshold": float(text_rules["text_lsh_threshold"]),
+                    "min_shared_shingles": 8,
+                    "min_shared_ratio": 0.08,
+                    "merge_gap_chars": int(
+                        text_rules.get("merge_gap_chars", settings.merge_gap_chars)
+                    ),
                 },
                 algorithm_version=settings.algorithm_version,
                 started_at=started,
@@ -2029,6 +2046,7 @@ def retry_pair(db: Session, task: AnalysisTask, pair: ComparisonPair) -> Compari
         task.status = TaskStatus.COMPLETED.value
         task.error_message = None
         task.finished_at = utcnow()
+        task.input_snapshot = staleness.project_snapshot(db, task.project_id)
     _log(db, task, f"企业组合 {pair.id} 已重新执行")
     db.commit()
     db.refresh(pair)
@@ -2117,11 +2135,15 @@ def task_detail(db: Session, task: AnalysisTask) -> dict:
             .order_by(AnalysisTaskLog.created_at)
         )
     )
+    stale_reasons = staleness.stale_reasons(db, task)
     return {
         "id": task.id,
         "project_id": task.project_id,
         "task_no": task.task_no,
         "status": task.status,
+        # 结果过期：可只读查看，导出接口会拦截
+        "is_stale": bool(stale_reasons),
+        "stale_reasons": stale_reasons,
         "analysis_config": task.analysis_config,
         "dimensions": task.analysis_config.get("dimensions", []),
         "company_snapshot": task.company_snapshot,

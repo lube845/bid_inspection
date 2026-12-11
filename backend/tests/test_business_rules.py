@@ -21,14 +21,16 @@ def test_company_limit_is_enforced(db):
         company_service.create_company(db, project, "第21家企业", None, None)
 
 
-def test_text_risk_requires_count_and_similarity_together():
-    """规则文案是「条数与相似度同时满足」：条数够但相似度低不应判中风险。"""
-    level, _ = text_risk(3, 0.55)
+def test_text_risk_uses_weighted_similarity_only():
+    """v5：等级与展示同源，完全按组合加权相似度定级。"""
+    level, _ = text_risk(0.55, 3)
     assert level == "low"
-    level, _ = text_risk(3, 0.86)
+    level, _ = text_risk(0.62, 3)
     assert level == "medium"
-    level, _ = text_risk(5, 0.96)
+    level, _ = text_risk(0.86, 5)
     assert level == "high"
+    # 没有任何有效证据：即使分数边界为 0，也判无
+    assert text_risk(0.0, 0)[0] == "none"
 
 
 def test_duplicate_company_name_is_rejected(db):

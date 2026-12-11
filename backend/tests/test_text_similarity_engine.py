@@ -162,7 +162,11 @@ def test_evidence_keeps_original_file_page_and_offsets():
     assert data["matched_chars"] > 0
     assert data["localization_status"] == "local"
     assert data["chunk_a_id"]
-    assert data["algorithm"] == "minhash_lsh+jaccard+sequence_matcher"
+    assert data["algorithm"] == "shared_shingle+sequence_matcher+merged_evidence_v5"
     assert data["shingle_size"] == 3
-    assert data["minhash_num_perm"] == 128
-    assert data["lsh_bands"] * data["lsh_rows"] <= data["minhash_num_perm"]
+    assert data["min_shared_shingles"] == 8
+    assert data["min_shared_ratio"] == 0.08
+    # 单条文本证据不再单独定级
+    assert evidence.severity == "none"
+    assert data["chunk_similarity"] > 0
+    assert data["local_ratio"] > 0

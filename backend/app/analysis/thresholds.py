@@ -65,11 +65,22 @@ def text_thresholds(thresholds: dict | None) -> dict:
         "max_matches_per_pair": threshold(
             thresholds, "max_matches_per_pair", settings.max_matches_per_pair
         ),
+        # 相邻证据融合：两侧间隔不超过该字符数时合并成连续片段
+        "merge_gap_chars": threshold(
+            thresholds, "merge_gap_chars", settings.merge_gap_chars
+        ),
         # 跨章节类型（技术标/商务标等）的命中需要达到的长度才成证据
         "text_cross_type_guard_chars": threshold(
             thresholds, "text_cross_type_guard_chars", 120
         ),
-        "tender_exclusion_ratio": threshold(thresholds, "tender_exclusion_ratio", 0.9),
+        "tender_exclusion_ratio": threshold(thresholds, "tender_exclusion_ratio", 0.85),
+        # 文本风险按加权相似度定级
+        "risk_text_high_similarity": threshold(
+            thresholds, "risk_text_high_similarity", settings.text_weighted_high_threshold
+        ),
+        "risk_text_medium_similarity": threshold(
+            thresholds, "risk_text_medium_similarity", settings.text_weighted_medium_threshold
+        ),
         # 批次共同模板：至少几家企业共现 + 信息量上限 + 长段豁免
         "template_min_companies": threshold(
             thresholds, "template_min_companies", 3

@@ -156,14 +156,21 @@ def build_template_profile(
         matches[chunk_b.chunk_id].add(chunk_a.company_id)
 
     if index is not None:
-        for chunk in all_chunks:
-            signature = index.signatures.get(chunk.chunk_id)
-            if signature is None:
-                continue
-            for other_id in index.lsh.query(signature, exclude=chunk.chunk_id):
-                other = index.chunks.get(other_id)
-                if other is not None:
+        # v5 索引使用字符级 3-gram 倒排精确召回；旧实现（MinHash/LSH）只在
+        # 兼容旧调用时存在，这里按能力探测，避免把规则版本绑死在实现上。
+        if hasattr(index, "candidates_for"):
+            for chunk in all_chunks:
+                for other in index.candidates_for(chunk.chunk_id):
                     consider(chunk, other)
+        else:  # pragma: no cover - 旧索引兼容
+            for chunk in all_chunks:
+                signature = index.signatures.get(chunk.chunk_id)
+                if signature is None:
+                    continue
+                for other_id in index.lsh.query(signature, exclude=chunk.chunk_id):
+                    other = index.chunks.get(other_id)
+                    if other is not None:
+                        consider(chunk, other)
     else:
         for i, chunk_a in enumerate(all_chunks):
             for chunk_b in all_chunks[i + 1 :]:

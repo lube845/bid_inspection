@@ -16,10 +16,8 @@ _ORDER = {
 }
 
 _DEFAULTS = {
-    "risk_text_high_count": 5,
-    "risk_text_high_similarity": 0.95,
-    "risk_text_medium_count": 2,
-    "risk_text_medium_similarity": 0.85,
+    "risk_text_high_similarity": 0.80,
+    "risk_text_medium_similarity": 0.60,
     "risk_personnel_high_count": 3,
     "risk_personnel_medium_count": 1,
 }
@@ -34,35 +32,32 @@ def _rule(thresholds: dict | None, key: str):
 
 
 def text_risk(
+    weighted_similarity: float,
     evidence_count: int,
-    max_similarity: float,
     thresholds: dict | None = None,
 ) -> tuple[str, list[str]]:
-    reasons: list[str] = []
-    value = RiskLevel.NONE.value
-    high_count = _rule(thresholds, "risk_text_high_count")
-    high_similarity = _rule(thresholds, "risk_text_high_similarity")
-    medium_count = _rule(thresholds, "risk_text_medium_count")
-    medium_similarity = _rule(thresholds, "risk_text_medium_similarity")
-    # 规则页文案是「条数与相似度同时满足」，这里保持同一口径：
-    # 只有证据条数达标且最高相似度也达到阈值时才升级，避免条数够但相似度很低
-    # 的证据被误判为中/高风险。
-    if evidence_count >= high_count and max_similarity >= high_similarity:
-        value = RiskLevel.HIGH.value
-        reasons.append(
-            f"文本相似证据 {evidence_count} 条（阈值 {high_count} 条），"
-            f"最高相似度 {max_similarity:.0%}（阈值 {high_similarity:.0%}）"
-        )
-    elif evidence_count >= medium_count and max_similarity >= medium_similarity:
-        value = RiskLevel.MEDIUM.value
-        reasons.append(
-            f"文本相似证据 {evidence_count} 条（阈值 {medium_count} 条），"
-            f"最高相似度 {max_similarity:.0%}（阈值 {medium_similarity:.0%}）"
-        )
-    elif evidence_count >= 1:
-        value = RiskLevel.LOW.value
-        reasons.append(f"文本相似证据 {evidence_count} 条")
-    return value, reasons
+    """按组合加权相似度定级。
+
+    v5 起不再用「证据条数 + 单条最高相似度」双门槛：分数与等级同源，避免
+    出现「加权 82% 却是低等级」这类自相矛盾的展示。无有效证据直接判无。
+    """
+    if evidence_count <= 0 or weighted_similarity <= 0:
+        return RiskLevel.NONE.value, []
+    high = _rule(thresholds, "risk_text_high_similarity")
+    medium = _rule(thresholds, "risk_text_medium_similarity")
+    if weighted_similarity >= high:
+        return RiskLevel.HIGH.value, [
+            f"文本加权相似度 {weighted_similarity:.0%}（阈值 {high:.0%}），"
+            f"有效证据 {evidence_count} 条"
+        ]
+    if weighted_similarity >= medium:
+        return RiskLevel.MEDIUM.value, [
+            f"文本加权相似度 {weighted_similarity:.0%}（阈值 {medium:.0%}），"
+            f"有效证据 {evidence_count} 条"
+        ]
+    return RiskLevel.LOW.value, [
+        f"文本加权相似度 {weighted_similarity:.0%}，有效证据 {evidence_count} 条"
+    ]
 
 
 def personnel_risk(
