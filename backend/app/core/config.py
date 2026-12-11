@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,11 +24,28 @@ class Settings(BaseSettings):
     storage_backend: str = "local"
     storage_root: str = "/data/storage"
 
-    max_upload_size_mb: int = 500
+    # 兼容旧变量名 MAX_UPLOAD_SIZE_MB，同时支持与已上线版本一致的 MAX_UPLOAD_MB
+    max_upload_size_mb: int = Field(
+        default=500, validation_alias=AliasChoices("MAX_UPLOAD_SIZE_MB", "MAX_UPLOAD_MB")
+    )
+    # 压缩包自身、解压后总量与条目数的上限。压缩包按整包大小校验，
+    # 解压后再按「单文件 / 总量 / 条目数」三层限额兜住压缩炸弹。
+    max_archive_mb: int = 500
+    max_archive_unpacked_mb: int = 2000
+    max_archive_entries: int = 500
+    # 单次请求的批次总大小；未配置（0）时自动取单文件与压缩包上限的较大值，
+    # 保证最大的单个压缩包无论如何都能传上去。前端据此拆批。
+    max_batch_mb: int = 0
+    # 一次招标 / 一家公司的文档份数上限（压缩包按解压后的文档数计）
+    max_documents_per_target: int = 30
     max_companies_per_project: int = 20
     # 只登记「解析器真正支持」的格式。旧版 DOC 与二进制 WPS 无法解析，
     # 列入允许名单只会在解析阶段失败，因此在上传时就拒绝。
     allowed_file_extensions: str = "pdf,docx,txt,md,wps"
+    archive_extensions: str = "zip,7z"
+    # PDF 页眉页脚几何判定：用行纵坐标 + 字号补删文本规则判不出的页脚
+    # （例如每页只有裸数字的页码）。拿不到坐标时自动不启用；置 0 关闭。
+    pdf_geometry_furniture: bool = True
 
     # 展示与导出使用的时区。数据库统一存 UTC，页面按浏览器本地时间显示；
     # Excel 由服务端生成，必须显式换算，否则同一条记录会比页面早/晚 8 小时
@@ -56,19 +74,24 @@ class Settings(BaseSettings):
     text_similarity_threshold: float = 0.6
     text_min_match_chars: int = 40
     text_min_block_chars: int = 50
-    # 文本分块：目标 300～500 字，最大 800 字，低于 50 字合并或过滤
-    text_chunk_target_min: int = 300
-    text_chunk_target_max: int = 500
-    text_chunk_max_chars: int = 800
-    text_chunk_min_chars: int = 50
+    # 文本分块：按规范化字符数每 150～400 字切块，切点与段落边界无关
+    text_chunk_target_min: int = 150
+    text_chunk_target_max: int = 400
+    text_chunk_max_chars: int = 400
+    text_chunk_min_chars: int = 150
     # 字符级 3-gram，不依赖中文分词
     text_shingle_size: int = 3
-    # MinHash / LSH
+    # 召回：字符级 3-gram 倒排精确召回（不再使用 MinHash/LSH 近似召回）
     text_minhash_num_perm: int = 128
     text_lsh_threshold: float = 0.5
     max_blocks_per_company: int = 3000
-    max_candidate_pairs: int = 20000
-    max_matches_per_pair: int = 200
+    max_candidate_pairs: int = 800
+    max_matches_per_pair: int = 100
+    # 相邻证据融合：两侧间隔不超过该字符数时合并为连续片段
+    merge_gap_chars: int = 60
+    # 文本风险按加权相似度定级（与证据条数无关）
+    text_weighted_high_threshold: float = 0.80
+    text_weighted_medium_threshold: float = 0.60
 
     price_cv_threshold: float = 0.05
     price_close_deviation: float = 0.01
@@ -87,7 +110,16 @@ class Settings(BaseSettings):
     # 逐份上传。百度接口 base64 后的硬上限是 8MB，原始文件最大约 6MB。
     ocr_max_file_mb: int = 6
 
-    algorithm_version: str = "v1.0.0-minhash-lsh"
+    algorithm_version: str = "shared-shingle+sequencematcher+merged-evidence-v5"
+
+    @field_validator("max_batch_mb", mode="before")
+    @classmethod
+    def _empty_batch_mb(cls, value):
+        """compose 里 ``MAX_BATCH_MB: ${MAX_BATCH_MB:-}`` 会传入空字符串，
+        语义是「未设置、自动取较大值」，不能当作非法数字。"""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 0
+        return value
 
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore"
@@ -100,6 +132,14 @@ class Settings(BaseSettings):
     @property
     def allowed_extensions(self) -> set[str]:
         return {ext.strip().lower().lstrip(".") for ext in self.allowed_file_extensions.split(",")}
+
+    @property
+    def archive_extension_set(self) -> set[str]:
+        return {ext.strip().lower().lstrip(".") for ext in self.archive_extensions.split(",")}
+
+    @property
+    def effective_max_batch_mb(self) -> int:
+        return self.max_batch_mb or max(self.max_upload_size_mb, self.max_archive_mb)
 
 
 @lru_cache

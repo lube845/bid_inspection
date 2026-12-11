@@ -14,6 +14,8 @@ passlib==1.7.4
 bcrypt==4.0.1
 openpyxl==3.1.5
 pypdf==5.1.0
+# 压缩包展开：ZIP 用标准库，7Z 使用 py7zr（与已上线版本一致）
+py7zr==0.22.0
 # OCR 扫描件：提取页面内嵌图片并压缩到单次上传体积上限内
 pillow==11.1.0
 python-docx==1.1.2
