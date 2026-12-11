@@ -16,8 +16,12 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.core.config import settings
 from app.models.enums import ExtractionMethod, PageStatus
+from app.services.furniture import strip_page_furniture, strip_page_numbers
 from app.services.ocr import NoopOCRProvider, OCRProvider
+from app.services.pdfgeom import extract_page_text_and_geometry
+from app.utils.text import tidy_whitespace
 
 _logger = logging.getLogger(__name__)
 
@@ -130,24 +134,29 @@ def _parse_pdf(path: Path, ocr_provider: OCRProvider | None = None) -> ParsedDoc
     except Exception as exc:
         raise ParseError(f"PDF 无法打开: {exc}") from exc
 
-    pages: list[ParsedPage] = []
     ocr = ocr_provider or NoopOCRProvider()
-    # 没有文本层的页先记下来，最后一次性交给 OCR：识别器可以据此把大文件拆成
-    # 符合单次体积上限的多个文件逐份上传，避免整份大 PDF 被接口拒绝。
+    # 先收集每页的原始文本与几何信息；页眉页脚要跨整份文档统计后才好判定，
+    # 因此统一在 OCR 兜底完成后处理。
+    records: dict[int, dict] = {}
     pending: list[tuple[int, float | None, float | None]] = []
     for index, pdf_page in enumerate(reader.pages, start=1):
+        geometry = None
+        text = ""
         try:
-            text = pdf_page.extract_text() or ""
+            if settings.pdf_geometry_furniture:
+                text, geometry = extract_page_text_and_geometry(pdf_page)
+            else:
+                text = pdf_page.extract_text() or ""
         except Exception as exc:  # 单页失败不阻断整个文件
-            pages.append(
-                ParsedPage(
-                    page_index=index,
-                    page_text="",
-                    extraction_method=ExtractionMethod.NONE.value,
-                    parse_status=PageStatus.FAILED.value,
-                    note=f"页面文本提取失败: {exc}",
-                )
-            )
+            records[index] = {
+                "text": "",
+                "geometry": None,
+                "extraction_method": ExtractionMethod.NONE.value,
+                "parse_status": PageStatus.FAILED.value,
+                "width": None,
+                "height": None,
+                "note": f"页面文本提取失败: {exc}",
+            }
             continue
 
         width = height = None
@@ -161,16 +170,15 @@ def _parse_pdf(path: Path, ocr_provider: OCRProvider | None = None) -> ParsedDoc
             pending.append((index, width, height))
             continue
 
-        pages.append(
-            ParsedPage(
-                page_index=index,
-                page_text=text,
-                extraction_method=ExtractionMethod.NATIVE.value,
-                width=width,
-                height=height,
-                blocks=_split_blocks(text),
-            )
-        )
+        records[index] = {
+            "text": text,
+            "geometry": geometry,
+            "extraction_method": ExtractionMethod.NATIVE.value,
+            "parse_status": PageStatus.SUCCESS.value,
+            "width": width,
+            "height": height,
+            "note": None,
+        }
 
     if pending:
         recognized: dict[int, str | None] = {}
@@ -182,33 +190,53 @@ def _parse_pdf(path: Path, ocr_provider: OCRProvider | None = None) -> ParsedDoc
         for index, width, height in pending:
             ocr_text = (recognized.get(index) or "").strip()
             if ocr_text:
-                pages.append(
-                    ParsedPage(
-                        page_index=index,
-                        page_text=ocr_text,
-                        extraction_method=ExtractionMethod.OCR.value,
-                        width=width,
-                        height=height,
-                        note=f"{ocr.describe()} · 识别文本",
-                        blocks=_split_blocks(ocr_text),
-                    )
-                )
+                records[index] = {
+                    "text": ocr_text,
+                    "geometry": None,
+                    "extraction_method": ExtractionMethod.OCR.value,
+                    "parse_status": PageStatus.SUCCESS.value,
+                    "width": width,
+                    "height": height,
+                    "note": f"{ocr.describe()} · 识别文本",
+                }
             else:
-                pages.append(
-                    ParsedPage(
-                        page_index=index,
-                        page_text="",
-                        extraction_method=ExtractionMethod.NONE.value,
-                        parse_status=PageStatus.EMPTY.value,
-                        width=width,
-                        height=height,
-                        note=f"空白页或扫描页，{ocr.describe()}未识别到文本",
-                    )
-                )
+                records[index] = {
+                    "text": "",
+                    "geometry": None,
+                    "extraction_method": ExtractionMethod.NONE.value,
+                    "parse_status": PageStatus.EMPTY.value,
+                    "width": width,
+                    "height": height,
+                    "note": f"空白页或扫描页，{ocr.describe()}未识别到文本",
+                }
 
-    if not pages:
+    if not records:
         raise ParseError("PDF 中没有可解析页面")
-    pages.sort(key=lambda page: page.page_index)
+
+    ordered = sorted(records.items())
+    # 空白规整：统一换行、去掉行首尾空白、折叠连续空行，使同一内容的
+    # 不同排版得到相同的分块结果。
+    texts = [tidy_whitespace(item["text"]) for _, item in ordered]
+    geometry_list = [item["geometry"] for _, item in ordered]
+    # 页眉/页脚/页码不参与比对：两家用同一套模板时它们会制造虚假雷同。
+    cleaned = strip_page_furniture(texts, geometry=geometry_list)
+    pages = [
+        ParsedPage(
+            page_index=index,
+            page_text=text,
+            extraction_method=item["extraction_method"],
+            parse_status=item["parse_status"],
+            width=item["width"],
+            height=item["height"],
+            note=item["note"],
+            blocks=_split_blocks(text),
+        )
+        for (index, item), text in zip(ordered, cleaned)
+    ]
+    # 注意：即使所有页最终都没有正文（全空白/扫描件且 OCR 不可用，或 OCR
+    # 结果只有页码被当成页眉页脚清掉），也返回页面并保留 EMPTY 状态，由
+    # 上层决定「解析成功 / 部分成功 / 失败」。不能在这里抛错，否则会丢失
+    # OCR 链路与页级取证信息。
     return ParsedDocument(pages=pages)
 
 
@@ -281,7 +309,9 @@ def _parse_docx(path: Path) -> ParsedDocument:
             ]
         )
 
-    text = "\n".join(pieces)
+    # 空白规整 + 只清掉正文中写明的页码行（DOCX 页眉页脚本就不在正文里）
+    text = tidy_whitespace("\n".join(pieces))
+    text = "\n".join(strip_page_numbers([text]))
     note = "DOCX 按单页组织；如需精确页码映射，建议上传 PDF"
     if table_count:
         note += f"；已提取 {table_count} 个表格"
@@ -311,6 +341,12 @@ def _parse_text(path: Path) -> ParsedDocument:
         raise ParseError("无法识别文本编码")
 
     chunks = text.split("\f") if "\f" in text else [text]
+    # 多页文本按位置识别页眉页脚；单页没有可重复的规律，只删写明的页码行。
+    if len(chunks) > 1:
+        chunks = strip_page_furniture([tidy_whitespace(chunk) for chunk in chunks])
+    else:
+        chunks = [tidy_whitespace(chunks[0])]
+        chunks = strip_page_numbers(chunks)
     pages = [
         ParsedPage(
             page_index=index,

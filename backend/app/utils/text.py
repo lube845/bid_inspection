@@ -94,6 +94,35 @@ def normalize(text: str) -> str:
     return normalize_with_map(text)[0]
 
 
+def tidy_whitespace(text: str) -> str:
+    """规整排版空白，不改动任何语义字符。
+
+    比对之前先做这一步，是为了让「同一份内容的不同排版」落到同一种形态：
+
+    - 换行统一成 ``\\n``（``\\r\\n`` / ``\\r`` / 段落分隔符）；
+    - 行首行尾空白（含全角空格、制表符、不换行空格）去掉；
+    - 连续空白连同其间的空行折叠成一个空行。
+
+    只动空白，不动标点与文字，因此仍满足「比较用规范化文本、展示用原文」：
+    证据里显示的仍是解析出来的原文（规整后的换行与空白，肉眼不可分辨）。
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\u2028", "\n").replace("\u2029", "\n")
+    lines = [line.strip() for line in text.split("\n")]
+    out: list[str] = []
+    blank = False
+    for line in lines:
+        if line:
+            out.append(line)
+            blank = False
+        elif not blank and out:
+            out.append("")
+            blank = True
+    while out and not out[-1]:
+        out.pop()
+    return "\n".join(out)
+
+
 def fold_for_match(text: str) -> tuple[str, list[int]]:
     """只做「兼容字符折叠」，保留标点与空白，并给出偏移映射。
 
