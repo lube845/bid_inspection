@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     app_name: str = "Bid Inspection"
     environment: str = "development"
     api_prefix: str = "/api/v1"
+    # 日志级别与格式：text（默认，人类可读）/ json（一行一个 JSON 对象，
+    # 供 ELK / Loki 采集）。日志会自动附带请求 ID（X-Request-ID）。
+    log_level: str = "INFO"
+    log_format: str = "text"
     secret_key: str = "change-me-in-production"
     # 访问令牌有效期。默认 8 小时：投标文件属于敏感材料，令牌泄露后的暴露
     # 窗口越短越好；配合退出登录时的令牌版本号撤销，不必依赖超长有效期。
@@ -173,6 +177,24 @@ class Settings(BaseSettings):
         if value is None or (isinstance(value, str) and not value.strip()):
             return None
         return value
+
+    @field_validator("log_format", mode="before")
+    @classmethod
+    def _validate_log_format(cls, value):
+        """只接受 text / json；大小写与空白容错，配置错误在启动时暴露。"""
+        normalized = str(value or "text").strip().lower()
+        if normalized not in {"text", "json"}:
+            raise ValueError("LOG_FORMAT 只能是 text 或 json")
+        return normalized
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _validate_log_level(cls, value):
+        normalized = str(value or "INFO").strip().upper()
+        allowed = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"}
+        if normalized not in allowed:
+            raise ValueError(f"LOG_LEVEL 必须是 {', '.join(sorted(allowed))} 之一")
+        return normalized
 
     @model_validator(mode="after")
     def _validate_celery_time_limits(self) -> "Settings":

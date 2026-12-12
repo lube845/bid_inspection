@@ -9,14 +9,20 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.security import hash_password
-from app.models import AuditLog, User
-from app.models.enums import USER_ROLE_LABELS, UserRole
+from app.models import AnalysisTask, AuditLog, Company, OriginalFile, Project, User
+from app.models.base import utcnow
+from app.models.enums import (
+    USER_ROLE_LABELS,
+    FileParseStatus,
+    TaskStatus,
+    UserRole,
+)
 
 # 操作类型的中文标签，对齐 PRD 4.13.4 列举的事件
 ACTION_LABELS = {
@@ -273,6 +279,89 @@ def reset_password(db: Session, user: User, password: str) -> dict:
     user.token_version = int(user.token_version or 0) + 1
     db.flush()
     return user_payload(user)
+
+
+# --------------------------------------------------------------------------- 运维指标
+
+
+def runtime_metrics(db: Session) -> dict:
+    """系统运行指标（管理员）。
+
+    只读统计，不做任何写入。文件分布按活跃文件统计：``success`` / ``partial``
+    都算已解析，``uploading`` 归入待解析；任务分布直接按状态枚举输出，前端或
+    监控系统可以按需取用。
+    """
+    project_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(Project)
+            .where(Project.deleted_at.is_(None))
+        )
+        or 0
+    )
+    company_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(Company)
+            .where(Company.deleted_at.is_(None))
+        )
+        or 0
+    )
+
+    parse_status = {"parsed": 0, "failed": 0, "parsing": 0, "pending": 0}
+    file_rows = db.execute(
+        select(OriginalFile.parse_status, func.count())
+        .where(OriginalFile.is_active.is_(True))
+        .group_by(OriginalFile.parse_status)
+    ).all()
+    file_count = 0
+    for status, count in file_rows:
+        file_count += int(count or 0)
+        if status in {
+            FileParseStatus.SUCCESS.value,
+            FileParseStatus.PARTIAL.value,
+        }:
+            parse_status["parsed"] += int(count or 0)
+        elif status == FileParseStatus.FAILED.value:
+            parse_status["failed"] += int(count or 0)
+        elif status == FileParseStatus.PARSING.value:
+            parse_status["parsing"] += int(count or 0)
+        else:
+            # pending / uploading 以及历史遗留状态都归入待处理
+            parse_status["pending"] += int(count or 0)
+
+    task_status = {status.value: 0 for status in TaskStatus}
+    task_rows = db.execute(
+        select(AnalysisTask.status, func.count()).group_by(AnalysisTask.status)
+    ).all()
+    task_count = 0
+    for status, count in task_rows:
+        task_count += int(count or 0)
+        task_status[status] = task_status.get(status, 0) + int(count or 0)
+    since = utcnow() - timedelta(hours=24)
+    analysis_tasks_last_24h = (
+        db.scalar(
+            select(func.count())
+            .select_from(AnalysisTask)
+            .where(AnalysisTask.created_at >= since)
+        )
+        or 0
+    )
+
+    # 存储统计复用 /system/storage 的同一份实现，避免两套口径
+    from app.services import storage_maintenance
+
+    return {
+        "generated_at": utcnow().isoformat(),
+        "project_count": project_count,
+        "company_count": company_count,
+        "file_count": file_count,
+        "file_parse_status": parse_status,
+        "analysis_task_count": task_count,
+        "analysis_task_status": task_status,
+        "analysis_tasks_last_24h": analysis_tasks_last_24h,
+        "storage": storage_maintenance.storage_stats(db),
+    }
 
 
 # --------------------------------------------------------------------------- 操作日志

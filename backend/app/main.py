@@ -18,6 +18,7 @@ from app.api.routes import (
     workbench,
 )
 from app.core.config import Settings, settings
+from app.core.logging_config import RequestIdMiddleware, configure_logging
 from app.db.init_db import init_db
 from app.db.session import SessionLocal
 from app.services.analysis_service import AnalysisValidationError
@@ -27,7 +28,7 @@ from app.services.results_service import ReviewError
 from app.services.rule_service import RuleError
 from app.services.system_service import SystemError
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+configure_logging(settings.log_level, settings.log_format)
 logger = logging.getLogger(__name__)
 
 
@@ -63,6 +64,7 @@ async def lifespan(app: FastAPI):
 def create_app(config: Settings | None = None) -> FastAPI:
     """按给定配置创建 FastAPI 应用（测试可传入独立配置）。"""
     cfg = config or settings
+    configure_logging(cfg.log_level, cfg.log_format)
     docs_enabled = cfg.api_docs_enabled
 
     application = FastAPI(
@@ -78,6 +80,7 @@ def create_app(config: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if docs_enabled else None,
     )
 
+    application.add_middleware(RequestIdMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origin_list,

@@ -255,6 +255,15 @@ def recover_stale_tasks(
     return summary
 
 
+@router.get("/metrics")
+def runtime_metrics(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict:
+    """项目 / 企业 / 文件 / 分析任务与存储的运行指标（仅管理员）。"""
+    return system_service.runtime_metrics(db)
+
+
 @router.get("/storage")
 def storage_overview(
     db: Session = Depends(get_db),
