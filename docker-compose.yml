@@ -48,7 +48,8 @@ services:
       MAX_DOCUMENTS_PER_TARGET: ${MAX_DOCUMENTS_PER_TARGET:-30}
       PDF_GEOMETRY_FURNITURE: ${PDF_GEOMETRY_FURNITURE:-1}
       SYNC_TASKS: "false"
-      SEED_DEMO: ${SEED_DEMO:-true}
+      # 生产默认不造演示数据；开发模式由 docker-compose.override.yml 覆盖为 true
+      SEED_DEMO: ${SEED_DEMO:-false}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8888}

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -9,7 +9,7 @@ from app.core.security import create_access_token, verify_password
 from app.db.session import get_db
 from app.models import User
 from app.schemas.common import LoginRequest, PasswordChange, TokenResponse
-from app.services import audit
+from app.services import audit, rate_limit
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -33,6 +33,38 @@ def _authenticate(db: Session, account: str, password: str) -> User:
         raise HTTPException(status_code=401, detail="账号或密码错误")
     if not user.is_active:
         raise HTTPException(status_code=401, detail="账号已停用，请联系管理员")
+    return user
+
+
+def _too_many_attempts(retry_after: int) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail=f"登录失败次数过多，请在 {retry_after} 秒后重试",
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+def _login_with_rate_limit(
+    db: Session, request: Request, username: str, password: str
+) -> User:
+    """登录前检查锁定状态，失败计数，成功后清零。"""
+    ip = rate_limit.client_ip(request)
+    limiter = rate_limit.login_limiter
+
+    locked_for = limiter.check(ip, username)
+    if locked_for:
+        raise _too_many_attempts(locked_for)
+
+    try:
+        user = _authenticate(db, username, password)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            locked_for = limiter.record_failure(ip, username)
+            if locked_for:
+                raise _too_many_attempts(locked_for) from exc
+        raise
+
+    limiter.reset(ip, username)
     return user
 
 
@@ -70,8 +102,10 @@ def _token_response(user: User, password: str | None = None) -> TokenResponse:
 
 
 @router.post("/login", response_model=TokenResponse)
-def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse:
-    user = _authenticate(db, payload.username, payload.password)
+def login(
+    payload: LoginRequest, request: Request, db: Session = Depends(get_db)
+) -> TokenResponse:
+    user = _login_with_rate_limit(db, request, payload.username, payload.password)
     audit.log_audit(
         db,
         "auth.login",
@@ -87,9 +121,11 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse
 
 @router.post("/token", response_model=TokenResponse, include_in_schema=False)
 def login_form(
-    form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)
+    request: Request,
+    form: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
 ) -> TokenResponse:
-    user = _authenticate(db, form.username, form.password)
+    user = _login_with_rate_limit(db, request, form.username, form.password)
     audit.log_audit(
         db,
         "auth.login",

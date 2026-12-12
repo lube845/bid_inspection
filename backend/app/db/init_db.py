@@ -21,6 +21,16 @@ def ensure_admin(db) -> None:
     user = db.scalars(select(User).where(User.username == settings.admin_username)).first()
     if user:
         return
+    if (
+        settings.is_production
+        and settings.admin_password == "admin123"
+        and not settings.allow_default_admin_password
+    ):
+        raise RuntimeError(
+            "生产环境禁止使用默认管理员口令 ADMIN_PASSWORD=admin123。"
+            "请通过环境变量设置强口令；如确认接受风险，可显式设置 "
+            "ALLOW_DEFAULT_ADMIN_PASSWORD=true。"
+        )
     admin = User(
         username=settings.admin_username,
         # 初始管理员用配置里的账号当工号，满足「工号或邮箱至少一个」

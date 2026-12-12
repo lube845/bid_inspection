@@ -1,7 +1,10 @@
 from functools import lru_cache
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 已知的示例 / 开发默认密钥。生产环境使用这些值或长度不足 16 时拒绝启动。
+INSECURE_SECRET_KEYS = {"dev-secret-change-me", "change-me-in-production"}
 
 
 class Settings(BaseSettings):
@@ -69,6 +72,19 @@ class Settings(BaseSettings):
     admin_username: str = "admin"
     # 仅在首次初始化时创建账号；部署前必须通过环境变量覆盖。
     admin_password: str = "admin123"
+    # 生产环境首次创建管理员时，若仍使用默认口令则拒绝启动；只有显式确认
+    # 接受风险（ALLOW_DEFAULT_ADMIN_PASSWORD=true）才允许继续。
+    allow_default_admin_password: bool = False
+
+    # 是否暴露 /docs、/redoc 与 /openapi.json。未显式设置时开发/测试默认开启，
+    # 生产环境默认关闭，避免把完整接口结构直接暴露在公网。
+    expose_api_docs: bool | None = None
+
+    # 登录防爆破：按 (client_ip, username) 与 client_ip 统计失败次数，
+    # 达到上限后临时锁定 LOGIN_LOCKOUT_SECONDS 秒。
+    login_max_attempts: int = 5
+    login_lockout_seconds: int = 300
+    login_rate_limit_enabled: bool = True
 
     # Analysis defaults. These are rule thresholds, not model parameters.
     text_similarity_threshold: float = 0.6
@@ -135,9 +151,39 @@ class Settings(BaseSettings):
             return 0
         return value
 
+    @field_validator("expose_api_docs", mode="before")
+    @classmethod
+    def _empty_expose_api_docs(cls, value):
+        """``EXPOSE_API_DOCS=`` 视为未设置，而不是非法布尔值。"""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _reject_insecure_production_defaults(self) -> "Settings":
+        """生产环境使用弱 SECRET_KEY 时直接拒绝启动（fail-fast）。"""
+        if self.is_production:
+            secret = (self.secret_key or "").strip()
+            if secret in INSECURE_SECRET_KEYS or len(secret) < 16:
+                raise ValueError(
+                    "生产环境 SECRET_KEY 不安全：不能使用默认值或少于 16 个字符，"
+                    "请通过环境变量设置足够随机的密钥后再启动。"
+                )
+        return self
+
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
+
+    @property
+    def is_production(self) -> bool:
+        return (self.environment or "").strip().lower() == "production"
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        if self.expose_api_docs is not None:
+            return self.expose_api_docs
+        return not self.is_production
 
     @property
     def cors_origin_list(self) -> list[str]:
