@@ -117,6 +117,28 @@ async function openFileTab(fileId, page) {
   }
 }
 
+/* 触发浏览器下载（Blob 已在内存中，失败时能拿到后端的明确错误） */
+function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+/* 正式 Word 核查报告：项目级或单个企业组合 */
+async function downloadDocxReport(projectId, { pairId = null, taskId = null, filename = "正式核查报告.docx" } = {}) {
+  const params = new URLSearchParams();
+  if (taskId) params.set("task_id", taskId);
+  if (pairId) params.set("pair_id", pairId);
+  const query = params.toString();
+  const blob = await api(`/projects/${projectId}/export-docx${query ? `?${query}` : ""}`, { blob: true });
+  triggerBlobDownload(blob, filename);
+}
+
 /* 带上传进度的请求：fetch 不支持上传进度，这里用 XHR */
 function uploadWithProgress(path, files, onProgress) {
   return new Promise((resolve, reject) => {
@@ -1943,6 +1965,7 @@ async function renderCompare(container, project, options = {}) {
         <span id="cmp-risk"></span>
         <span class="spacer"></span>
         <button class="btn small" id="cmp-export" ${pairs.length && !overview.is_stale ? "" : "disabled"} title="${overview.is_stale ? "结果已过期，需重新比对后才能导出" : ""}">${icon("download")}导出本组合 Excel</button>
+        <button class="btn small primary" id="cmp-export-docx" ${pairs.length && !overview.is_stale ? "" : "disabled"} title="${overview.is_stale ? "结果已过期，需重新比对后才能导出" : ""}">${icon("file")}导出正式核查报告（Word）</button>
       </div>
       <div class="small muted" style="margin-top:8px" id="cmp-hint"></div>
       ${overview.is_stale ? `<div class="warn-box" style="margin-top:12px" role="alert">
@@ -2027,6 +2050,20 @@ async function renderCompare(container, project, options = {}) {
       toast("本组合证据已导出", "success");
     } catch (error) { toast(error.message, "error"); }
   }, "导出中…"));
+
+  const docxBtn = $("#cmp-export-docx", container);
+  docxBtn.addEventListener("click", () => withBusy(docxBtn, async () => {
+    if (!currentPairId) return toast("请先选择企业组合", "error");
+    const pair = pairs.find((item) => item.pair_id === currentPairId);
+    try {
+      await downloadDocxReport(project.id, {
+        pairId: currentPairId,
+        taskId: overview.task?.id,
+        filename: `${pair ? `${pair.company_a} vs ${pair.company_b}` : "比对证据"}-正式核查报告.docx`,
+      });
+      toast("正式核查报告已导出", "success");
+    } catch (error) { toast(error.message, "error"); }
+  }, "生成中…"));
 
   const riskRank = { high: 3, medium: 2, low: 1, none: 0 };
   const ranked = pairs.slice().sort((a, b) => (riskRank[b.overall_risk] || 0) - (riskRank[a.overall_risk] || 0));
@@ -2268,8 +2305,278 @@ async function renderTaskDetail(container, project, taskId) {
 }
 
 /* ---------- results ---------- */
+/* ---------- 围标团伙关系图谱：原生 SVG 环形布局，无外部依赖 ---------- */
+const GRAPH_RISK_RANK = { high: 3, medium: 2, low: 1, none: 0 };
+
+function graphRiskRank(value) {
+  return GRAPH_RISK_RANK[value] ?? 0;
+}
+
+function graphEdgeDimensions(edge) {
+  const counts = edge.evidence_counts || {};
+  const parts = [];
+  if (num(counts.text)) parts.push("文本");
+  if (num(counts.personnel)) parts.push("人员");
+  if (num(counts.price)) parts.push("价格");
+  if (num(counts.file) || num(counts.metadata)) parts.push("取证");
+  return parts;
+}
+
+function graphEdgeLabel(edge) {
+  const dims = graphEdgeDimensions(edge);
+  const similarity = `${(num(edge.weighted_similarity) * 100).toFixed(1)}%`;
+  return dims.length ? `${similarity} · ${dims.join(" · ")}` : similarity;
+}
+
+function graphLayout(graph) {
+  const width = 860;
+  const height = 620;
+  const cx = width / 2;
+  const cy = height / 2 - 6;
+  const clusterIndex = new Map();
+  (graph.clusters || []).forEach((cluster, index) => clusterIndex.set(cluster.cluster_id, index));
+  // 同一团伙的企业排在相邻位置，才能让团伙高亮圈住连续的一段弧
+  const nodes = [...(graph.nodes || [])].sort((left, right) => {
+    const leftIndex = left.cluster_id && clusterIndex.has(left.cluster_id) ? clusterIndex.get(left.cluster_id) : 9999;
+    const rightIndex = right.cluster_id && clusterIndex.has(right.cluster_id) ? clusterIndex.get(right.cluster_id) : 9999;
+    if (leftIndex !== rightIndex) return leftIndex - rightIndex;
+    return graphRiskRank(right.max_risk) - graphRiskRank(left.max_risk);
+  });
+  const radius = nodes.length <= 1 ? 0 : Math.max(130, Math.min(235, nodes.length * 24));
+  const positions = new Map();
+  nodes.forEach((node, index) => {
+    const angle = -Math.PI / 2 + (index * 2 * Math.PI) / Math.max(nodes.length, 1);
+    positions.set(node.company_id, {
+      node,
+      x: cx + Math.cos(angle) * radius,
+      y: cy + Math.sin(angle) * radius,
+    });
+  });
+  return { width, height, cx, cy, nodes, positions };
+}
+
+function graphSvg(graph) {
+  const layout = graphLayout(graph);
+  const { width, height, nodes, positions } = layout;
+  if (!nodes.length) return `<div class="empty">本次分析暂无参与企业</div>`;
+
+  const halos = (graph.clusters || []).map((cluster) => {
+    const points = (cluster.company_ids || []).map((id) => positions.get(id)).filter(Boolean);
+    if (points.length < 2) return "";
+    const hx = points.reduce((sum, point) => sum + point.x, 0) / points.length;
+    const hy = points.reduce((sum, point) => sum + point.y, 0) / points.length;
+    const hr = Math.max(...points.map((point) => Math.hypot(point.x - hx, point.y - hy))) + 46;
+    return `<g class="rg-cluster" data-cluster-id="${esc(cluster.cluster_id)}">
+      <circle cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" r="${hr.toFixed(1)}" class="rg-cluster-halo rg-risk-${esc(cluster.risk_level || "none")}"></circle>
+      <text x="${hx.toFixed(1)}" y="${(hy - hr + 18).toFixed(1)}" class="rg-cluster-name">${esc(cluster.name)} · ${esc((cluster.dimensions || []).join("、") || "组合异常")}</text>
+    </g>`;
+  }).join("");
+
+  const edges = (graph.edges || []).map((edge) => {
+    const source = positions.get(edge.source);
+    const target = positions.get(edge.target);
+    if (!source || !target) return "";
+    const rank = graphRiskRank(edge.overall_risk);
+    const mx = (source.x + target.x) / 2;
+    const my = (source.y + target.y) / 2;
+    const dx = target.x - source.x;
+    const dy = target.y - source.y;
+    const length = Math.hypot(dx, dy) || 1;
+    // 标签沿连线法线偏移，避免压在企业节点和连线上
+    const labelX = mx + (-dy / length) * 13;
+    const labelY = my + (dx / length) * 13;
+    const title = [
+      `${edge.company_a} ↔ ${edge.company_b}（${RISK[edge.overall_risk] || "无"}风险）`,
+      `加权相似度 ${(num(edge.weighted_similarity) * 100).toFixed(1)}%`,
+      edge.summary || "",
+    ].filter(Boolean).join("\n");
+    return `<g class="rg-edge rg-risk-${esc(edge.overall_risk || "none")}"
+        data-pair-id="${esc(edge.pair_id)}" data-risk="${esc(edge.overall_risk || "none")}"
+        data-source="${esc(edge.source)}" data-target="${esc(edge.target)}"
+        role="button" tabindex="0"
+        aria-label="${esc(`${edge.company_a} 与 ${edge.company_b}：${RISK[edge.overall_risk] || "无"}风险，${edge.summary || ""}`)}">
+      <title>${esc(title)}</title>
+      <line x1="${source.x.toFixed(1)}" y1="${source.y.toFixed(1)}" x2="${target.x.toFixed(1)}" y2="${target.y.toFixed(1)}" class="rg-edge-line"></line>
+      <line x1="${source.x.toFixed(1)}" y1="${source.y.toFixed(1)}" x2="${target.x.toFixed(1)}" y2="${target.y.toFixed(1)}" class="rg-edge-hit"></line>
+      ${rank >= 2 ? `<text x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" class="rg-edge-label">${esc(graphEdgeLabel(edge))}</text>` : ""}
+    </g>`;
+  }).join("");
+
+  const nodeMarks = nodes.map((node) => {
+    const point = positions.get(node.company_id);
+    const name = String(node.name || node.company_id);
+    const shortName = name.length > 5 ? `${name.slice(0, 4)}…` : name;
+    return `<g class="rg-node${node.cluster_id ? " rg-node-clustered" : ""}"
+        data-company-id="${esc(node.company_id)}" data-risk="${esc(node.max_risk || "none")}">
+      <title>${esc(`${name}｜${RISK[node.max_risk] || "无"}风险｜${node.evidence_count} 条关联证据`)}</title>
+      <circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="28" class="rg-node-halo rg-risk-${esc(node.max_risk || "none")}"></circle>
+      <circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="23" class="rg-node-dot rg-risk-${esc(node.max_risk || "none")}"></circle>
+      <text x="${point.x.toFixed(1)}" y="${(point.y + 4).toFixed(1)}" class="rg-node-label">${esc(shortName)}</text>
+      <text x="${point.x.toFixed(1)}" y="${(point.y + 43).toFixed(1)}" class="rg-node-meta">${RISK[node.max_risk] || "无"}风险 · ${num(node.evidence_count)} 条</text>
+    </g>`;
+  }).join("");
+
+  return `<svg class="rg-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="围标团伙关系图谱">
+    <g class="rg-halos">${halos}</g>
+    <g class="rg-edges">${edges}</g>
+    <g class="rg-nodes">${nodeMarks}</g>
+  </svg>`;
+}
+
+function graphDetailHtml(edge, project) {
+  if (!edge) {
+    return `<div class="small muted">悬停或聚焦一条连线，查看该企业组合的异常摘要；点击连线进入三栏比对复核。</div>`;
+  }
+  const dims = graphEdgeDimensions(edge);
+  const counts = edge.evidence_counts || {};
+  const countText = ["text", "personnel", "price", "file", "metadata"]
+    .filter((key) => num(counts[key]))
+    .map((key) => `${({ text: "文本", personnel: "人员", price: "价格", file: "文件指纹", metadata: "元数据" })[key]} ${num(counts[key])}`)
+    .join(" · ");
+  return `<div class="rg-detail-head">
+      <strong>${esc(edge.company_a)} ↔ ${esc(edge.company_b)}</strong>
+      ${riskPill(edge.overall_risk)}
+    </div>
+    <div class="small muted" style="margin-top:4px">
+      加权相似度 ${(num(edge.weighted_similarity) * 100).toFixed(1)}% · 最高 ${(num(edge.max_similarity) * 100).toFixed(1)}% · 匹配字符 ${num(edge.matched_chars)}
+    </div>
+    <div class="rg-detail-summary">${esc(edge.summary || "存在待复核的异常线索")}</div>
+    <div class="row small" style="gap:6px;flex-wrap:wrap">
+      <span class="meta-chip">命中维度：${esc(dims.join("、") || "—")}</span>
+      ${countText ? `<span class="meta-chip">证据：${esc(countText)}</span>` : ""}
+    </div>
+    ${project ? `<a class="btn small" style="margin-top:10px" href="#/projects/${project.id}?tab=analysis&pair=${esc(edge.pair_id)}">进入三栏复核 →</a>` : ""}`;
+}
+
+function graphNodeDetailHtml(node) {
+  return `<div class="rg-detail-head"><strong>${esc(node.name)}</strong>${riskPill(node.max_risk)}</div>
+    <div class="small muted" style="margin-top:4px">${num(node.evidence_count)} 条关联证据${node.cluster_id ? " · 已归入疑似围标团伙" : ""}</div>
+    <div class="rg-detail-summary">该企业的关联风险来自与之存在异常组合的其他投标企业。点击右侧连线或图谱中的连线查看具体组合。</div>`;
+}
+
+function riskGraphCard(project, graph) {
+  if (!graph || !(graph.nodes || []).length) {
+    return `<div class="card" id="risk-graph-card" style="margin-top:16px">
+      <h2>围标团伙关系图谱</h2>
+      <div class="empty">本次分析暂无可用于关系图谱的企业组合。</div>
+    </div>`;
+  }
+  const nodes = graph.nodes || [];
+  const edges = graph.edges || [];
+  const clusters = graph.clusters || [];
+  const clusterList = clusters.length ? `
+    <div class="rg-cluster-list">
+      <h3 style="margin:18px 0 8px">疑似围标团伙</h3>
+      ${clusters.map((cluster) => `
+        <div class="rg-cluster-item">
+          <div class="row" style="flex-wrap:wrap">
+            <strong>${esc(cluster.name)}</strong>
+            ${riskPill(cluster.risk_level)}
+            <span class="spacer"></span>
+            <span class="small muted">${num(cluster.pair_count)} 组组合 · ${num(cluster.evidence_count)} 条证据</span>
+          </div>
+          <div class="small" style="margin-top:4px">成员企业：${esc((cluster.companies || []).join("、"))}</div>
+          <div class="small muted" style="margin-top:2px">涉及维度：${esc((cluster.dimensions || []).join("、") || "—")}</div>
+          <div class="small muted" style="margin-top:2px">核心原因：${esc((cluster.core_reasons || []).slice(0, 2).join("；") || "—")}</div>
+        </div>`).join("")}
+    </div>` : "";
+  return `<div class="card" id="risk-graph-card" style="margin-top:16px">
+    <div class="rg-head">
+      <div>
+        <h2 style="margin:0">围标团伙关系图谱</h2>
+        <div class="small muted" style="margin-top:4px">节点为参与企业，连线为异常组合；虚线圈表示疑似围标团伙。悬停或聚焦连线查看摘要，点击连线进入三栏复核。</div>
+      </div>
+      <div class="rg-legend" aria-hidden="true">
+        ${["high", "medium", "low"].map((level) => `<span class="rg-legend-item"><i class="rg-legend-dot rg-risk-${level}"></i>${RISK[level]}风险</span>`).join("")}
+      </div>
+    </div>
+    <div class="rg-filter">
+      <button type="button" class="btn small active" data-rg-filter="all" aria-pressed="true">全部连线</button>
+      <button type="button" class="btn small" data-rg-filter="significant" aria-pressed="false">仅中高风险</button>
+      <span class="spacer"></span>
+      <span class="small muted">${num(nodes.length)} 家企业 · ${num(edges.length)} 条异常连线 · ${num(clusters.length)} 个疑似团伙</span>
+    </div>
+    <div class="rg-board">
+      <div class="rg-canvas">${graphSvg(graph)}</div>
+      <aside class="rg-side">
+        <h3 style="margin:0 0 8px">组合详情</h3>
+        <div id="rg-detail" class="rg-detail">${graphDetailHtml(null, project)}</div>
+      </aside>
+    </div>
+    ${clusterList}
+  </div>`;
+}
+
+function bindRiskGraph(container, project, graph) {
+  const card = $("#risk-graph-card", container);
+  if (!card || !graph) return;
+  const edgeByPair = new Map((graph.edges || []).map((edge) => [edge.pair_id, edge]));
+  const nodeByCompany = new Map((graph.nodes || []).map((node) => [node.company_id, node]));
+  const detail = $("#rg-detail", card);
+  const edgeMarks = $$(".rg-edge", card);
+  const nodeMarks = $$(".rg-node", card);
+
+  const showEdge = (mark) => {
+    const edge = edgeByPair.get(mark.dataset.pairId);
+    if (!edge || !detail) return;
+    detail.innerHTML = graphDetailHtml(edge, project);
+    edgeMarks.forEach((item) => item.classList.toggle("is-active", item === mark));
+  };
+
+  edgeMarks.forEach((mark) => {
+    mark.addEventListener("mouseenter", () => showEdge(mark));
+    mark.addEventListener("focus", () => showEdge(mark));
+    mark.addEventListener("click", () => {
+      location.hash = `#/projects/${project.id}?tab=analysis&pair=${encodeURIComponent(mark.dataset.pairId)}`;
+    });
+    mark.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        location.hash = `#/projects/${project.id}?tab=analysis&pair=${encodeURIComponent(mark.dataset.pairId)}`;
+      }
+    });
+  });
+
+  nodeMarks.forEach((mark) => {
+    mark.addEventListener("mouseenter", () => {
+      const node = nodeByCompany.get(mark.dataset.companyId);
+      if (node && detail) {
+        detail.innerHTML = graphNodeDetailHtml(node);
+        edgeMarks.forEach((item) => item.classList.remove("is-active"));
+      }
+    });
+  });
+
+  const filterButtons = $$("[data-rg-filter]", card);
+  filterButtons.forEach((button) => button.addEventListener("click", () => {
+    const mode = button.dataset.rgFilter;
+    filterButtons.forEach((item) => {
+      const active = item === button;
+      item.classList.toggle("active", active);
+      item.setAttribute("aria-pressed", String(active));
+    });
+    const significantOnly = mode === "significant";
+    const connected = new Set();
+    edgeMarks.forEach((mark) => {
+      const hidden = significantOnly && graphRiskRank(mark.dataset.risk) < 2;
+      mark.classList.toggle("rg-hidden", hidden);
+      if (!hidden) {
+        connected.add(mark.dataset.source);
+        connected.add(mark.dataset.target);
+      }
+    });
+    nodeMarks.forEach((mark) => {
+      mark.classList.toggle("rg-dimmed", significantOnly && !connected.has(mark.dataset.companyId));
+    });
+  }));
+}
+
 async function renderResults(container, project) {
-  const data = await api(`/projects/${project.id}/results/overview`);
+  const [data, graph] = await Promise.all([
+    api(`/projects/${project.id}/results/overview`),
+    // 图谱是增强信息：失败时不阻塞结果页主体
+    api(`/projects/${project.id}/risk-graph`).catch(() => null),
+  ]);
   if (!data.task) {
     container.innerHTML = `<div class="card empty">还没有完成的分析结果。<a class="btn primary" href="#/projects/${project.id}?tab=task">前往分析任务</a></div>`;
     return;
@@ -2330,6 +2637,7 @@ async function renderResults(container, project) {
     </div>
     ${priceWarning}
     ${staleBanner}
+    ${riskGraphCard(project, graph)}
     ${(data.tasks || []).length > 1 ? `<div class="card" style="margin-top:16px" id="task-diff-card">
       <div class="row" style="justify-content:space-between">
         <div>
@@ -2373,6 +2681,7 @@ async function renderResults(container, project) {
     </div>
     ${projectLevelCard(project, data.project_level_evidences)}`;
 
+  bindRiskGraph(container, project, graph);
   $("#task-diff-open")?.addEventListener("click", () => openTaskDiff(project, data.task.id));
   $$("[data-evidence-detail]", container).forEach((button) => button.addEventListener("click", () => {
     openRiskDetail(button.dataset.evidenceDetail, () => renderResults(container, project));
@@ -2663,7 +2972,10 @@ async function renderReport(container, project) {
         </div>
         <div>
           <h3>导出</h3>
-          <button class="btn primary" id="download-report" ${task && !data.is_stale ? "" : "disabled"}>${icon("download")}下载 Excel 报告</button>
+          <div class="row" style="flex-wrap:wrap">
+            <button class="btn primary" id="download-report" ${task && !data.is_stale ? "" : "disabled"}>${icon("download")}下载 Excel 报告</button>
+            <button class="btn" id="download-docx" ${task && !data.is_stale ? "" : "disabled"} title="${data.is_stale ? "结果已过期，需重新比对后才能导出" : ""}">${icon("file")}下载正式核查报告（Word）</button>
+          </div>
           <p class="small muted" style="margin-top:10px">报告内容为疑似异常线索，不构成围标串标认定结论；所有证据均保留原始文件、页码和文本位置。</p>
         </div>
       </div>
@@ -2684,6 +2996,18 @@ async function renderReport(container, project) {
       document.body.appendChild(link); link.click(); link.remove();
       URL.revokeObjectURL(url);
       toast("报告已导出", "success");
+    } catch (error) { toast(error.message, "error"); }
+  }, "生成中…"));
+
+  const docxDownloadBtn = $("#download-docx", container);
+  docxDownloadBtn?.addEventListener("click", () => withBusy(docxDownloadBtn, async () => {
+    if (data.is_stale) { toast("结果已过期，请重新比对后再导出", "error"); return; }
+    try {
+      await downloadDocxReport(project.id, {
+        taskId: task?.id,
+        filename: `${project.project_name}-正式核查报告.docx`,
+      });
+      toast("正式核查报告已导出", "success");
     } catch (error) { toast(error.message, "error"); }
   }, "生成中…"));
 }
@@ -2766,6 +3090,13 @@ function evidenceCardHtml(item, side, index, fallbackName, activeId) {
           ? "该类证据比对的是章节树、表格与图片顺序，没有对应的正文片段。"
           : "该类证据比对的是文档属性，没有对应的正文片段。"}</div>`
     : sideSegmentsHtml(payload);
+  /* 仅 PDF 原件支持同源内嵌预览；页码取证据定位到的页。 */
+  const pdfPage = payload?.file_type === "pdf"
+    ? (num(payload.page_index) || num(payload.page_start) || 1)
+    : 0;
+  const previewAction = pdfPage
+    ? `<button type="button" class="btn tiny" data-pdf-preview="${pdfPage}" data-label="预览原件第 ${pdfPage} 页" aria-expanded="false">${icon("file")}预览原件第 ${pdfPage} 页</button>`
+    : (payload?.file_type ? `<span class="small muted ev-preview-hint">仅 PDF 支持原件在线预览，可点击「查看完整原文」</span>` : "");
   return `
     <article class="ev-card${item.id === activeId ? " active" : ""}" data-evidence-id="${esc(item.id)}" data-side="${side}">
       <header class="ev-card-head">
@@ -2783,7 +3114,9 @@ function evidenceCardHtml(item, side, index, fallbackName, activeId) {
         <button type="button" class="btn tiny" data-expand="after"${payload?.has_more_after ? "" : " disabled"}>展开更多后文</button>
         <button type="button" class="btn tiny ghost" data-expand="collapse"${expanded ? "" : " disabled"}>收起扩展</button>
         <button type="button" class="btn tiny" data-original>${icon("file")}查看完整原文</button>
+        ${previewAction}
       </div>
+      <div class="ev-pdf-panel" hidden></div>
     </article>`;
 }
 
@@ -2968,6 +3301,12 @@ async function mountPairViewer(container, pairId, evidenceId) {
         openOriginal(card_owner(button), side);
       });
     });
+    $$("[data-pdf-preview]", body).forEach((button) => {
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        togglePdfPreview(button, side);
+      });
+    });
     // 重绘后保持原来的阅读位置
     body.scrollTop = keepScroll;
   };
@@ -3075,6 +3414,47 @@ async function mountPairViewer(container, pairId, evidenceId) {
     } catch (error) {
       toast(error.message, "error");
       renderColumn(side);
+    }
+  };
+
+  /* PDF 原件页内嵌预览：每次展开都重新签发短期票据，避免票据长期留在 DOM。 */
+  const togglePdfPreview = async (button, side) => {
+    const card = button.closest("[data-evidence-id]");
+    const panel = card ? $(".ev-pdf-panel", card) : null;
+    if (!panel) return;
+    if (!panel.hidden) {
+      panel.hidden = true;
+      panel.innerHTML = "";
+      button.setAttribute("aria-expanded", "false");
+      button.textContent = button.dataset.label || "预览原件";
+      return;
+    }
+    const item = view.items.find((entry) => entry.id === card.dataset.evidenceId);
+    const payload = item?.sides?.[side];
+    const fileId = payload?.file_id;
+    if (!fileId) {
+      toast("该证据没有关联的原始文件", "error");
+      return;
+    }
+    const page = num(button.dataset.pdfPreview) || 1;
+    panel.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    button.textContent = "关闭原件预览";
+    panel.innerHTML = `<div class="loading">正在加载原件预览…</div>`;
+    try {
+      const { ticket } = await api(`/files/${fileId}/ticket`, { method: "POST" });
+      const ticketParam = `ticket=${encodeURIComponent(ticket)}`;
+      panel.innerHTML = `
+        <div class="ev-pdf-toolbar">
+          <span class="small muted">${esc(payload.file_name || "原件")} · 第 ${page} 页</span>
+          <span class="spacer"></span>
+          <a class="btn tiny" href="${API}/files/${fileId}/download?${ticketParam}" rel="noopener">下载原文</a>
+        </div>
+        <div class="original-frame ev-pdf-frame">
+          <iframe src="${API}/files/${fileId}/preview?${ticketParam}#page=${page}" title="${esc(payload.file_name || "PDF 原件")} 第 ${page} 页"></iframe>
+        </div>`;
+    } catch (error) {
+      panel.innerHTML = `<div class="error-box">${esc(error.message)}</div>`;
     }
   };
 

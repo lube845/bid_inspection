@@ -1463,3 +1463,69 @@ html { caret-color: var(--primary); scrollbar-color: #cbd5e1 transparent; scroll
   .total-row .pill { display: none; }
   .pm-scroll { max-height: 60vh; }
 }
+
+/* ============================================================
+   围标团伙关系图谱（原生 SVG）
+   ============================================================ */
+.rg-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.rg-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+.rg-legend-item { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.rg-legend-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.rg-legend-dot.rg-risk-high { background: #b91c1c; }
+.rg-legend-dot.rg-risk-medium { background: #b45309; }
+.rg-legend-dot.rg-risk-low { background: #1d4ed8; }
+.rg-filter { display: flex; align-items: center; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+.rg-filter .btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+.rg-board { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; margin-top: 12px; align-items: start; }
+.rg-canvas { background: var(--bg-soft); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+.rg-svg { display: block; width: 100%; height: auto; }
+.rg-cluster-halo { fill: rgba(148, 163, 184, 0.06); stroke: #94a3b8; stroke-width: 1.4; stroke-dasharray: 6 6; }
+.rg-cluster-halo.rg-risk-high { stroke: #b91c1c; fill: rgba(185, 28, 28, 0.05); }
+.rg-cluster-halo.rg-risk-medium { stroke: #b45309; fill: rgba(180, 83, 9, 0.05); }
+.rg-cluster-halo.rg-risk-low { stroke: #1d4ed8; fill: rgba(29, 78, 216, 0.04); }
+.rg-cluster-name { font-size: 11px; fill: var(--muted); text-anchor: middle; }
+.rg-edge { cursor: pointer; outline: none; }
+.rg-edge .rg-edge-line { stroke: #94a3b8; stroke-width: 1.4; stroke-opacity: 0.7; }
+.rg-edge.rg-risk-high .rg-edge-line { stroke: #b91c1c; stroke-width: 4; }
+.rg-edge.rg-risk-medium .rg-edge-line { stroke: #b45309; stroke-width: 2.6; }
+.rg-edge.rg-risk-low .rg-edge-line { stroke: #1d4ed8; stroke-width: 1.6; }
+.rg-edge.rg-risk-none .rg-edge-line { stroke-dasharray: 4 4; }
+.rg-edge .rg-edge-hit { stroke: transparent; stroke-width: 16; }
+.rg-edge:hover .rg-edge-line,
+.rg-edge:focus-visible .rg-edge-line,
+.rg-edge.is-active .rg-edge-line { stroke-opacity: 1; }
+.rg-edge.is-active .rg-edge-line { filter: drop-shadow(0 0 3px rgba(15, 23, 42, 0.4)); }
+.rg-edge:focus-visible .rg-edge-line { stroke-dasharray: none; }
+.rg-edge-label {
+  font-size: 10.5px; fill: var(--text-2); text-anchor: middle; pointer-events: none;
+  paint-order: stroke; stroke: #fff; stroke-width: 3px; stroke-linejoin: round;
+}
+.rg-edge.rg-hidden { display: none; }
+.rg-node { cursor: default; }
+.rg-node.rg-dimmed { opacity: 0.28; }
+.rg-node-halo { fill-opacity: 0.12; stroke-width: 1.5; }
+.rg-node-dot { fill-opacity: 0.16; stroke-width: 2; }
+.rg-node-halo.rg-risk-high, .rg-node-dot.rg-risk-high { stroke: #b91c1c; fill: #fee2e2; }
+.rg-node-halo.rg-risk-medium, .rg-node-dot.rg-risk-medium { stroke: #b45309; fill: #fef3c7; }
+.rg-node-halo.rg-risk-low, .rg-node-dot.rg-risk-low { stroke: #1d4ed8; fill: #dbeafe; }
+.rg-node-halo.rg-risk-none, .rg-node-dot.rg-risk-none { stroke: #94a3b8; fill: #e2e8f0; }
+.rg-node-clustered .rg-node-halo { stroke-dasharray: 3 3; stroke-width: 2; }
+.rg-node-label { font-size: 10px; font-weight: 650; fill: var(--text); text-anchor: middle; pointer-events: none; }
+.rg-node-meta { font-size: 9px; fill: var(--muted); text-anchor: middle; pointer-events: none; }
+.rg-side h3 { font-size: 14px; }
+.rg-detail { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 12px; background: var(--card); min-height: 150px; }
+.rg-detail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rg-detail-summary { margin-top: 8px; font-size: 13px; color: var(--text-2); line-height: 1.6; }
+.rg-cluster-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+.rg-cluster-list h3 { grid-column: 1 / -1; }
+.rg-cluster-item { border: 1px solid var(--line); border-left: 4px solid var(--medium); border-radius: var(--radius-sm); padding: 10px 12px; background: var(--bg-soft); }
+
+/* PDF 原件页内嵌预览（三栏证据视图） */
+.ev-preview-hint { flex-basis: 100%; }
+.ev-pdf-panel { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 10px; }
+.ev-pdf-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.ev-pdf-frame iframe { width: 100%; height: 52vh; min-height: 320px; border: 0; background: var(--bg-soft); }
+
+@media (max-width: 900px) {
+  .rg-board { grid-template-columns: minmax(0, 1fr); }
+}
