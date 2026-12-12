@@ -632,6 +632,8 @@ def _side_meta(source: dict | None, side: str) -> dict:
         "printed_page_number": source.get("printed_page_number"),
         "chapter": source.get("chapter"),
         "section": source.get("section"),
+        "section_path": source.get("section_path"),
+        "sheet_name": source.get("sheet_name"),
         "content_type": source.get("content_type"),
         "locator_precision": source.get("locator_precision"),
     }

@@ -1875,7 +1875,7 @@ async function openPagesModal(fileId, fileName) {
   let blockTotal = 0;
   const renderPageContent = (page) => {
     const content = $("#page-content", modal.root);
-    const header = `<div class="small muted" style="margin-bottom:8px">第 ${page.page_index} 页 · ${page.extraction_method === "ocr" ? "OCR" : "原生文本"} · ${page.parse_status} ${page.note ? `· ${esc(page.note)}` : ""}</div>`;
+    const header = `<div class="small muted" style="margin-bottom:8px">第 ${page.page_index} 页${page.sheet_name ? ` · Sheet: ${esc(page.sheet_name)}` : ""} · ${page.extraction_method === "ocr" ? "OCR" : "原生文本"} · ${page.parse_status} ${page.note ? `· ${esc(page.note)}` : ""}</div>`;
     const truncatedNote = page.page_text_truncated
       ? `<div class="warn-box small" style="margin-bottom:10px">本页共 ${num(page.page_text_total)} 个字符，此处只展开前 ${num((page.page_text || "").length)} 个；完整内容请「打开原始文件」查看。</div>`
       : "";
@@ -2737,8 +2737,14 @@ function sideSourceLine(payload, fallbackName) {
     : `第 ${pageStart ?? "—"} 页`;
   const printed = payload?.printed_page_number ? `（印刷页码 ${esc(payload.printed_page_number)}）` : "";
   const version = payload?.file_version > 1 ? ` · 第 ${payload.file_version} 版` : "";
-  const chapter = [payload?.chapter, payload?.section].filter(Boolean).join(" / ");
-  return `${esc(name)} · ${esc(file)} · ${pageLabel}${printed}${version}${chapter ? ` · ${esc(chapter)}` : ""}`;
+  // 解析期 section_path 更准确；没有时才退回分块阶段推断的 chapter/section，
+  // 避免同一章节路径在定位行里重复出现两次。
+  const chapter = payload?.section_path
+    ? ""
+    : [payload?.chapter, payload?.section].filter(Boolean).join(" / ");
+  const sheet = payload?.sheet_name ? `Sheet: ${esc(payload.sheet_name)} · ` : "";
+  const sectionPath = payload?.section_path ? ` · ${esc(payload.section_path)}` : "";
+  return `${esc(name)} · ${esc(file)} · ${sheet}${pageLabel}${printed}${version}${chapter ? ` · ${esc(chapter)}` : ""}${sectionPath}`;
 }
 
 /* 一条证据在某一侧的对照卡片 */
@@ -3310,8 +3316,8 @@ function evidenceDetailHtml(evidence) {
     const local = data.local_similarity_percent != null ? num(data.local_similarity_percent) : num(data.local_ratio) * 100;
     const chunk = num(data.chunk_similarity) * 100;
     const publicRatio = num(data.public_ratio != null ? data.public_ratio : data.exclusion_ratio);
-    const chapterA = [sideA.chapter, sideA.section].filter(Boolean).join(" / ");
-    const chapterB = [sideB.chapter, sideB.section].filter(Boolean).join(" / ");
+    const chapterA = sideA.section_path || [sideA.chapter, sideA.section].filter(Boolean).join(" / ");
+    const chapterB = sideB.section_path || [sideB.chapter, sideB.section].filter(Boolean).join(" / ");
     const tenderNote = data.excluded_by_tender
       ? `<span class="pill warn">招标文件公共内容，不计入相似度</span>`
       : publicRatio > 0

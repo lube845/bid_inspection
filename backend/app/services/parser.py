@@ -503,21 +503,69 @@ def _parse_docx(path: Path) -> ParsedDocument:
     except Exception as exc:
         raise ParseError(f"DOCX 无法打开: {exc}") from exc
 
+    pieces: list[_DocxPiece] = []
+    table_count = 0
+    has_page_marker = False
+    section_stack: list[tuple[int, str]] = []
+    page = 1
+    page_has_content = False
+
     # 按 body 顺序遍历段落与表格：表格必须留在原来的位置，
     # 否则「表头在前、报价表在后」的文档会被打乱语境。
-    pieces: list[str] = []
-    table_count = 0
     for child in document.element.body.iterchildren():
         tag = child.tag.rsplit("}", 1)[-1]
         if tag == "p":
-            text = Paragraph(child, document).text
-            if text and text.strip():
-                pieces.append(text)
+            paragraph = Paragraph(child, document)
+            text = paragraph.text.strip()
+            style_name = paragraph.style.name if paragraph.style is not None else ""
+            level = _docx_heading_level(text, style_name)
+            if level is not None:
+                while section_stack and section_stack[-1][0] >= level:
+                    section_stack.pop()
+                section_stack.append((level, text))
+                block_type = "heading"
+            else:
+                block_type = "paragraph"
+            section_path = _docx_section_path(section_stack)
+
+            if _has_page_break_before(child):
+                has_page_marker = True
+                if page_has_content:
+                    page += 1
+                    page_has_content = False
+
+            segments, page, page_has_content, marker = _paragraph_page_segments(
+                child, page, page_has_content
+            )
+            has_page_marker = has_page_marker or marker
+            for segment_text, segment_page in segments:
+                if segment_text.strip():
+                    pieces.append(
+                        _DocxPiece(
+                            text=segment_text,
+                            page_index=segment_page,
+                            block_type=block_type,
+                            section_path=section_path,
+                        )
+                    )
         elif tag == "tbl":
             table_text = _table_to_text(Table(child, document))
             if table_text:
                 table_count += 1
-                pieces.append(table_text)
+                pieces.append(
+                    _DocxPiece(
+                        text=table_text,
+                        page_index=page,
+                        block_type="paragraph",
+                        section_path=_docx_section_path(section_stack),
+                    )
+                )
+                page_has_content = True
+            markers = _docx_element_page_markers(child)
+            if markers:
+                has_page_marker = True
+                page += markers
+                page_has_content = False
 
     if not pieces:
         return ParsedDocument(
@@ -532,23 +580,68 @@ def _parse_docx(path: Path) -> ParsedDocument:
             ]
         )
 
-    # 空白规整 + 只清掉正文中写明的页码行（DOCX 页眉页脚本就不在正文里）
-    text = tidy_whitespace("\n".join(pieces))
-    text = "\n".join(strip_page_numbers([text]))
-    note = "DOCX 按单页组织；如需精确页码映射，建议上传 PDF"
+    estimated = False
+    chars_per_page = max(1, int(settings.docx_estimated_chars_per_page or 1200))
+    total_chars = sum(len(piece.text.strip()) for piece in pieces)
+    if not has_page_marker and total_chars > chars_per_page:
+        estimated = True
+        estimated_pieces: list[_DocxPiece] = []
+        cursor = 0
+        for piece in pieces:
+            chunks, cursor = _split_piece_for_estimation(piece, cursor, chars_per_page)
+            estimated_pieces.extend(chunks)
+        pieces = estimated_pieces
+
+    buckets: dict[int, list[_DocxPiece]] = {}
+    for piece in pieces:
+        buckets.setdefault(piece.page_index, []).append(piece)
+
+    pages: list[ParsedPage] = []
+    for page_index in sorted(buckets):
+        cleaned: list[_DocxPiece] = []
+        for piece in buckets[page_index]:
+            # 只清掉正文中写明的页码行（DOCX 页眉页脚本就不在正文里）
+            text = strip_page_numbers([piece.text])[0]
+            text = tidy_whitespace(text).strip()
+            if text:
+                cleaned.append(
+                    _DocxPiece(
+                        text=text,
+                        page_index=page_index,
+                        block_type=piece.block_type,
+                        section_path=piece.section_path,
+                    )
+                )
+        if not cleaned:
+            continue
+        texts: list[str] = []
+        blocks: list[ParsedBlock] = []
+        offset = 0
+        for piece in cleaned:
+            texts.append(piece.text)
+            blocks.extend(_blocks_from_docx_piece(piece, offset))
+            offset += len(piece.text) + 1
+        pages.append(
+            ParsedPage(
+                page_index=page_index,
+                page_text="\n".join(texts),
+                extraction_method=ExtractionMethod.NATIVE.value,
+                note=None,
+                blocks=blocks,
+            )
+        )
+
+    note = (
+        f"DOCX 未检测到 Word 分页标记，按约 {chars_per_page} 字/页估算页码"
+        if estimated
+        else "DOCX 按 Word 分页标记/渲染标记组织页码"
+    )
+    note += "；如需精确页码映射，建议上传 PDF"
     if table_count:
         note += f"；已提取 {table_count} 个表格"
-    return ParsedDocument(
-        pages=[
-            ParsedPage(
-                page_index=1,
-                page_text=text,
-                extraction_method=ExtractionMethod.NATIVE.value,
-                note=note,
-                blocks=_split_blocks(text),
-            )
-        ]
-    )
+    for parsed_page in pages:
+        parsed_page.note = note
+    return ParsedDocument(pages=pages, note=note)
 
 
 def _parse_text(path: Path) -> ParsedDocument:

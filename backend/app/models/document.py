@@ -23,6 +23,8 @@ class DocumentPage(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     page_width: Mapped[float | None] = mapped_column(Float, nullable=True)
     page_height: Mapped[float | None] = mapped_column(Float, nullable=True)
     note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # Excel 工作表名：同一工作簿的每个工作表映射为一页，便于定位与展示
+    sheet_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     original_file = relationship("OriginalFile", back_populates="pages")
     blocks = relationship(
@@ -47,6 +49,8 @@ class DocumentBlock(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     end_offset: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     bbox: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     section_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # 解析期章节路径（DOCX）或工作表定位（Excel），用于证据展示与导出
+    section_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     is_body_text: Mapped[bool] = mapped_column(default=True, nullable=False)
 
     page = relationship("DocumentPage", back_populates="blocks")

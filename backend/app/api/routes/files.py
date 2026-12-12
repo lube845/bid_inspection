@@ -161,6 +161,7 @@ def get_file(
             "extraction_method": page.extraction_method,
             "printed_page_number": page.printed_page_number,
             "note": page.note,
+            "sheet_name": page.sheet_name,
             "char_count": len(page.page_text or ""),
         }
         for page in sorted(file.pages, key=lambda p: p.page_index)
@@ -254,6 +255,7 @@ def list_pages(
                 "parse_status": page.parse_status,
                 "extraction_method": page.extraction_method,
                 "note": page.note,
+                "sheet_name": page.sheet_name,
                 "char_count": len(page.page_text or ""),
                 "block_count": len(page.blocks),
             }
@@ -332,6 +334,7 @@ def file_original(
             {
                 "page_index": page.page_index,
                 "printed_page_number": page.printed_page_number,
+                "sheet_name": page.sheet_name,
                 "parse_status": page.parse_status,
             }
             for page in pages

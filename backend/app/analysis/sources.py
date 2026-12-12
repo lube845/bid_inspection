@@ -60,6 +60,9 @@ class BlockRef:
     content: str
     normalized: str
     block_type: str
+    # 解析期定位信息：DOCX 章节路径 / Excel 工作表名。
+    section_path: str | None = None
+    sheet_name: str | None = None
     # 该块文本的真实来源：native（PDF/DOCX 原生文本）或 ocr（扫描页识别）。
     # 证据链必须如实反映来源，否则复核人会把 OCR 结果当成原生文本。
     extraction_method: str = "native"
@@ -91,6 +94,8 @@ class BlockRef:
             # 当前解析器没有文本坐标时，至少保证页码/文本块可定位
             "locator_precision": LOCATOR_PRECISION_BLOCK,
             "extraction_method": self.extraction_method,
+            "section_path": self.section_path,
+            "sheet_name": self.sheet_name,
         }
 
 
@@ -142,6 +147,8 @@ def load_company_blocks(
                     content=block.content,
                     normalized=block.normalized_content,
                     block_type=block.block_type,
+                    section_path=block.section_path,
+                    sheet_name=page.sheet_name,
                     extraction_method=page.extraction_method or "native",
                 )
             )

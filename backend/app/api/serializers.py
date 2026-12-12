@@ -49,6 +49,7 @@ def page_payload(
         "page_width": page.page_width,
         "page_height": page.page_height,
         "note": page.note,
+        "sheet_name": page.sheet_name,
         "blocks": [block_payload(block) for block in blocks[start:end]],
         "block_offset": start,
         "block_total": total,
@@ -65,5 +66,6 @@ def block_payload(block: DocumentBlock) -> dict:
         "start_offset": block.start_offset,
         "end_offset": block.end_offset,
         "bbox": block.bbox,
+        "section_path": block.section_path,
         "is_body_text": block.is_body_text,
     }

@@ -538,6 +538,7 @@ def parse_file(
                     start_offset=block.start_offset,
                     end_offset=block.end_offset,
                     bbox={"points": block.bbox} if block.bbox else None,
+                    section_path=block.section_path,
                     is_body_text=block.block_type != "heading",
                 )
             )
@@ -551,6 +552,7 @@ def parse_file(
             page_width=parsed_page.width,
             page_height=parsed_page.height,
             note=parsed_page.note,
+            sheet_name=parsed_page.sheet_name,
             blocks=blocks,
         )
         db.add(page)

@@ -881,6 +881,8 @@ def _source_summary(source: dict | None) -> dict | None:
         "chunk_id": source.get("chunk_id"),
         "chapter": source.get("chapter"),
         "section": source.get("section"),
+        "section_path": source.get("section_path"),
+        "sheet_name": source.get("sheet_name"),
         "content_type": source.get("content_type"),
         "start_offset": source.get("start_offset"),
         "end_offset": source.get("end_offset"),
@@ -1484,19 +1486,56 @@ def export_excel(
             f"{r.reviewer_name}：{r.comment}" for r in evidence.review_records if r.comment
         )
 
+    def _page_value(source: dict):
+        printed = source.get("printed_page_number")
+        if printed not in (None, ""):
+            return printed
+        start = source.get("page_start") or source.get("page_index")
+        end = source.get("page_end") or source.get("page_index")
+        if start and end and end != start:
+            return f"{start}-{end}"
+        return start
+
     def source_location(source: dict | None) -> str:
-        """把来源渲染成可读的「文件 · 第 N 页」，缺失时明确写「未记录」。"""
+        """把来源渲染成可读的「文件 · 第 N 页 · 章节/工作表」，缺失时明确写「未记录」。"""
         if not source:
             return "未记录"
         file_name = source.get("file_name") or ""
-        page = source.get("printed_page_number") or source.get("page_index")
-        if file_name and page not in (None, ""):
-            return f"{file_name} 第{page}页"
-        if file_name:
-            return file_name
-        if page not in (None, ""):
-            return f"第{page}页"
-        return "未记录"
+        page = _page_value(source)
+        sheet = source.get("sheet_name")
+        if sheet and page not in (None, ""):
+            location = f"Sheet: {sheet} · 第{page}页"
+        elif sheet:
+            location = f"Sheet: {sheet}"
+        elif page not in (None, ""):
+            location = f"第{page}页"
+        else:
+            location = ""
+        if file_name and location:
+            location = f"{file_name} {location}"
+        elif file_name:
+            location = file_name
+        section_path = source.get("section_path")
+        if section_path:
+            location = f"{location} · {section_path}" if location else str(section_path)
+        return location or "未记录"
+
+    def source_page_location(source: dict | None) -> str:
+        """Excel 文本表的位置列：页码 + 章节路径 / 工作表名。"""
+        if not source:
+            return ""
+        page = _page_value(source)
+        sheet = source.get("sheet_name")
+        if sheet and page not in (None, ""):
+            location = f"Sheet: {sheet} · 第{page}页"
+        elif page not in (None, ""):
+            location = f"第{page}页"
+        else:
+            location = ""
+        section_path = source.get("section_path")
+        if section_path:
+            location = f"{location} · {section_path}" if location else str(section_path)
+        return location
 
     def evidence_source_text(evidence: ComparisonEvidence) -> str:
         if evidence.evidence_type == EvidenceType.PRICE.value:
@@ -1633,10 +1672,10 @@ def export_excel(
                 data.get("matched_text", ""),
                 source_a.get("company_name", ""),
                 source_a.get("file_name", ""),
-                source_a.get("printed_page_number") or source_a.get("page_index", ""),
+                source_page_location(source_a),
                 source_b.get("company_name", ""),
                 source_b.get("file_name", ""),
-                source_b.get("printed_page_number") or source_b.get("page_index", ""),
+                source_page_location(source_b),
                 data.get("matched_chars", 0),
                 data.get("local_similarity_percent", data.get("similarity_percent", 0)),
                 data.get("chunk_similarity", 0) * 100,
@@ -1692,6 +1731,7 @@ def export_excel(
         pages = "、".join(
             dict.fromkeys(
                 f"{o.get('file_name', '')} 第{o.get('page_index', '')}页"
+                + (f" · {o.get('section_path')}" if o.get("section_path") else "")
                 for o in occurrences
             )
         )
@@ -2057,15 +2097,9 @@ def export_excel(
             values = [
                 index,
                 source_a.get("file_name", ""),
-                page_label(
-                    source_a.get("page_start") or source_a.get("page_index"),
-                    source_a.get("page_end") or source_a.get("page_index"),
-                ),
+                source_page_location(source_a),
                 source_b.get("file_name", ""),
-                page_label(
-                    source_b.get("page_start") or source_b.get("page_index"),
-                    source_b.get("page_end") or source_b.get("page_index"),
-                ),
+                source_page_location(source_b),
                 float(data.get("local_ratio") or data.get("similarity") or 0),
                 float(data.get("chunk_similarity") or 0),
                 int(data.get("matched_chars") or 0),

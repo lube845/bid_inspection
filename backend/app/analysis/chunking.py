@@ -216,6 +216,10 @@ class TextChunk:
                 "ranges": ranges,
                 "chapter": self.chapter,
                 "section": self.section,
+                # 解析期章节路径 / Excel 工作表名优先于分块阶段的章节推断
+                "section_path": source.get("section_path")
+                or first_segment.block.section_path,
+                "sheet_name": source.get("sheet_name") or first_segment.block.sheet_name,
                 "content_type": self.content_type,
                 "chunk_id": self.chunk_id,
                 "chunk_index": self.chunk_index,
