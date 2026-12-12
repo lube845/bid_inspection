@@ -33,6 +33,18 @@ docker compose up --build -d
 | http://localhost:8888/docs | Swagger API 文档 |
 | http://localhost:8001/health | 后端健康检查 |
 
+> **端口冲突**：默认占用宿主机 `8888`（管理台）与 `8001`（API）。如果 `8888` 已被其他服务
+> （例如 `print-erp`）占用，部署前在 `.env` 中改用独立端口，并同步修改 `CORS_ORIGINS`：
+>
+> ```dotenv
+> WEB_PORT=8890
+> API_PORT=8002
+> CORS_ORIGINS=http://localhost:8890
+> ```
+>
+> 然后用 `docker compose up -d` 重新创建 `frontend` / `api` 容器。`CORS_ORIGINS` 必须与
+> 浏览器实际访问管理台的地址一致，否则登录请求会被浏览器拦截。
+
 首次启动会创建管理员账号。`SEED_DEMO` 未设置时默认 `true`（`docker-compose.yml` 里的默认值），会生成演示项目「演示采购项目A」：3 家企业、招标文件、已解析文本、3 组两两比对结果，可直接进入三栏证据页体验。仓库里的 `.env.example` 显式写了 `SEED_DEMO=false`，复制成 `.env` 后即不再生成演示数据——正式部署请保持 `false`。
 
 > 生产部署前请修改 `.env` 中的 `SECRET_KEY`、`ADMIN_PASSWORD`、`POSTGRES_PASSWORD`，并确认 `SEED_DEMO=false`（`.env.example` 已是 `false`）。
