@@ -1158,7 +1158,7 @@ async function renderOverview(container, project) {
 /* 只列出**真正能解析**的格式：DOC 与旧版二进制 WPS 解析必失败，
    不再接受上传，否则用户要经历「上传成功 → 解析失败」才知道不支持。
    压缩包由服务端安全展开成独立文档。 */
-const UPLOAD_EXTENSIONS = [".pdf", ".docx", ".txt", ".md", ".wps"];
+const UPLOAD_EXTENSIONS = [".pdf", ".docx", ".xlsx", ".txt", ".md", ".wps"];
 const UPLOAD_ARCHIVE_EXTENSIONS = [".zip", ".7z"];
 const UPLOAD_ACCEPT = [...UPLOAD_EXTENSIONS, ...UPLOAD_ARCHIVE_EXTENSIONS].join(",");
 const UPLOAD_UNSUPPORTED_HINT = "不支持旧版 DOC 文件，请先在 Word / WPS 中另存为 DOCX 或 PDF 后上传";
@@ -1169,7 +1169,7 @@ let uploadConfig = {
   max_archive_mb: 500,
   max_batch_mb: 500,
   max_archive_entries: 500,
-  allowed_extensions: ["pdf", "docx", "txt", "md", "wps"],
+  allowed_extensions: ["pdf", "docx", "xlsx", "txt", "md", "wps"],
   archive_extensions: ["zip", "7z"],
 };
 let uploadConfigPromise = null;
@@ -1207,7 +1207,7 @@ function openUploadModal({ title, hint = "", endpoint, onDone }) {
         aria-label="点击选择文件，或将文件拖放到此处批量上传">
         <div class="upload-dropzone-icon">${icon("upload")}</div>
         <div class="upload-dropzone-title">点击选择文件，或将文件拖放到此处</div>
-        <div class="small muted" id="upload-limit-hint">支持 PDF / DOCX / TXT / MD / WPS，以及 ZIP / 7Z 压缩包（服务端自动安全展开）；可批量上传</div>
+        <div class="small muted" id="upload-limit-hint">支持 PDF / DOCX / XLSX / TXT / MD / WPS，以及 ZIP / 7Z 压缩包（服务端自动安全展开）；可批量上传</div>
         ${hint ? `<div class="small muted" style="margin-top:6px">${esc(hint)}</div>` : ""}
       </div>
       <input type="file" id="upload-modal-input" multiple accept="${UPLOAD_ACCEPT}" hidden />

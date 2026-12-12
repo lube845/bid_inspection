@@ -37,6 +37,8 @@ class ParsedBlock:
     start_offset: int
     end_offset: int
     bbox: list[float] | None = None
+    # DOCX 章节路径（如「第三章 技术方案 > 3.2 施工组织」）/ Excel 工作表名
+    section_path: str | None = None
 
 
 @dataclass
@@ -49,6 +51,8 @@ class ParsedPage:
     height: float | None = None
     printed_page_number: str | None = None
     note: str | None = None
+    # Excel 工作表名（其它格式为 None），用于「Sheet: 报价明细 · 第 2 页」定位
+    sheet_name: str | None = None
     blocks: list[ParsedBlock] = field(default_factory=list)
 
 
@@ -66,6 +70,8 @@ def parse_document(
         return _parse_pdf(path, ocr_provider)
     if file_type == "docx":
         return _parse_docx(path)
+    if file_type == "xlsx":
+        return _parse_xlsx(path)
     if file_type in {"txt", "md"}:
         return _parse_text(path)
     if file_type == "doc":
@@ -143,10 +149,11 @@ def _parse_pdf(path: Path, ocr_provider: OCRProvider | None = None) -> ParsedDoc
         geometry = None
         text = ""
         try:
-            if settings.pdf_geometry_furniture:
-                text, geometry = extract_page_text_and_geometry(pdf_page)
-            else:
-                text = pdf_page.extract_text() or ""
+            # 坐标提取同时服务于 PDF 表格行重建；PDF_GEOMETRY_FURNITURE=0
+            # 只关闭页眉页脚的几何判定，不放弃表格列定位。
+            text, geometry = extract_page_text_and_geometry(pdf_page)
+            if not settings.pdf_geometry_furniture:
+                geometry = None
         except Exception as exc:  # 单页失败不阻断整个文件
             records[index] = {
                 "text": "",
@@ -265,6 +272,222 @@ def _table_to_text(table) -> str:
         if cells:
             lines.append("\t".join(cells))
     return "\n".join(lines)
+
+
+# DOCX 章节标题识别：Word 内置样式优先，其次常见中文编号形态。
+_DOCX_HEADING_STYLE = re.compile(r"^(?:heading|标题)\s*([1-6])$", re.IGNORECASE)
+_DOCX_CHAPTER = re.compile(r"^第\s*[一二三四五六七八九十百零〇0-9]+\s*[章篇部]")
+_DOCX_SECTION = re.compile(r"^第\s*[一二三四五六七八九十百零〇0-9]+\s*[节]")
+_DOCX_NUMBERED = re.compile(r"^\d+(?:\.\d+)+\s*\S")
+_DOCX_CN_ENUM = re.compile(r"^[（(]\s*[一二三四五六七八九十\d]{1,3}\s*[）)]\s*\S")
+_DOCX_SENTENCE_MARK = re.compile(r"[。；！？!?;]")
+
+
+@dataclass
+class _DocxPiece:
+    text: str
+    page_index: int
+    block_type: str
+    section_path: str | None
+
+
+def _docx_qn(tag: str):
+    """按需导入 python-docx 的 qn，避免解析模块在导入期依赖 docx。"""
+    from docx.oxml.ns import qn
+
+    return qn(tag)
+
+
+def _docx_heading_level(text: str, style_name: str | None) -> int | None:
+    """识别标题级别：Heading N / 标题 N，或常见中文章节写法。"""
+    match = _DOCX_HEADING_STYLE.match((style_name or "").strip())
+    if match:
+        return int(match.group(1))
+    stripped = (text or "").strip()
+    if not stripped or len(stripped) > 80 or _DOCX_SENTENCE_MARK.search(stripped):
+        return None
+    if _DOCX_CHAPTER.match(stripped):
+        return 1
+    if _DOCX_SECTION.match(stripped):
+        return 2
+    numbered = _DOCX_NUMBERED.match(stripped)
+    if numbered and len(stripped) <= 40:
+        return numbered.group(0).split()[0].count(".") + 1
+    if _DOCX_CN_ENUM.match(stripped) and len(stripped) <= 40:
+        return 2
+    return None
+
+
+def _docx_section_path(stack: list[tuple[int, str]]) -> str | None:
+    return " > ".join(title for _, title in stack if title) or None
+
+
+def _has_page_break_before(paragraph_element) -> bool:
+    p_pr = paragraph_element.find(_docx_qn("w:pPr"))
+    if p_pr is None:
+        return False
+    marker = p_pr.find(_docx_qn("w:pageBreakBefore"))
+    if marker is None:
+        return False
+    value = marker.get(_docx_qn("w:val"))
+    return value not in {"0", "false", "off"}
+
+
+def _paragraph_page_segments(
+    paragraph_element, page: int, page_has_content: bool
+) -> tuple[list[tuple[str, int]], int, bool, bool]:
+    """按 Word 分页标记切分一个段落，返回 (片段, 新页码, 是否有内容, 是否含标记)。"""
+    segments: list[tuple[str, int]] = []
+    buffer: list[str] = []
+    marker_seen = False
+
+    def flush() -> None:
+        nonlocal buffer
+        text = "".join(buffer)
+        buffer = []
+        if text:
+            segments.append((text, page))
+
+    for run in paragraph_element.iter(_docx_qn("w:r")):
+        for node in run.iterchildren():
+            local = node.tag.rsplit("}", 1)[-1]
+            if local == "t":
+                buffer.append(node.text or "")
+            elif local == "tab":
+                buffer.append("\t")
+            elif local == "br":
+                if node.get(_docx_qn("w:type")) == "page":
+                    flush()
+                    marker_seen = True
+                    if page_has_content or segments:
+                        page += 1
+                    page_has_content = False
+                else:
+                    buffer.append("\n")
+            elif local == "cr":
+                buffer.append("\n")
+            elif local == "lastRenderedPageBreak":
+                flush()
+                marker_seen = True
+                if page_has_content or segments:
+                    page += 1
+                page_has_content = False
+    flush()
+    return segments, page, page_has_content or bool(segments), marker_seen
+
+
+def _docx_element_page_markers(element) -> int:
+    """统计表格等元素内部的分页标记数量。"""
+    count = 0
+    for node in element.iter():
+        local = node.tag.rsplit("}", 1)[-1]
+        if local == "lastRenderedPageBreak":
+            count += 1
+        elif local == "br" and node.get(_docx_qn("w:type")) == "page":
+            count += 1
+    return count
+
+
+def _split_piece_for_estimation(
+    piece: _DocxPiece, cursor: int, chars_per_page: int
+) -> tuple[list[_DocxPiece], int]:
+    """没有 Word 分页标记时，按版面字数把一个段落切到估算页。"""
+    chunks: list[_DocxPiece] = []
+    text = piece.text
+    start = 0
+    while start < len(text):
+        page = cursor // chars_per_page + 1
+        room = chars_per_page - (cursor % chars_per_page)
+        end = min(len(text), start + room)
+        if end < len(text):
+            newline = text.rfind("\n", start, end)
+            if newline > start:
+                end = newline + 1
+        chunk = text[start:end]
+        if chunk.strip():
+            chunks.append(
+                _DocxPiece(
+                    text=chunk,
+                    page_index=page,
+                    block_type=piece.block_type,
+                    section_path=piece.section_path,
+                )
+            )
+        cursor += len(chunk)
+        start = end
+    return chunks, cursor
+
+
+def _blocks_from_docx_piece(piece: _DocxPiece, start: int) -> list[ParsedBlock]:
+    if piece.block_type == "heading" or len(piece.text) <= _MAX_BLOCK_CHARS:
+        return [
+            ParsedBlock(
+                block_type=piece.block_type,
+                content=piece.text,
+                start_offset=start,
+                end_offset=start + len(piece.text),
+                section_path=piece.section_path,
+            )
+        ]
+    blocks = _split_blocks(piece.text)
+    for block in blocks:
+        block.start_offset += start
+        block.end_offset += start
+        block.section_path = piece.section_path
+    return blocks
+
+
+def _parse_xlsx(path: Path) -> ParsedDocument:
+    """原生解析 Excel 工程量清单 / 报价表。
+
+    每个工作表映射为一页（``page_index`` 从 1 起，保留 ``sheet_name``）；非空
+    单元格按列顺序用 ``\\t`` 拼接成行，输出格式与 ``line_items.py`` 及
+    ``price.py`` 的表格行识别天然兼容。
+    """
+    try:
+        from openpyxl import load_workbook
+    except ImportError as exc:  # pragma: no cover - dependency is pinned
+        raise ParseError("缺少 Excel 解析依赖 openpyxl") from exc
+
+    try:
+        workbook = load_workbook(filename=str(path), read_only=True, data_only=True)
+    except Exception as exc:
+        raise ParseError(f"Excel 无法打开: {exc}") from exc
+
+    pages: list[ParsedPage] = []
+    try:
+        for sheet_index, worksheet in enumerate(workbook.worksheets, start=1):
+            lines: list[str] = []
+            for row in worksheet.iter_rows(values_only=True):
+                cells: list[str] = []
+                for value in row:
+                    if value is None:
+                        continue
+                    text = re.sub(r"\s+", " ", str(value)).strip()
+                    if text:
+                        cells.append(text)
+                if cells:
+                    lines.append("\t".join(cells))
+            text = tidy_whitespace("\n".join(lines))
+            pages.append(
+                ParsedPage(
+                    page_index=sheet_index,
+                    page_text=text,
+                    extraction_method=ExtractionMethod.NATIVE.value,
+                    parse_status=(
+                        PageStatus.SUCCESS.value if text.strip() else PageStatus.EMPTY.value
+                    ),
+                    note=f"Excel 工作表：{worksheet.title}",
+                    sheet_name=str(worksheet.title),
+                    blocks=_split_blocks(text),
+                )
+            )
+    finally:
+        workbook.close()
+
+    if not pages:
+        raise ParseError("Excel 中没有工作表")
+    return ParsedDocument(pages=pages, note="Excel 按工作表组织为页")
 
 
 def _parse_docx(path: Path) -> ParsedDocument:
