@@ -28,8 +28,21 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg2://bid:bid@db:5432/bid_inspection"
     redis_url: str = "redis://redis:6379/0"
 
+    # local = 本地卷（默认，零额外依赖）；s3 = S3 兼容对象存储
+    # （AWS S3 / MinIO / 腾讯云 COS / 阿里云 OSS）。选择 s3 时才需要安装 boto3。
     storage_backend: str = "local"
     storage_root: str = "/data/storage"
+    # S3 兼容对象存储配置。留空时使用 boto3 的默认凭证链 / AWS 默认 endpoint。
+    # MinIO、COS、OSS 通常需要显式 endpoint，并开启 path-style 寻址。
+    s3_endpoint_url: str = ""
+    s3_bucket: str = ""
+    s3_region: str = ""
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    # 所有对象统一写入该前缀下，便于与其他系统共用 bucket。
+    s3_prefix: str = ""
+    # MinIO 等不支持 virtual-hosted-style 的服务需要设为 true。
+    s3_force_path_style: bool = False
 
     # 兼容旧变量名 MAX_UPLOAD_SIZE_MB，同时支持与已上线版本一致的 MAX_UPLOAD_MB
     max_upload_size_mb: int = Field(
@@ -185,6 +198,14 @@ class Settings(BaseSettings):
         normalized = str(value or "text").strip().lower()
         if normalized not in {"text", "json"}:
             raise ValueError("LOG_FORMAT 只能是 text 或 json")
+        return normalized
+
+    @field_validator("storage_backend", mode="before")
+    @classmethod
+    def _validate_storage_backend(cls, value):
+        normalized = str(value or "local").strip().lower()
+        if normalized not in {"local", "s3"}:
+            raise ValueError("STORAGE_BACKEND 只能是 local 或 s3")
         return normalized
 
     @field_validator("log_level", mode="before")

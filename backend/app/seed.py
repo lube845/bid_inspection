@@ -23,7 +23,7 @@ from app.models.enums import (
 from app.models.base import utcnow
 from app.schemas.analysis import StartAnalysisRequest
 from app.services import analysis_service, file_service, project_service
-from app.storage.local import get_storage
+from app.storage import get_storage
 
 _DEMO_CODE = "DEMO-2026-001"
 

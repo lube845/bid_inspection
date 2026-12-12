@@ -17,7 +17,8 @@ htmlcov/
 
 # 运行时数据
 *.sqlite3
-storage/
+# 仅忽略仓库根目录的运行时存储目录，避免误伤 backend/app/storage 源码包
+/storage/
 data/
 *.log
 

@@ -40,7 +40,7 @@ from app.services import (
 from app.services.file_signature import check_file_signature
 from app.services.ocr import build_ocr_provider
 from app.services.parser import ParseError, parse_document
-from app.storage.local import get_storage
+from app.storage import get_storage
 from app.utils.text import normalize
 
 CHUNK_SIZE = 1024 * 1024

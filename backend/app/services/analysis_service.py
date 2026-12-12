@@ -102,7 +102,7 @@ from app.services import (
     template_service,
 )
 from app.services.project_service import FINISHED_TASK_STATUSES
-from app.storage.local import get_storage
+from app.storage import get_storage
 from app.workers import dispatch
 
 

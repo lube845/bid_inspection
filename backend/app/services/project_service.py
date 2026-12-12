@@ -585,7 +585,7 @@ def purge_project(db: Session, project: Project) -> dict:
         ReviewRecord,
         TemplateFragment,
     )
-    from app.storage.local import get_storage
+    from app.storage import get_storage
 
     project_id = project.id
     stats = {"files": 0, "evidence": 0, "tasks": 0, "companies": 0, "quotes": 0}

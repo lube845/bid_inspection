@@ -11,7 +11,7 @@ from app.db.session import get_db
 from app.models import Company, DocumentPage, OriginalFile, User
 from app.models.enums import FileKind, FileParseStatus
 from app.services import access_service, audit, file_service
-from app.storage.local import get_storage
+from app.storage import get_storage
 from app.workers import dispatch
 
 router = APIRouter(tags=["files"])
