@@ -1965,39 +1965,67 @@ async function renderCompare(container, project, options = {}) {
   }
 }
 
-/* ---------- 分析任务：两两比对任务与进展 ---------- */
+/* ---------- 分析任务：左栏历史列表 + 右栏详情工作区 ---------- */
 async function renderTaskPage(container, project) {
   const tasks = await api(`/projects/${project.id}/tasks`);
-
-  const taskCards = (tasks.items || []).map((task) => `
-    <div class="check-item">
-      <div class="grow">
-        <div><strong>任务 #${task.task_no}</strong> ${taskPill(task.status)}${task.is_stale ? ` <span class="pill warn" title="${esc((task.stale_reasons || []).join("；"))}">结果已过期</span>` : ""} <span class="small muted">${task.company_count} 家企业 · ${esc(task.algorithm_version || "")}</span></div>
-        <div class="small muted">创建 ${fmtDate(task.created_at)} · 完成 ${fmtDate(task.finished_at)}</div>
-      </div>
-      <a class="btn small" href="#/projects/${project.id}?tab=task&task=${task.id}">查看进度</a>
-      ${["completed", "partial"].includes(task.status) ? `<a class="btn small" href="#/projects/${project.id}?tab=analysis">查看比对</a>` : ""}
-      ${["completed", "partial"].includes(task.status) ? `<a class="btn small" href="#/projects/${project.id}?tab=results">查看结果</a>` : ""}
-    </div>`).join("") || `<div class="empty">还没有分析任务。投标文件解析完成后，系统会自动开始两两比对。</div>`;
-
+  const items = tasks.items || [];
   const params = new URLSearchParams(location.hash.split("?")[1] || "");
   const requestedTask = params.get("task");
-  const activeTask = requestedTask || tasks.items?.[0]?.id;
+  const activeTask = (requestedTask && items.some((t) => t.id === requestedTask) ? requestedTask : null) || items[0]?.id || null;
+
+  const taskListHtml = items.map((task) => {
+    const active = task.id === activeTask;
+    return `
+      <a class="task-item${active ? " active" : ""}" href="#/projects/${project.id}?tab=task&task=${esc(task.id)}" aria-current="${active ? "page" : "false"}">
+        <div class="task-item-top">
+          <strong>任务 #${task.task_no}</strong>
+          <span class="spacer"></span>
+          ${taskPill(task.status)}
+        </div>
+        <div class="task-item-meta small muted">
+          <span>${num(task.company_count)} 家企业</span>
+          ${task.algorithm_version ? `<span>· ${esc(task.algorithm_version)}</span>` : ""}
+          ${task.is_stale ? `<span class="pill warn task-stale-tag" title="${esc((task.stale_reasons || []).join("；"))}">已过期</span>` : ""}
+        </div>
+        <div class="task-item-time small muted">${fmtDate(task.created_at)}</div>
+      </a>`;
+  }).join("");
+
+  const hasRunning = items.some((t) => ["queued", "running"].includes(t.status));
 
   container.innerHTML = `
-    <div class="card">
-      <div class="row">
-        <h2 style="margin:0">分析任务</h2>
-        <span class="spacer"></span>
-        <span class="small muted">项目内两家以上企业的两两比对进展，完成后进入「比对分析」查看证据</span>
-      </div>
-      <div class="info-box" style="margin-top:12px">
-        比对范围自动确定：所有解析完成并参与分析的企业全部进入比对，文本相似、人员重复、价格异常三个维度同时执行；
-        招标文件公共内容命中情况在「比对分析」的筛选中区分。
-      </div>
-      <div style="margin-top:10px">${taskCards}</div>
-    </div>
-    <div id="task-detail"></div>`;
+    <div class="task-layout">
+      <aside class="card task-sidebar" aria-label="历史分析任务">
+        <div class="task-sidebar-head">
+          <div>
+            <h2 style="margin:0">分析任务</h2>
+            <div class="small muted">共 ${items.length} 次比对</div>
+          </div>
+          <button type="button" class="btn small primary" id="task-rerun-new" ${hasRunning ? "disabled" : ""} title="${hasRunning ? "已有任务正在执行中" : "按当前项目文件与最新规则重新发起比对"}">${icon("refresh")}重新比对</button>
+        </div>
+        <div class="task-list">
+          ${taskListHtml || `<div class="empty" style="padding:24px 14px">还没有分析任务。<div class="small muted" style="margin-top:6px">投标文件解析完成后会自动发起两两比对。</div></div>`}
+        </div>
+      </aside>
+      <section class="task-main" id="task-detail">
+        ${activeTask ? `<div class="card"><div class="loading">加载任务详情…</div></div>` : `<div class="card"><div class="empty">暂无可查看的任务详情。上传并解析至少 2 家企业文件后将自动启动比对。</div></div>`}
+      </section>
+    </div>`;
+
+  const rerunNewBtn = $("#task-rerun-new", container);
+  rerunNewBtn?.addEventListener("click", () => withBusy(rerunNewBtn, async () => {
+    const ok = await confirmDialog({
+      title: "重新发起比对分析",
+      message: "将按当前项目全部已解析文件、最新报价与检测规则新建分析任务；历史任务与审核记录完整保留。",
+      confirmLabel: "开始比对",
+    });
+    if (!ok) return;
+    try {
+      const next = await api(`/projects/${project.id}/analysis/rerun`, { method: "POST" });
+      toast("已发起新的分析任务", "success");
+      location.hash = `#/projects/${project.id}?tab=task&task=${next.id}`;
+    } catch (error) { toast(error.message, "error"); }
+  }, "发起中…"));
 
   if (activeTask) await renderTaskDetail($("#task-detail", container), project, activeTask);
 }
@@ -2011,13 +2039,22 @@ function ruleVersionLabel(analysisConfig) {
 async function renderTaskDetail(container, project, taskId) {
   const task = await api(`/tasks/${taskId}`);
   const progressRows = Object.entries(task.progress || {}).map(([dimension, entry]) => `
-    <div style="margin-bottom:12px">
-      <div class="row"><strong>${DIM[dimension] || dimension}</strong><span class="spacer"></span>
-        <span class="small muted" data-dim-label="${esc(dimension)}">${dimStatusLabel(entry)}</span></div>
+    <div class="task-dim-card">
+      <div class="task-dim-head">
+        <strong>${DIM[dimension] || dimension}</strong>
+        <span class="small muted" data-dim-label="${esc(dimension)}">${dimStatusLabel(entry)}</span>
+      </div>
       ${liveProgressBar(entry.done || 0, entry.total || 0, dimension)}
     </div>`).join("");
   const logs = (task.logs || []).map((log) => `<div class="line ${esc(log.level)}">[${fmtDate(log.created_at)}] ${esc(log.message)}</div>`).join("");
-  const companies = (task.companies || []).map((company) => `<div class="small">${esc(company.company_name)} · ${company.file_count} 份文件 · ${company.total_pages} 页 ${company.complete ? "" : `<span class="pill warn">部分解析</span>`}</div>`).join("");
+  const companyRows = (task.companies || []).map((company) => `
+    <div class="task-company-item">
+      <div class="task-company-name">${esc(company.company_name)}</div>
+      <div class="task-company-meta small muted">
+        <span>${num(company.file_count)} 份文件 · ${num(company.total_pages)} 页</span>
+        ${company.complete ? `<span class="pill ok">完整解析</span>` : `<span class="pill warn">部分解析</span>`}
+      </div>
+    </div>`).join("");
   const priceCoverage = task.progress?.price?.coverage || {};
   const priceMissing = priceCoverage.expected > 0 ? Math.max(0, num(priceCoverage.expected) - num(priceCoverage.recognized)) : 0;
   const priceMissingNames = (priceCoverage.missing_companies || []).slice(0, 5).join("、");
@@ -2026,85 +2063,111 @@ async function renderTaskDetail(container, project, taskId) {
     num(priceCoverage.auto_count) ? `正文识别 ${num(priceCoverage.auto_count)} 家` : "",
   ].filter(Boolean).join("、");
   const priceCoverageHtml = priceMissing ? `
-    <div class="warn-box" style="margin-top:14px" role="alert">
-      <strong>价格维度未完全覆盖：</strong>${num(priceCoverage.expected)} 家企业中 ${priceMissing} 家未识别到投标总报价
-      ${priceMissingNames ? `（${esc(priceMissingNames)}）` : ""}，这些企业不参与价格异常判断。
-      <div class="row small" style="margin-top:6px">
-        <span>可在「文件管理」为这些企业上传价格 Excel 后重新分析。</span>
+    <div class="warn-box small task-alert" role="alert">
+      <div class="row">
+        <span><strong>价格维度未完全覆盖：</strong>${num(priceCoverage.expected)} 家企业中 ${priceMissing} 家未识别到投标总报价${priceMissingNames ? `（${esc(priceMissingNames)}）` : ""}，不参与价格异常判断。</span>
         <span class="spacer"></span>
-        <a class="btn small" href="#/projects/${task.project_id}?tab=files">前往文件管理</a>
-      </div>
-    </div>` : (priceSourceNote ? `<div class="info-box small" style="margin-top:14px">报价来源：${priceSourceNote}。</div>` : "");
-  /* 招标文件在任务启动后被重新解析（典型：扫描件 OCR 重试成功）：
-     公共内容排除已失效，必须提示并按新基准重新分析。 */
-  const staleTender = task.stale_tender_baseline;
-  const staleTenderHtml = staleTender ? `
-    <div class="warn-box" style="margin-top:14px" role="alert">
-      <strong>招标文件基准已变化：</strong>${esc(staleTender.message)}
-      <div class="row small" style="margin-top:8px">
-        <span>重新分析后历史结论仍会保留。</span>
-        <span class="spacer"></span>
-        <button class="btn small primary" id="rerun-stale-tender">按新招标文件重新分析</button>
+        <a class="btn tiny" href="#/projects/${task.project_id}?tab=files">前往文件管理</a>
       </div>
     </div>` : "";
-  /* 报价在任务启动后被改过：本次结论用的是旧报价，必须显著提示并提供一键重跑 */
+  const staleTender = task.stale_tender_baseline;
+  const staleTenderHtml = staleTender ? `
+    <div class="warn-box small task-alert" role="alert">
+      <div class="row">
+        <span><strong>招标文件基准已变化：</strong>${esc(staleTender.message)}</span>
+        <span class="spacer"></span>
+        <button class="btn tiny primary" id="rerun-stale-tender">按新基准重新分析</button>
+      </div>
+    </div>` : "";
   const staleQuotes = task.stale_price_quotes || [];
   const staleHtml = staleQuotes.length ? `
-    <div class="warn-box" style="margin-top:14px" role="alert">
-      <strong>本次结论基于过期报价：</strong>任务启动后 ${staleQuotes.length} 家企业的报价被修改、删除或补录。
-      ${staleQuotes.slice(0, 5).map((item) => `<div class="small" style="margin-top:4px">${esc(item.company_name || item.company_id)}：${
-        item.reason === "deleted" ? "报价已删除"
-          : item.reason === "added" || item.reason === "manual_added" ? "新增人工报价"
-          : `报价版本 ${num(item.snapshot_version)} → ${num(item.current_version)}`
-      }</div>`).join("")}
-      ${staleQuotes.length > 5 ? `<div class="small muted" style="margin-top:4px">等 ${staleQuotes.length} 家</div>` : ""}
-      <div class="row small" style="margin-top:8px">
-        <span>按最新报价重新分析后，历史任务仍会保留旧结论。</span>
+    <div class="warn-box small task-alert" role="alert">
+      <div class="row">
+        <span><strong>结论基于过期报价：</strong>任务启动后 ${staleQuotes.length} 家企业报价已变更（${staleQuotes.slice(0, 3).map((item) => esc(item.company_name || item.company_id)).join("、")}${staleQuotes.length > 3 ? " 等" : ""}）。</span>
         <span class="spacer"></span>
-        <a class="btn small" href="#/projects/${task.project_id}?tab=price-matrix">查看价格比对</a>
-        <button class="btn small primary" id="rerun-stale-quotes">按最新报价重新分析</button>
+        <a class="btn tiny" href="#/projects/${task.project_id}?tab=price-matrix">价格比对</a>
+        <button class="btn tiny primary" id="rerun-stale-quotes">按最新报价重跑</button>
       </div>
     </div>` : "";
   const staleTaskReasons = task.stale_reasons || [];
-  const staleTaskHtml = task.is_stale ? `
-    <div class="warn-box" style="margin-top:14px" role="alert">
-      <strong>本次结果已过期：</strong>${staleTaskReasons.map(esc).join("；")}。
-      历史结果可只读查看，但导出已被禁用；请按当前项目资料重新比对。
+  const staleTaskHtml = task.is_stale && !staleTender && !staleQuotes.length ? `
+    <div class="warn-box small task-alert" role="alert">
+      <div class="row">
+        <span><strong>本次结果已过期：</strong>${staleTaskReasons.map(esc).join("；")}（结果可只读查看，导出已禁用）。</span>
+      </div>
     </div>` : "";
   const failedPairs = (task.pairs || []).filter((pair) => pair.status === "failed");
   const failedHtml = failedPairs.length ? `
-    <div class="warn-box" style="margin-top:14px">
-      <strong>失败的企业组合</strong>
+    <div class="warn-box small task-alert">
+      <strong>失败的企业组合（${failedPairs.length}）</strong>
       ${failedPairs.map((pair) => `<div class="row small" style="margin-top:6px">
         <span>${esc(pair.company_a)} ↔ ${esc(pair.company_b)}</span>
         <span class="muted">${esc(pair.error_message || "")}</span>
         <span class="spacer"></span>
-        <button class="btn small" data-retry-pair="${pair.id}">重新执行该组合</button>
+        <button class="btn tiny" data-retry-pair="${pair.id}">重试组合</button>
       </div>`).join("")}
     </div>` : "";
 
+  const isDone = ["completed", "partial"].includes(task.status);
+  const isRunning = ["queued", "running"].includes(task.status);
+
   container.innerHTML = `
-    <div class="card">
-      <div class="row">
-        <h2 style="margin:0">任务 #${task.task_no} 进度</h2><span id="live-task-status" aria-live="polite" aria-atomic="true">${taskPill(task.status)}</span>
+    <div class="card task-detail-card">
+      <div class="task-detail-head">
+        <div class="row">
+          <h2 style="margin:0">任务 #${task.task_no}</h2>
+          <span id="live-task-status" aria-live="polite" aria-atomic="true">${taskPill(task.status)}</span>
+          ${task.is_stale ? `<span class="pill warn">结果已过期</span>` : ""}
+        </div>
+        <div class="row">
+          ${isRunning ? `<button class="btn small danger" id="cancel-task">取消比对</button>` : ""}
+          ${isDone ? `<a class="btn small" href="#/projects/${project.id}?tab=analysis">三栏比对</a>` : ""}
+          ${isDone ? `<a class="btn small primary" href="#/projects/${project.id}?tab=results">查看结果 →</a>` : ""}
+        </div>
       </div>
-      <div class="small muted" id="live-task-counts" aria-live="polite" style="margin:8px 0 14px">算法版本 ${esc(task.algorithm_version)} · 企业组合 ${task.pair_count} 组 · 完成 ${task.completed_pair_count} 组 · 失败 ${task.failed_pair_count} 组</div>
-      <div class="small muted" style="margin:-8px 0 14px">规则版本：${esc(ruleVersionLabel(task.analysis_config))}</div>
-      ${task.error_message ? `<div class="warn-box">${esc(task.error_message)}</div>` : ""}
+
+      <div class="task-kpi-grid" id="live-task-counts" aria-live="polite">
+        <div class="task-kpi">
+          <span class="small muted">企业组合</span>
+          <strong>${num(task.pair_count)} 组</strong>
+          <span class="small muted">完成 ${num(task.completed_pair_count)} · 失败 ${num(task.failed_pair_count)}</span>
+        </div>
+        <div class="task-kpi">
+          <span class="small muted">执行时间</span>
+          <strong>${fmtDate(task.finished_at || task.created_at)}</strong>
+          <span class="small muted">创建于 ${fmtDate(task.created_at)}</span>
+        </div>
+        <div class="task-kpi">
+          <span class="small muted">算法与规则</span>
+          <strong class="mono">${esc(task.algorithm_version || "—")}</strong>
+          <span class="small muted">${esc(ruleVersionLabel(task.analysis_config))}</span>
+        </div>
+      </div>
+
+      ${task.error_message ? `<div class="error-box small task-alert">${esc(task.error_message)}</div>` : ""}
       ${staleTenderHtml}
       ${staleHtml}
       ${staleTaskHtml}
-      <div class="row" style="margin:8px 0 10px">
-        <h3 style="margin:0">分析进度</h3>
-        <span class="spacer"></span>
-        ${["queued", "running"].includes(task.status) ? `<button class="btn small" id="cancel-task">取消比对</button>` : ""}
-      </div>
-      ${progressRows || `<div class="empty">暂无进度</div>`}
       ${priceCoverageHtml}
       ${failedHtml}
-      <div class="grid cols-2" style="margin-top:16px">
-        <div><h3>参与企业及文件版本</h3>${companies}</div>
-        <div><h3>执行日志</h3><div class="log-list">${logs || "暂无日志"}</div></div>
+
+      <div class="task-section">
+        <div class="row" style="margin-bottom:10px">
+          <h3 style="margin:0">维度进度</h3>
+          ${priceSourceNote ? `<span class="spacer"></span><span class="small muted">报价来源：${esc(priceSourceNote)}</span>` : ""}
+        </div>
+        <div class="task-dim-grid">${progressRows || `<div class="empty">暂无进度</div>`}</div>
+      </div>
+
+      <div class="grid cols-2 task-section">
+        <div>
+          <h3>参与企业（${(task.companies || []).length}）</h3>
+          <div class="task-company-list">${companyRows || `<div class="muted small">暂无企业</div>`}</div>
+        </div>
+        <div>
+          <h3>执行日志（${(task.logs || []).length}）</h3>
+          <div class="log-list task-log-list">${logs || "暂无日志"}</div>
+        </div>
       </div>
     </div>`;
   const cancelBtn = $("#cancel-task", container);
@@ -2159,7 +2222,13 @@ async function renderTaskDetail(container, project, taskId) {
     if (statusNode) statusNode.innerHTML = taskPill(live.status);
     const counts = $("#live-task-counts", container);
     if (counts) {
-      counts.textContent = `算法版本 ${task.algorithm_version} · 企业组合 ${live.pair_count} 组 · 完成 ${live.completed_pair_count} 组 · 失败 ${live.failed_pair_count} 组 · 证据 ${live.evidence_count} 条 · 待审核 ${live.pending_review_count} 条`;
+      const firstKpi = $(".task-kpi", counts);
+      if (firstKpi) {
+        firstKpi.innerHTML = `
+          <span class="small muted">企业组合</span>
+          <strong>${num(live.pair_count)} 组</strong>
+          <span class="small muted">完成 ${num(live.completed_pair_count)} · 失败 ${num(live.failed_pair_count)} · 证据 ${num(live.evidence_count)} 条</span>`;
+      }
     }
     Object.entries(live.progress || {}).forEach(([dimension, entry]) => {
       const done = entry.done || 0;
