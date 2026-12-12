@@ -19,6 +19,7 @@ from app.api.routes import (
 )
 from app.core.config import Settings, settings
 from app.db.init_db import init_db
+from app.db.session import SessionLocal
 from app.services.analysis_service import AnalysisValidationError
 from app.services.company_service import CompanyError
 from app.services.file_service import FileValidationError
@@ -30,9 +31,32 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger(__name__)
 
 
+def _recover_stale_tasks_on_startup() -> None:
+    """容器重启后回收上一次进程遗留的 running / parsing 僵尸任务。
+
+    使用独立会话，且失败只记日志、不阻断启动——回收是兜底能力，不能反过来
+    让 API 起不来。
+    """
+    if not settings.recover_stale_tasks_on_startup:
+        return
+    from app.services import task_recovery
+
+    db = SessionLocal()
+    try:
+        summary = task_recovery.recover_stale_running_tasks(db)
+        if summary["stale_tasks"] or summary["stale_files"]:
+            logger.warning("启动时已回收僵尸任务：%s", summary)
+    except Exception:
+        db.rollback()
+        logger.exception("启动时回收僵尸任务失败")
+    finally:
+        db.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    _recover_stale_tasks_on_startup()
     yield
 
 

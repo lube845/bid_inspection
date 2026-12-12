@@ -650,6 +650,21 @@ def _mark_parse_failed(
     db.refresh(file)
 
 
+def mark_parse_failed(db: Session, file_id: str, message: str, actor: User | None = None) -> OriginalFile | None:
+    """把文件标记为解析失败（供 Celery 超时熔断与僵尸任务回收复用）。
+
+    与 ``parse_file`` 内部的失败路径一致：同步刷新企业与项目状态并写审计，
+    确保 Worker 被强杀后文件不会永久停留在 ``parsing``。
+    """
+    file = db.get(OriginalFile, file_id)
+    if file is None:
+        return None
+    company = db.get(Company, file.company_id) if file.company_id else None
+    project = db.get(Project, file.project_id)
+    _mark_parse_failed(db, file, company, project, message, actor)
+    return file
+
+
 def parse_center(db: Session, project_id: str) -> dict:
     files = list(
         db.scalars(

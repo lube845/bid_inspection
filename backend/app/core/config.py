@@ -60,6 +60,21 @@ class Settings(BaseSettings):
     seed_demo: bool = False
     # 开发模式下允许 Worker 重启后重新执行停留在 running 的任务（生产环境保持 false）
     allow_rerun_running_tasks: bool = False
+
+    # Celery 任务超时熔断：soft 超时抛出 SoftTimeLimitExceeded，任务据此把
+    # 文件/分析任务干净地标记为 failed；hard 超时由 Worker 强制结束进程。
+    # 解析与分析的体量差异很大，分别配置；hard 必须不小于 soft。
+    celery_parse_soft_time_limit: int = 600
+    celery_parse_time_limit: int = 660
+    celery_analysis_soft_time_limit: int = 1800
+    celery_analysis_time_limit: int = 1860
+
+    # 僵尸任务回收：超过该秒数仍停留在 running / parsing 且无更新的任务，
+    # 视为 Worker 崩溃或 OOM 后遗留。默认标记失败并要求重试；
+    # AUTO_REQUEUE_STALE_TASKS=true 时改为重置并重新入队（仅建议开发环境）。
+    stale_running_task_seconds: int = 1800
+    auto_requeue_stale_tasks: bool = False
+    recover_stale_tasks_on_startup: bool = True
     # 表结构管理方式：
     #   migrate    —— 用 Alembic 迁移（Postgres / 生产）
     #   create_all —— 按模型直接建表（测试与 SQLite 本地开发）
@@ -158,6 +173,30 @@ class Settings(BaseSettings):
         if value is None or (isinstance(value, str) and not value.strip()):
             return None
         return value
+
+    @model_validator(mode="after")
+    def _validate_celery_time_limits(self) -> "Settings":
+        """hard limit 必须不小于 soft limit，避免配置错误导致任务一开始就被强杀。"""
+        for soft, hard, label in (
+            (
+                self.celery_parse_soft_time_limit,
+                self.celery_parse_time_limit,
+                "CELERY_PARSE",
+            ),
+            (
+                self.celery_analysis_soft_time_limit,
+                self.celery_analysis_time_limit,
+                "CELERY_ANALYSIS",
+            ),
+        ):
+            if soft <= 0 or hard <= 0:
+                raise ValueError(f"{label}_SOFT_TIME_LIMIT / TIME_LIMIT 必须为正整数")
+            if hard < soft:
+                raise ValueError(
+                    f"{label}_TIME_LIMIT（{hard}s）不能小于 "
+                    f"{label}_SOFT_TIME_LIMIT（{soft}s）"
+                )
+        return self
 
     @model_validator(mode="after")
     def _reject_insecure_production_defaults(self) -> "Settings":

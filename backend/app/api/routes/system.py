@@ -10,10 +10,12 @@ from app.schemas.system import (
     PasswordReset,
     RuleVersionActivate,
     RuleVersionCreate,
+    StaleTaskRecoveryRequest,
+    StorageCleanupRequest,
     UserCreate,
     UserUpdate,
 )
-from app.services import audit, ocr, rule_service, system_service
+from app.services import audit, ocr, rule_service, storage_maintenance, system_service, task_recovery
 
 router = APIRouter(prefix="/system", tags=["system"])
 
@@ -219,6 +221,73 @@ def log_options(
         ],
         "actors": system_service.list_log_actors(db),
     }
+
+
+# --------------------------------------------------------------------------- 运维兜底
+
+
+@router.post("/recover-stale-tasks")
+def recover_stale_tasks(
+    payload: StaleTaskRecoveryRequest | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict:
+    """手动回收长时间停留在 running / parsing 的僵尸任务。
+
+    默认按部署配置决定「标记失败」还是「重新入队」，也可在请求体里覆盖。
+    """
+    options = payload or StaleTaskRecoveryRequest()
+    summary = task_recovery.recover_stale_running_tasks(
+        db,
+        options.stale_after_seconds,
+        requeue=options.requeue,
+    )
+    audit.log_audit(
+        db,
+        "system.recover_stale_tasks",
+        "system",
+        None,
+        user,
+        summary,
+        entity_name="僵尸任务回收",
+    )
+    db.commit()
+    return summary
+
+
+@router.get("/storage")
+def storage_overview(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict:
+    """查看本地存储占用、数据库引用与孤儿文件统计。"""
+    return storage_maintenance.storage_stats(db)
+
+
+@router.post("/storage/cleanup")
+def cleanup_storage(
+    payload: StorageCleanupRequest | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict:
+    """预览 / 执行孤儿文件清理（默认 dry-run，写审计日志）。"""
+    options = payload or StorageCleanupRequest()
+    summary = storage_maintenance.cleanup_orphan_storage(
+        db,
+        dry_run=options.dry_run,
+        min_age_seconds=options.min_age_seconds,
+    )
+    audit.log_audit(
+        db,
+        "system.storage_cleanup",
+        "system",
+        None,
+        user,
+        summary,
+        entity_name="孤儿文件清理",
+    )
+    db.commit()
+    return summary
 
 
 # --------------------------------------------------------------------------- 用户管理

@@ -1140,6 +1140,36 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
         raise
 
 
+def mark_task_failed(db: Session, task_id: str, message: str) -> AnalysisTask | None:
+    """把分析任务干净地标记为失败（供 Celery 超时熔断复用）。
+
+    除了任务本身，还把仍停留在 running 的企业组合一起收尾，避免前端
+    一直显示「分析中」。已有终态的任务不会被改写。
+    """
+    task = db.get(AnalysisTask, task_id)
+    if task is None:
+        return None
+    if task.status in {TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value}:
+        return task
+    task.status = TaskStatus.FAILED.value
+    task.error_message = message
+    task.finished_at = utcnow()
+    for pair in db.scalars(
+        select(ComparisonPair).where(
+            ComparisonPair.analysis_task_id == task.id,
+            ComparisonPair.status == PairStatus.RUNNING.value,
+        )
+    ):
+        pair.status = PairStatus.FAILED.value
+        pair.error_message = message
+    _log(db, task, f"分析任务异常终止: {message}", "error")
+    project = db.get(Project, task.project_id)
+    if project:
+        project_service.refresh_project_status(db, project)
+    db.commit()
+    return task
+
+
 def _bump_progress(
     task: AnalysisTask,
     dimensions: list[str],

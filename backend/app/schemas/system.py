@@ -51,3 +51,21 @@ class UserUpdate(BaseModel):
 
 class PasswordReset(BaseModel):
     password: str = Field(min_length=4, max_length=64)
+
+
+class StaleTaskRecoveryRequest(BaseModel):
+    """管理员手动回收僵尸任务。
+
+    两项都为空时使用部署配置：``STALE_RUNNING_TASK_SECONDS`` 与
+    ``AUTO_REQUEUE_STALE_TASKS``。
+    """
+
+    stale_after_seconds: int | None = Field(default=None, ge=0)
+    requeue: bool | None = None
+
+
+class StorageCleanupRequest(BaseModel):
+    """孤儿文件清理。默认 dry-run，必须显式传 dry_run=false 才会删除。"""
+
+    dry_run: bool = True
+    min_age_seconds: int = Field(default=3600, ge=0)

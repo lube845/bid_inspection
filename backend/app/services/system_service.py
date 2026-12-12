@@ -58,6 +58,8 @@ ACTION_LABELS = {
     "user.create": "新增用户",
     "user.update": "修改用户",
     "user.reset_password": "重置密码",
+    "system.recover_stale_tasks": "回收僵尸任务",
+    "system.storage_cleanup": "清理孤儿文件",
 }
 
 RESULT_LABELS = {"success": "成功", "failed": "失败"}
@@ -74,6 +76,7 @@ ENTITY_LABELS = {
     "price_quote": "投标报价",
     "price_item": "清单分项",
     "template_fragment": "模板片段",
+    "system": "系统维护",
 }
 
 
