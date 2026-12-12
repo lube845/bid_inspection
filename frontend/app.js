@@ -9,49 +9,15 @@ const state = {
   projectRole: null,
 };
 
-/* 项目状态文案：优先使用服务端下发的 status_label，这里仅作兜底 */
-const PROJECT_STATUS = { pending: "准备中", ready: "待分析", analyzing: "分析中", analyzed: "分析完成", analyzed_partial: "分析完成（部分维度未覆盖）", archived: "已归档" };
-const LOGICAL_STATUS = { not_generated: "未生成", generated: "已生成", outdated: "待更新" };
-const COMPANY_STATUS = { incomplete: "待完善", pending_parse: "待解析", parsing: "解析中", pending_confirm: "待确认", analyzable: "可分析", abnormal: "资料异常" };
-const FILE_STATUS = { uploading: "上传中", pending: "待解析", parsing: "解析中", success: "解析成功", partial: "部分成功", failed: "解析失败", superseded: "已失效" };
-const TASK_STATUS = { queued: "排队中", running: "执行中", partial: "部分完成", completed: "已完成", failed: "执行失败", cancelled: "已取消" };
-const RISK = { high: "高", medium: "中", low: "低", none: "无" };
-const REVIEW = { pending: "待审核", confirmed: "确认异常线索", excluded: "正常/排除", undecided: "暂不判断" };
-const TYPE = {
-  text: "文本相似",
-  personnel: "人员重复",
-  price: "价格异常",
-  file: "文件指纹",
-  metadata: "文档元数据",
-};
-const DIM = { text: "文本相似分析", personnel: "人员重复分析", price: "价格异常分析" };
-const SUBTYPE = {
-  text_similarity: "文本相似",
-  exact_name: "完全同名",
-  similar_name: "疑似相似姓名",
-  high_concentration: "报价高度集中",
-  close_deviation: "偏差过小",
-  arithmetic_sequence: "等差分布",
-  special_tail: "特殊尾数",
-  tail_concentration: "尾数集中",
-  identical_file: "同一份文件",
-  shared_metadata: "元数据同源",
-  shared_image: "相同图片",
-  shared_rsid: "修订标识同源",
-  shared_contact: "共用联系方式",
-  unusual_duration_match: "非常规工期一致",
-  role_roster_match: "项目班子一致",
-  line_item_duplicate: "逐项单价雷同",
-  structure_similarity: "文档结构相似",
-  shared_anomaly: "同一处非规范写法",
-  amount_case_mismatch: "大小写金额不一致",
-  quote_needs_confirmation: "自动识别金额待确认",
-};
-const subtypeLabel = (value) => SUBTYPE[value] || value;
-
-/* 系统级模块用到的标签 */
-const USER_ROLE = { admin: "管理员", user: "用户" };
-const RULE_DIM = { text: "文本相似", personnel: "人员重复", price: "价格异常" };
+/* 纯工具函数与文案映射由 /js/utils.js 提供（无构建步骤，命名空间 window.BidUI） */
+const {
+  PROJECT_STATUS, LOGICAL_STATUS, COMPANY_STATUS, FILE_STATUS, TASK_STATUS,
+  RISK, REVIEW, TYPE, DIM, SUBTYPE, USER_ROLE, RULE_DIM,
+  esc, num, icon, fmtDate, fmtSize, projectStatusLabel, subtypeLabel, pill, riskPill,
+  riskGraphCard, bindRiskGraph,
+  UPLOAD_ACCEPT, UPLOAD_UNSUPPORTED_HINT, MB,
+  loadUploadConfig, getUploadConfig, uploadFileIssue, buildUploadBatches, sendUploadBatchWithSplit,
+} = window.BidUI;
 
 let pollTimer = null;
 let eventSource = null;
@@ -61,10 +27,6 @@ let selectedCompanyByProject = {};
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
-const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const num = (value, fallback = 0) => (value === null || value === undefined ? fallback : value);
-const icon = (name, cls = "") => `<svg class="icon ${cls}" aria-hidden="true" focusable="false"><use href="#i-${esc(name)}"></use></svg>`;
-const projectStatusLabel = (project) => project?.status_label || PROJECT_STATUS[project?.status] || project?.status || "—";
 
 /* 错误页：给出明确出口，避免用户停在死胡同 */
 function errorPageHtml(message, { back = "#/projects", backLabel = "返回项目列表" } = {}) {
@@ -227,25 +189,6 @@ function statCard(label, value, iconName = "activity", tone = "", sub = "", link
   return `<a class="stat stat-link" href="${esc(link)}">${body}</a>`;
 }
 
-function fmtDate(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
-}
-function fmtSize(bytes) {
-  if (!bytes) return "0 B";
-  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + " MB";
-  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + " KB";
-  return bytes + " B";
-}
-function pill(value, label) {
-  const cls = value || "none";
-  return `<span class="pill ${esc(cls)}">${esc(label || value || "—")}</span>`;
-}
-function riskPill(value) {
-  return `<span class="pill ${esc(value || "none")}">${RISK[value] || "无"}</span>`;
-}
 /* v5 文本证据：单条证据不再定级，展示局部一致度与分块相似度 */
 function textEvidenceMetric(item) {
   const local = item.local_similarity_percent != null
@@ -1177,35 +1120,7 @@ async function renderOverview(container, project) {
 }
 
 /* ---------- 上传弹窗 ---------- */
-/* 只列出**真正能解析**的格式：DOC 与旧版二进制 WPS 解析必失败，
-   不再接受上传，否则用户要经历「上传成功 → 解析失败」才知道不支持。
-   压缩包由服务端安全展开成独立文档。 */
-const UPLOAD_EXTENSIONS = [".pdf", ".docx", ".xlsx", ".txt", ".md", ".wps"];
-const UPLOAD_ARCHIVE_EXTENSIONS = [".zip", ".7z"];
-const UPLOAD_ACCEPT = [...UPLOAD_EXTENSIONS, ...UPLOAD_ARCHIVE_EXTENSIONS].join(",");
-const UPLOAD_UNSUPPORTED_HINT = "不支持旧版 DOC 文件，请先在 Word / WPS 中另存为 DOCX 或 PDF 后上传";
-const MB = 1024 * 1024;
-/* 上限从 /upload-config 读取；加载失败时退回服务端部署默认值 */
-let uploadConfig = {
-  max_file_mb: 500,
-  max_archive_mb: 500,
-  max_batch_mb: 500,
-  max_archive_entries: 500,
-  allowed_extensions: ["pdf", "docx", "xlsx", "txt", "md", "wps"],
-  archive_extensions: ["zip", "7z"],
-};
-let uploadConfigPromise = null;
-function loadUploadConfig() {
-  if (!uploadConfigPromise) {
-    uploadConfigPromise = api("/upload-config")
-      .then((config) => {
-        if (config) uploadConfig = { ...uploadConfig, ...config };
-        return uploadConfig;
-      })
-      .catch(() => uploadConfig);
-  }
-  return uploadConfigPromise;
-}
+/* 上传限额、扩展名校验、自动拆批与 413 二分重试由 /js/upload.js 提供。 */
 
 /* 上传失败条目弹窗：压缩包内不合规的条目、部分成功跳过项都列清楚 */
 function showUploadSkipped(rejected) {
@@ -1275,12 +1190,10 @@ function openUploadModal({ title, hint = "", endpoint, onDone }) {
     let oversized = 0;
     let legacyDoc = 0;
     files.forEach((file) => {
-      const ext = `.${file.name.split(".").pop() || ""}`.toLowerCase();
-      if (ext === ".doc") { legacyDoc += 1; return; }
-      const isArchive = UPLOAD_ARCHIVE_EXTENSIONS.includes(ext);
-      if (!isArchive && !UPLOAD_EXTENSIONS.includes(ext)) { unsupported += 1; return; }
-      const limitMb = isArchive ? num(uploadConfig.max_archive_mb, 500) : num(uploadConfig.max_file_mb, 500);
-      if (file.size > limitMb * MB) { oversized += 1; return; }
+      const issue = uploadFileIssue(file, getUploadConfig());
+      if (issue === "legacy_doc") { legacyDoc += 1; return; }
+      if (issue === "unsupported") { unsupported += 1; return; }
+      if (issue === "oversized") { oversized += 1; return; }
       const key = `${file.name}:${file.size}:${file.lastModified}`;
       if (selected.some((item) => `${item.name}:${item.size}:${item.lastModified}` === key)) return;
       selected.push(file);
@@ -1339,19 +1252,7 @@ function openUploadModal({ title, hint = "", endpoint, onDone }) {
     const config = await loadUploadConfig();
     const maxBatchBytes = Math.max(1, num(config.max_batch_mb, 500)) * MB;
     /* 按批次上限拆包：单个大压缩包允许独占一批，保证它总能传上去 */
-    const batches = [];
-    let current = [];
-    let currentBytes = 0;
-    selected.forEach((file) => {
-      if (current.length && currentBytes + file.size > maxBatchBytes) {
-        batches.push(current);
-        current = [];
-        currentBytes = 0;
-      }
-      current.push(file);
-      currentBytes += file.size;
-    });
-    if (current.length) batches.push(current);
+    const batches = buildUploadBatches(selected, maxBatchBytes);
 
     const merged = { items: [], rejected: [], archives: [] };
     let finishedBytes = 0;
@@ -1365,24 +1266,10 @@ function openUploadModal({ title, hint = "", endpoint, onDone }) {
     let batchIndex = 0;
 
     /* 请求体超限（413 / nginx 拒绝）时二分重试，避免整批文件一起失败 */
-    const sendBatch = async (files) => {
-      try {
-        return await uploadWithProgress(endpoint, files, updateProgress);
-      } catch (error) {
-        const tooLarge = error.status === 413 || /超过|过大|too large|request entity/i.test(error.message || "");
-        if (tooLarge && files.length > 1) {
-          const middle = Math.ceil(files.length / 2);
-          const left = await sendBatch(files.slice(0, middle));
-          const right = await sendBatch(files.slice(middle));
-          return {
-            items: [...(left.items || []), ...(right.items || [])],
-            rejected: [...(left.rejected || []), ...(right.rejected || [])],
-            archives: [...(left.archives || []), ...(right.archives || [])],
-          };
-        }
-        throw error;
-      }
-    };
+    const sendBatch = (files) => sendUploadBatchWithSplit(
+      files,
+      (batch) => uploadWithProgress(endpoint, batch, updateProgress),
+    );
 
     progressBox.hidden = false;
     setStatus("上传中…");
@@ -2308,272 +2195,6 @@ async function renderTaskDetail(container, project, taskId) {
 }
 
 /* ---------- results ---------- */
-/* ---------- 围标团伙关系图谱：原生 SVG 环形布局，无外部依赖 ---------- */
-const GRAPH_RISK_RANK = { high: 3, medium: 2, low: 1, none: 0 };
-
-function graphRiskRank(value) {
-  return GRAPH_RISK_RANK[value] ?? 0;
-}
-
-function graphEdgeDimensions(edge) {
-  const counts = edge.evidence_counts || {};
-  const parts = [];
-  if (num(counts.text)) parts.push("文本");
-  if (num(counts.personnel)) parts.push("人员");
-  if (num(counts.price)) parts.push("价格");
-  if (num(counts.file) || num(counts.metadata)) parts.push("取证");
-  return parts;
-}
-
-function graphEdgeLabel(edge) {
-  const dims = graphEdgeDimensions(edge);
-  const similarity = `${(num(edge.weighted_similarity) * 100).toFixed(1)}%`;
-  return dims.length ? `${similarity} · ${dims.join(" · ")}` : similarity;
-}
-
-function graphLayout(graph) {
-  const width = 860;
-  const height = 620;
-  const cx = width / 2;
-  const cy = height / 2 - 6;
-  const clusterIndex = new Map();
-  (graph.clusters || []).forEach((cluster, index) => clusterIndex.set(cluster.cluster_id, index));
-  // 同一团伙的企业排在相邻位置，才能让团伙高亮圈住连续的一段弧
-  const nodes = [...(graph.nodes || [])].sort((left, right) => {
-    const leftIndex = left.cluster_id && clusterIndex.has(left.cluster_id) ? clusterIndex.get(left.cluster_id) : 9999;
-    const rightIndex = right.cluster_id && clusterIndex.has(right.cluster_id) ? clusterIndex.get(right.cluster_id) : 9999;
-    if (leftIndex !== rightIndex) return leftIndex - rightIndex;
-    return graphRiskRank(right.max_risk) - graphRiskRank(left.max_risk);
-  });
-  const radius = nodes.length <= 1 ? 0 : Math.max(130, Math.min(235, nodes.length * 24));
-  const positions = new Map();
-  nodes.forEach((node, index) => {
-    const angle = -Math.PI / 2 + (index * 2 * Math.PI) / Math.max(nodes.length, 1);
-    positions.set(node.company_id, {
-      node,
-      x: cx + Math.cos(angle) * radius,
-      y: cy + Math.sin(angle) * radius,
-    });
-  });
-  return { width, height, cx, cy, nodes, positions };
-}
-
-function graphSvg(graph) {
-  const layout = graphLayout(graph);
-  const { width, height, nodes, positions } = layout;
-  if (!nodes.length) return `<div class="empty">本次分析暂无参与企业</div>`;
-
-  const halos = (graph.clusters || []).map((cluster) => {
-    const points = (cluster.company_ids || []).map((id) => positions.get(id)).filter(Boolean);
-    if (points.length < 2) return "";
-    const hx = points.reduce((sum, point) => sum + point.x, 0) / points.length;
-    const hy = points.reduce((sum, point) => sum + point.y, 0) / points.length;
-    const hr = Math.max(...points.map((point) => Math.hypot(point.x - hx, point.y - hy))) + 46;
-    return `<g class="rg-cluster" data-cluster-id="${esc(cluster.cluster_id)}">
-      <circle cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" r="${hr.toFixed(1)}" class="rg-cluster-halo rg-risk-${esc(cluster.risk_level || "none")}"></circle>
-      <text x="${hx.toFixed(1)}" y="${(hy - hr + 18).toFixed(1)}" class="rg-cluster-name">${esc(cluster.name)} · ${esc((cluster.dimensions || []).join("、") || "组合异常")}</text>
-    </g>`;
-  }).join("");
-
-  const edges = (graph.edges || []).map((edge) => {
-    const source = positions.get(edge.source);
-    const target = positions.get(edge.target);
-    if (!source || !target) return "";
-    const rank = graphRiskRank(edge.overall_risk);
-    const mx = (source.x + target.x) / 2;
-    const my = (source.y + target.y) / 2;
-    const dx = target.x - source.x;
-    const dy = target.y - source.y;
-    const length = Math.hypot(dx, dy) || 1;
-    // 标签沿连线法线偏移，避免压在企业节点和连线上
-    const labelX = mx + (-dy / length) * 13;
-    const labelY = my + (dx / length) * 13;
-    const title = [
-      `${edge.company_a} ↔ ${edge.company_b}（${RISK[edge.overall_risk] || "无"}风险）`,
-      `加权相似度 ${(num(edge.weighted_similarity) * 100).toFixed(1)}%`,
-      edge.summary || "",
-    ].filter(Boolean).join("\n");
-    return `<g class="rg-edge rg-risk-${esc(edge.overall_risk || "none")}"
-        data-pair-id="${esc(edge.pair_id)}" data-risk="${esc(edge.overall_risk || "none")}"
-        data-source="${esc(edge.source)}" data-target="${esc(edge.target)}"
-        role="button" tabindex="0"
-        aria-label="${esc(`${edge.company_a} 与 ${edge.company_b}：${RISK[edge.overall_risk] || "无"}风险，${edge.summary || ""}`)}">
-      <title>${esc(title)}</title>
-      <line x1="${source.x.toFixed(1)}" y1="${source.y.toFixed(1)}" x2="${target.x.toFixed(1)}" y2="${target.y.toFixed(1)}" class="rg-edge-line"></line>
-      <line x1="${source.x.toFixed(1)}" y1="${source.y.toFixed(1)}" x2="${target.x.toFixed(1)}" y2="${target.y.toFixed(1)}" class="rg-edge-hit"></line>
-      ${rank >= 2 ? `<text x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" class="rg-edge-label">${esc(graphEdgeLabel(edge))}</text>` : ""}
-    </g>`;
-  }).join("");
-
-  const nodeMarks = nodes.map((node) => {
-    const point = positions.get(node.company_id);
-    const name = String(node.name || node.company_id);
-    const shortName = name.length > 5 ? `${name.slice(0, 4)}…` : name;
-    return `<g class="rg-node${node.cluster_id ? " rg-node-clustered" : ""}"
-        data-company-id="${esc(node.company_id)}" data-risk="${esc(node.max_risk || "none")}">
-      <title>${esc(`${name}｜${RISK[node.max_risk] || "无"}风险｜${node.evidence_count} 条关联证据`)}</title>
-      <circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="28" class="rg-node-halo rg-risk-${esc(node.max_risk || "none")}"></circle>
-      <circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="23" class="rg-node-dot rg-risk-${esc(node.max_risk || "none")}"></circle>
-      <text x="${point.x.toFixed(1)}" y="${(point.y + 4).toFixed(1)}" class="rg-node-label">${esc(shortName)}</text>
-      <text x="${point.x.toFixed(1)}" y="${(point.y + 43).toFixed(1)}" class="rg-node-meta">${RISK[node.max_risk] || "无"}风险 · ${num(node.evidence_count)} 条</text>
-    </g>`;
-  }).join("");
-
-  return `<svg class="rg-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="围标团伙关系图谱">
-    <g class="rg-halos">${halos}</g>
-    <g class="rg-edges">${edges}</g>
-    <g class="rg-nodes">${nodeMarks}</g>
-  </svg>`;
-}
-
-function graphDetailHtml(edge, project) {
-  if (!edge) {
-    return `<div class="small muted">悬停或聚焦一条连线，查看该企业组合的异常摘要；点击连线进入三栏比对复核。</div>`;
-  }
-  const dims = graphEdgeDimensions(edge);
-  const counts = edge.evidence_counts || {};
-  const countText = ["text", "personnel", "price", "file", "metadata"]
-    .filter((key) => num(counts[key]))
-    .map((key) => `${({ text: "文本", personnel: "人员", price: "价格", file: "文件指纹", metadata: "元数据" })[key]} ${num(counts[key])}`)
-    .join(" · ");
-  return `<div class="rg-detail-head">
-      <strong>${esc(edge.company_a)} ↔ ${esc(edge.company_b)}</strong>
-      ${riskPill(edge.overall_risk)}
-    </div>
-    <div class="small muted" style="margin-top:4px">
-      加权相似度 ${(num(edge.weighted_similarity) * 100).toFixed(1)}% · 最高 ${(num(edge.max_similarity) * 100).toFixed(1)}% · 匹配字符 ${num(edge.matched_chars)}
-    </div>
-    <div class="rg-detail-summary">${esc(edge.summary || "存在待复核的异常线索")}</div>
-    <div class="row small" style="gap:6px;flex-wrap:wrap">
-      <span class="meta-chip">命中维度：${esc(dims.join("、") || "—")}</span>
-      ${countText ? `<span class="meta-chip">证据：${esc(countText)}</span>` : ""}
-    </div>
-    ${project ? `<a class="btn small" style="margin-top:10px" href="#/projects/${project.id}?tab=analysis&pair=${esc(edge.pair_id)}">进入三栏复核 →</a>` : ""}`;
-}
-
-function graphNodeDetailHtml(node) {
-  return `<div class="rg-detail-head"><strong>${esc(node.name)}</strong>${riskPill(node.max_risk)}</div>
-    <div class="small muted" style="margin-top:4px">${num(node.evidence_count)} 条关联证据${node.cluster_id ? " · 已归入疑似围标团伙" : ""}</div>
-    <div class="rg-detail-summary">该企业的关联风险来自与之存在异常组合的其他投标企业。点击右侧连线或图谱中的连线查看具体组合。</div>`;
-}
-
-function riskGraphCard(project, graph) {
-  if (!graph || !(graph.nodes || []).length) {
-    return `<div class="card" id="risk-graph-card" style="margin-top:16px">
-      <h2>围标团伙关系图谱</h2>
-      <div class="empty">本次分析暂无可用于关系图谱的企业组合。</div>
-    </div>`;
-  }
-  const nodes = graph.nodes || [];
-  const edges = graph.edges || [];
-  const clusters = graph.clusters || [];
-  const clusterList = clusters.length ? `
-    <div class="rg-cluster-list">
-      <h3 style="margin:18px 0 8px">疑似围标团伙</h3>
-      ${clusters.map((cluster) => `
-        <div class="rg-cluster-item">
-          <div class="row" style="flex-wrap:wrap">
-            <strong>${esc(cluster.name)}</strong>
-            ${riskPill(cluster.risk_level)}
-            <span class="spacer"></span>
-            <span class="small muted">${num(cluster.pair_count)} 组组合 · ${num(cluster.evidence_count)} 条证据</span>
-          </div>
-          <div class="small" style="margin-top:4px">成员企业：${esc((cluster.companies || []).join("、"))}</div>
-          <div class="small muted" style="margin-top:2px">涉及维度：${esc((cluster.dimensions || []).join("、") || "—")}</div>
-          <div class="small muted" style="margin-top:2px">核心原因：${esc((cluster.core_reasons || []).slice(0, 2).join("；") || "—")}</div>
-        </div>`).join("")}
-    </div>` : "";
-  return `<div class="card" id="risk-graph-card" style="margin-top:16px">
-    <div class="rg-head">
-      <div>
-        <h2 style="margin:0">围标团伙关系图谱</h2>
-        <div class="small muted" style="margin-top:4px">节点为参与企业，连线为异常组合；虚线圈表示疑似围标团伙。悬停或聚焦连线查看摘要，点击连线进入三栏复核。</div>
-      </div>
-      <div class="rg-legend" aria-hidden="true">
-        ${["high", "medium", "low"].map((level) => `<span class="rg-legend-item"><i class="rg-legend-dot rg-risk-${level}"></i>${RISK[level]}风险</span>`).join("")}
-      </div>
-    </div>
-    <div class="rg-filter">
-      <button type="button" class="btn small active" data-rg-filter="all" aria-pressed="true">全部连线</button>
-      <button type="button" class="btn small" data-rg-filter="significant" aria-pressed="false">仅中高风险</button>
-      <span class="spacer"></span>
-      <span class="small muted">${num(nodes.length)} 家企业 · ${num(edges.length)} 条异常连线 · ${num(clusters.length)} 个疑似团伙</span>
-    </div>
-    <div class="rg-board">
-      <div class="rg-canvas">${graphSvg(graph)}</div>
-      <aside class="rg-side">
-        <h3 style="margin:0 0 8px">组合详情</h3>
-        <div id="rg-detail" class="rg-detail">${graphDetailHtml(null, project)}</div>
-      </aside>
-    </div>
-    ${clusterList}
-  </div>`;
-}
-
-function bindRiskGraph(container, project, graph) {
-  const card = $("#risk-graph-card", container);
-  if (!card || !graph) return;
-  const edgeByPair = new Map((graph.edges || []).map((edge) => [edge.pair_id, edge]));
-  const nodeByCompany = new Map((graph.nodes || []).map((node) => [node.company_id, node]));
-  const detail = $("#rg-detail", card);
-  const edgeMarks = $$(".rg-edge", card);
-  const nodeMarks = $$(".rg-node", card);
-
-  const showEdge = (mark) => {
-    const edge = edgeByPair.get(mark.dataset.pairId);
-    if (!edge || !detail) return;
-    detail.innerHTML = graphDetailHtml(edge, project);
-    edgeMarks.forEach((item) => item.classList.toggle("is-active", item === mark));
-  };
-
-  edgeMarks.forEach((mark) => {
-    mark.addEventListener("mouseenter", () => showEdge(mark));
-    mark.addEventListener("focus", () => showEdge(mark));
-    mark.addEventListener("click", () => {
-      location.hash = `#/projects/${project.id}?tab=analysis&pair=${encodeURIComponent(mark.dataset.pairId)}`;
-    });
-    mark.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        location.hash = `#/projects/${project.id}?tab=analysis&pair=${encodeURIComponent(mark.dataset.pairId)}`;
-      }
-    });
-  });
-
-  nodeMarks.forEach((mark) => {
-    mark.addEventListener("mouseenter", () => {
-      const node = nodeByCompany.get(mark.dataset.companyId);
-      if (node && detail) {
-        detail.innerHTML = graphNodeDetailHtml(node);
-        edgeMarks.forEach((item) => item.classList.remove("is-active"));
-      }
-    });
-  });
-
-  const filterButtons = $$("[data-rg-filter]", card);
-  filterButtons.forEach((button) => button.addEventListener("click", () => {
-    const mode = button.dataset.rgFilter;
-    filterButtons.forEach((item) => {
-      const active = item === button;
-      item.classList.toggle("active", active);
-      item.setAttribute("aria-pressed", String(active));
-    });
-    const significantOnly = mode === "significant";
-    const connected = new Set();
-    edgeMarks.forEach((mark) => {
-      const hidden = significantOnly && graphRiskRank(mark.dataset.risk) < 2;
-      mark.classList.toggle("rg-hidden", hidden);
-      if (!hidden) {
-        connected.add(mark.dataset.source);
-        connected.add(mark.dataset.target);
-      }
-    });
-    nodeMarks.forEach((mark) => {
-      mark.classList.toggle("rg-dimmed", significantOnly && !connected.has(mark.dataset.companyId));
-    });
-  }));
-}
-
 async function renderResults(container, project) {
   const [data, graph] = await Promise.all([
     api(`/projects/${project.id}/results/overview`),

@@ -36,7 +36,11 @@ jobs:
 
       - name: Frontend syntax
         working-directory: ${{ github.workspace }}
-        run: node --check frontend/app.js
+        run: |
+          node --check frontend/app.js
+          for file in frontend/js/*.js; do
+            node --check "$file"
+          done
 
       - name: Shell syntax
         working-directory: ${{ github.workspace }}
