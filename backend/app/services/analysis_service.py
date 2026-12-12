@@ -1317,9 +1317,18 @@ def _run_pair(
                     (pair.company_b_id, company_b["company_name"], "b", draft.source_b),
                 ],
             )
-        exact = sum(1 for d in drafts if d.subtype == "exact_name")
+        exact = sum(
+            1 for d in drafts if d.subtype in {"exact_name", "exact_with_anchor"}
+        )
         similar = sum(1 for d in drafts if d.subtype == "similar_name")
-        personnel_level, personnel_reasons = personnel_risk(exact, similar, thresholds)
+        strong_anchor = sum(
+            1
+            for d in drafts
+            if d.evidence_data.get("match_confidence") == "strong_anchor"
+        )
+        personnel_level, personnel_reasons = personnel_risk(
+            exact, similar, thresholds, strong_anchor_count=strong_anchor
+        )
         risk_reasons.extend(personnel_reasons)
         pair.personnel_risk = personnel_level
         db.add(
@@ -1327,7 +1336,12 @@ def _run_pair(
                 pair_id=pair.id,
                 dimension=Dimension.PERSONNEL.value,
                 status="completed",
-                metrics={"evidence_count": len(drafts), "exact_count": exact, "similar_count": similar},
+                metrics={
+                    "evidence_count": len(drafts),
+                    "exact_count": exact,
+                    "similar_count": similar,
+                    "strong_anchor_count": strong_anchor,
+                },
                 algorithm_version=settings.algorithm_version,
                 started_at=started,
                 finished_at=utcnow(),

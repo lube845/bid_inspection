@@ -64,10 +64,18 @@ def personnel_risk(
     exact_count: int,
     similar_count: int,
     thresholds: dict | None = None,
+    *,
+    strong_anchor_count: int = 0,
 ) -> tuple[str, list[str]]:
     reasons: list[str] = []
     high_count = _rule(thresholds, "risk_personnel_high_count")
     medium_count = _rule(thresholds, "risk_personnel_medium_count")
+    # 强身份锚点（相同身份证号/执业证书/手机号）是比“同名”更强的信号：
+    # 命中任意一条即可直接把人员维度提升为高风险。
+    if strong_anchor_count > 0:
+        return RiskLevel.HIGH.value, [
+            f"人员身份强锚点命中 {strong_anchor_count} 条（相同身份证号/执业证书/手机号）"
+        ]
     if exact_count >= high_count:
         return RiskLevel.HIGH.value, [f"重复人员姓名 {exact_count} 人（阈值 {high_count} 人）"]
     if exact_count >= medium_count:
