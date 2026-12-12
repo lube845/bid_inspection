@@ -1,0 +1,172 @@
+# 内网离线部署编排：所有镜像都从离线包 docker load 而来，禁止联网拉取。
+#
+#   docker compose -f docker-compose.offline.yml --env-file .env up -d
+#
+# - 不包含 build 段，镜像标签固定为 1.0.0（由 scripts/offline-bundle.sh 生成）；
+# - pull_policy: never：镜像缺失时直接报错，而不是悄悄尝试联网；
+# - 默认端口避开常见的 8888（8890 / 8002），可按 .env 覆盖；
+# - 默认生产安全值：ENVIRONMENT=production、SEED_DEMO=false、EXPOSE_API_DOCS=false。
+name: bid-inspection
+
+services:
+  db:
+    image: postgres:16-alpine
+    pull_policy: never
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-bid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bid_password}
+      POSTGRES_DB: ${POSTGRES_DB:-bid_inspection}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bid} -d ${POSTGRES_DB:-bid_inspection}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    pull_policy: never
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    image: bid-inspection-api:1.0.0
+    pull_policy: never
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-bid}:${POSTGRES_PASSWORD:-bid_password}@db:5432/${POSTGRES_DB:-bid_inspection}
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_ROOT: /data/storage
+      STORAGE_BACKEND: local
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
+      MAX_ARCHIVE_MB: ${MAX_ARCHIVE_MB:-500}
+      MAX_ARCHIVE_UNPACKED_MB: ${MAX_ARCHIVE_UNPACKED_MB:-2000}
+      MAX_ARCHIVE_ENTRIES: ${MAX_ARCHIVE_ENTRIES:-500}
+      MAX_BATCH_MB: ${MAX_BATCH_MB:-}
+      MAX_DOCUMENTS_PER_TARGET: ${MAX_DOCUMENTS_PER_TARGET:-30}
+      PDF_GEOMETRY_FURNITURE: ${PDF_GEOMETRY_FURNITURE:-1}
+      SYNC_TASKS: "false"
+      SEED_DEMO: ${SEED_DEMO:-false}
+      EXPOSE_API_DOCS: ${EXPOSE_API_DOCS:-false}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8890}
+      RUN_BOOTSTRAP: "1"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      OCR_ENABLED: ${OCR_ENABLED:-false}
+      OCR_PROVIDER: ${OCR_PROVIDER:-baidu}
+      BAIDU_API_KEY: ${BAIDU_API_KEY:-}
+      BAIDU_SECRET_KEY: ${BAIDU_SECRET_KEY:-}
+      BAIDU_LANGUAGE_TYPE: ${BAIDU_LANGUAGE_TYPE:-CHN_ENG}
+      OCR_TIMEOUT_SECONDS: ${OCR_TIMEOUT_SECONDS:-60}
+      OCR_MAX_FILE_MB: ${OCR_MAX_FILE_MB:-6}
+      OCR_ENDPOINT: ${OCR_ENDPOINT:-}
+      OCR_API_TOKEN: ${OCR_API_TOKEN:-}
+      SEMANTIC_ENABLED: ${SEMANTIC_ENABLED:-false}
+      SEMANTIC_PROVIDER: ${SEMANTIC_PROVIDER:-none}
+      SEMANTIC_ENDPOINT: ${SEMANTIC_ENDPOINT:-}
+      SEMANTIC_TIMEOUT_SECONDS: ${SEMANTIC_TIMEOUT_SECONDS:-30}
+      CELERY_PARSE_SOFT_TIME_LIMIT: ${CELERY_PARSE_SOFT_TIME_LIMIT:-600}
+      CELERY_PARSE_TIME_LIMIT: ${CELERY_PARSE_TIME_LIMIT:-660}
+      CELERY_ANALYSIS_SOFT_TIME_LIMIT: ${CELERY_ANALYSIS_SOFT_TIME_LIMIT:-1800}
+      CELERY_ANALYSIS_TIME_LIMIT: ${CELERY_ANALYSIS_TIME_LIMIT:-1860}
+      STALE_RUNNING_TASK_SECONDS: ${STALE_RUNNING_TASK_SECONDS:-1800}
+      AUTO_REQUEUE_STALE_TASKS: ${AUTO_REQUEUE_STALE_TASKS:-false}
+      RECOVER_STALE_TASKS_ON_STARTUP: ${RECOVER_STALE_TASKS_ON_STARTUP:-true}
+    volumes:
+      - storage:/data/storage
+    ports:
+      - "${API_PORT:-8002}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  worker:
+    image: bid-inspection-worker:1.0.0
+    pull_policy: never
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-bid}:${POSTGRES_PASSWORD:-bid_password}@db:5432/${POSTGRES_DB:-bid_inspection}
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_ROOT: /data/storage
+      STORAGE_BACKEND: local
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
+      MAX_ARCHIVE_MB: ${MAX_ARCHIVE_MB:-500}
+      MAX_ARCHIVE_UNPACKED_MB: ${MAX_ARCHIVE_UNPACKED_MB:-2000}
+      MAX_ARCHIVE_ENTRIES: ${MAX_ARCHIVE_ENTRIES:-500}
+      MAX_BATCH_MB: ${MAX_BATCH_MB:-}
+      MAX_DOCUMENTS_PER_TARGET: ${MAX_DOCUMENTS_PER_TARGET:-30}
+      PDF_GEOMETRY_FURNITURE: ${PDF_GEOMETRY_FURNITURE:-1}
+      SYNC_TASKS: "false"
+      SEED_DEMO: "false"
+      EXPOSE_API_DOCS: "false"
+      RUN_BOOTSTRAP: "0"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      OCR_ENABLED: ${OCR_ENABLED:-false}
+      OCR_PROVIDER: ${OCR_PROVIDER:-baidu}
+      BAIDU_API_KEY: ${BAIDU_API_KEY:-}
+      BAIDU_SECRET_KEY: ${BAIDU_SECRET_KEY:-}
+      BAIDU_LANGUAGE_TYPE: ${BAIDU_LANGUAGE_TYPE:-CHN_ENG}
+      OCR_TIMEOUT_SECONDS: ${OCR_TIMEOUT_SECONDS:-60}
+      OCR_MAX_FILE_MB: ${OCR_MAX_FILE_MB:-6}
+      OCR_ENDPOINT: ${OCR_ENDPOINT:-}
+      OCR_API_TOKEN: ${OCR_API_TOKEN:-}
+      SEMANTIC_ENABLED: ${SEMANTIC_ENABLED:-false}
+      SEMANTIC_PROVIDER: ${SEMANTIC_PROVIDER:-none}
+      SEMANTIC_ENDPOINT: ${SEMANTIC_ENDPOINT:-}
+      SEMANTIC_TIMEOUT_SECONDS: ${SEMANTIC_TIMEOUT_SECONDS:-30}
+      CELERY_PARSE_SOFT_TIME_LIMIT: ${CELERY_PARSE_SOFT_TIME_LIMIT:-600}
+      CELERY_PARSE_TIME_LIMIT: ${CELERY_PARSE_TIME_LIMIT:-660}
+      CELERY_ANALYSIS_SOFT_TIME_LIMIT: ${CELERY_ANALYSIS_SOFT_TIME_LIMIT:-1800}
+      CELERY_ANALYSIS_TIME_LIMIT: ${CELERY_ANALYSIS_TIME_LIMIT:-1860}
+      STALE_RUNNING_TASK_SECONDS: ${STALE_RUNNING_TASK_SECONDS:-1800}
+      AUTO_REQUEUE_STALE_TASKS: ${AUTO_REQUEUE_STALE_TASKS:-false}
+      RECOVER_STALE_TASKS_ON_STARTUP: ${RECOVER_STALE_TASKS_ON_STARTUP:-true}
+    volumes:
+      - storage:/data/storage
+    depends_on:
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    image: bid-inspection-frontend:1.0.0
+    pull_policy: never
+    ports:
+      - "${WEB_PORT:-8890}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+  storage:

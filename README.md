@@ -73,6 +73,35 @@ docker compose down -v            # 停止并清空数据库/文件（演示数�
                                           └── /data/storage（原始文件，只写不覆盖）
 ```
 
+### 1.1 内网离线交付
+
+目标环境完全断网时，在能联网的构建机上生成离线包，再把整个目录拷进内网：
+
+```bash
+# 构建机（需能联网、已安装 Docker）
+./scripts/offline-bundle.sh                 # 产物默认在 offline_bundle/
+# 也可指定输出目录：BUNDLE_DIR=/mnt/usb/bid-offline ./scripts/offline-bundle.sh
+```
+
+脚本会构建后端（api / worker）与前端生产镜像，拉取 `postgres:16-alpine` / `redis:7-alpine`，
+`docker save` 到 `offline_bundle/images/*.tar`，并生成 `SHA256SUMS`、`docker-compose.offline.yml`、
+`.env.example`、`nginx.https.conf.example`、备份/恢复脚本和 `DEPLOY_OFFLINE.md`。
+
+```bash
+# 内网目标机（无需源码、无需联网）
+cd offline_bundle
+sha256sum -c SHA256SUMS
+for f in images/*.tar; do docker load -i "$f"; done
+cp .env.example .env                       # 修改 SECRET_KEY / 口令 / 端口
+docker compose -f docker-compose.offline.yml up -d
+curl -fsS http://127.0.0.1:8002/health
+```
+
+离线编排的镜像标签固定为 `1.0.0`、全部 `pull_policy: never`，默认
+`ENVIRONMENT=production`、`SEED_DEMO=false`、`EXPOSE_API_DOCS=false`，端口默认
+`8002` / `8890`（**避免占用常见的 8888**，按需在 `.env` 覆盖并同步 `CORS_ORIGINS`）。
+上线前务必按 `DEPLOY_OFFLINE.md` 的安全清单修改默认口令与密钥。
+
 ---
 
 ## 2. 实时开发模式（改代码即时生效）
@@ -513,13 +542,13 @@ project_member              # 项目授权：user × project → viewer/reviewer
 | 报价 | `GET /projects/{id}/quotes`、`GET /projects/{id}/quotes/template`、`POST /projects/{id}/quotes/import?dry_run=`、`PUT /companies/{id}/quote`、`DELETE /companies/{id}/quote` |
 | 价格矩阵 | `GET /projects/{id}/price-matrix`（总价一览 + 逐项单价矩阵，无分析任务时只用价格 Excel） |
 | 价格文件 | `POST /companies/{id}/price-file?dry_run=`（单家企业价格 Excel：总价 + 清单分项） |
-| 系统 | `GET /system/rules`、`POST /system/rules/versions`、`POST /system/rules/versions/{id}/activate`、`POST /system/ocr/test`（校验百度 OCR 凭据）、`GET /system/logs`、`GET /system/log-options`、`GET/POST /system/users`、`PATCH /system/users/{id}`、`POST /system/users/{id}/password` |
+| 系统 | `GET /system/rules`、`POST /system/rules/versions`、`POST /system/rules/versions/{id}/activate`、`POST /system/ocr/test`（校验百度 OCR 凭据）、`GET /system/metrics`（运行指标，管理员）、`GET /system/logs`、`GET /system/log-options`、`GET/POST /system/users`、`PATCH /system/users/{id}`、`POST /system/users/{id}/password` |
 | 项目 | `GET/POST /projects`、`GET/PATCH/DELETE /projects/{id}`（`?purge=true` 物理删除）、`POST /projects/{id}/archive`、`POST /projects/{id}/unarchive`、`GET /projects/{id}/dashboard` |
 | 项目权限 | `GET /projects/{id}/permissions`、`POST /projects/{id}/permissions`（按工号/邮箱分享）、`PATCH /projects/{id}/permissions/{member_id}`、`DELETE /projects/{id}/permissions/{member_id}` |
 | 企业 | `GET/POST /projects/{id}/companies`、`GET/PATCH/DELETE /companies/{id}`、`POST /companies/{id}/confirm`、`PUT /companies/{id}/file-order`、`GET /companies/{id}/logical-document` |
 | 文件 | `POST /projects/{id}/tender-files`、`POST /companies/{id}/files`、`GET /projects/{id}/files`、`GET/DELETE /files/{id}`、`POST /files/{id}/replace`、`POST /files/{id}/parse`、`POST /projects/{id}/parse`、`GET /projects/{id}/parse-center`、`GET /files/{id}/pages`、`GET /files/{id}/pages/{page}?block_offset=&block_limit=`（文本块分页）、`POST /files/{id}/ticket`、`GET /files/{id}/original`、`GET /files/{id}/content`、`GET /files/{id}/download` |
 | 实时 | `POST /projects/{id}/events/ticket`、`GET /projects/{id}/events?ticket=`（SSE，见 §4） |
-| 分析 | `GET /projects/{id}/analysis/prepare`、`POST /projects/{id}/analysis/tasks`、`GET /projects/{id}/tasks`、`GET /tasks/{id}`、`POST /tasks/{id}/cancel`、`POST /tasks/{id}/pairs/{pairId}/retry` |
+| 分析 | `GET /projects/{id}/analysis/prepare`、`POST /projects/{id}/analysis/tasks`、`GET /projects/{id}/tasks`、`GET /tasks/{id}`、`POST /tasks/{id}/cancel`、`POST /projects/{id}/analysis-tasks/{task_id}/cancel`（推荐）、`POST /tasks/{id}/pairs/{pairId}/retry` |
 | 结果 | `GET /projects/{id}/results/overview`、`GET /pairs/{id}`、`GET /pairs/{id}/evidences`（证据 + 默认上下文，分页）、`GET /evidences/{id}`、`GET /evidences/{id}/context`（按需扩展上下文） |
 | 审核 | `POST /evidences/{id}/review`（支持 `learn_as_template`）、`GET /evidences/{id}`（`include_code=true` 附带证据编号） |
 | 对比 | `GET /projects/{id}/tasks/{task_id}/diff?against=` |
