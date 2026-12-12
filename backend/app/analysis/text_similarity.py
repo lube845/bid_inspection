@@ -1108,3 +1108,62 @@ def build_tender_baseline(
 ) -> TenderBaseline:
     rules = text_thresholds(thresholds)
     return TenderBaseline.from_chunks(chunks, int(rules["text_shingle_size"]))
+
+
+def supplement_semantic_matches(
+    blocks_a: list[BlockRef],
+    blocks_b: list[BlockRef],
+    *,
+    provider=None,
+    enabled: bool | None = None,
+    top_k: int = 20,
+) -> list:
+    """二阶段语义召回扩展点。
+
+    默认（``SEMANTIC_ENABLED=false``）在构造任何片段或调用提供方之前直接返回，
+    因此主链路没有额外遍历、没有网络请求、行为与未接入时完全一致。启用后由
+    :mod:`app.services.semantic` 的注册表构造实现，返回的 ``SemanticMatch``
+    带有与文本证据同构的 ``source_a`` / ``source_b``，可直接并入证据展示链路。
+
+    这里刻意只做“召回”，不生成 ``EvidenceDraft``：语义证据的定级阈值需要业务
+    确认，先保留接口与可解释字段，避免改变现有文本风险口径。
+    """
+    from app.core.config import settings
+    from app.services.semantic import (
+        NullSemanticProvider,
+        SemanticFragment,
+        build_semantic_provider,
+    )
+
+    if enabled is None:
+        enabled = settings.semantic_enabled
+    if not enabled:
+        return []
+
+    semantic_provider = provider or build_semantic_provider()
+    if isinstance(semantic_provider, NullSemanticProvider):
+        return []
+
+    fragments_a = [
+        SemanticFragment(
+            text=block.content,
+            source=block.source(),
+            fragment_id=block.block_id,
+            company_id=block.company_id,
+        )
+        for block in blocks_a
+        if block.content and block.content.strip()
+    ]
+    fragments_b = [
+        SemanticFragment(
+            text=block.content,
+            source=block.source(),
+            fragment_id=block.block_id,
+            company_id=block.company_id,
+        )
+        for block in blocks_b
+        if block.content and block.content.strip()
+    ]
+    if not fragments_a or not fragments_b:
+        return []
+    return semantic_provider.match(fragments_a, fragments_b, top_k=top_k)

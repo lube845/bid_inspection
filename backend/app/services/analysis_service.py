@@ -57,6 +57,7 @@ from app.analysis.text_similarity import (
     build_tender_baseline,
     build_text_evidences,
     match_chunks,
+    supplement_semantic_matches,
 )
 from app.analysis.thresholds import price_thresholds, text_thresholds
 from app.core.config import settings
@@ -1207,6 +1208,11 @@ def _run_pair(
         matches, match_stats = match_chunks(
             candidates, tender_baseline, thresholds=thresholds
         )
+        # 二阶段语义召回扩展点：默认关闭时立即返回，不改变主链路任何行为。
+        semantic_matches = supplement_semantic_matches(
+            blocks_by_company.get(pair.company_a_id, []),
+            blocks_by_company.get(pair.company_b_id, []),
+        )
         if match_stats["candidate_count"] >= 5000:
             _log(
                 db,
@@ -1277,6 +1283,7 @@ def _run_pair(
                     "weighted_similarity": weighted_similarity,
                     "max_similarity": max_similarity,
                     "matched_chars": matched_chars,
+                    "semantic_match_count": len(semantic_matches),
                     "chunk_count_a": len(chunks_a),
                     "chunk_count_b": len(chunks_b),
                     "shingle_size": int(text_rules["text_shingle_size"]),

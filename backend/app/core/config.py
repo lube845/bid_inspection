@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     max_companies_per_project: int = 20
     # 只登记「解析器真正支持」的格式。旧版 DOC 与二进制 WPS 无法解析，
     # 列入允许名单只会在解析阶段失败，因此在上传时就拒绝。
-    allowed_file_extensions: str = "pdf,docx,txt,md,wps"
+    allowed_file_extensions: str = "pdf,docx,txt,md,wps,xlsx"
     archive_extensions: str = "zip,7z"
     # PDF 页眉页脚几何判定：用行纵坐标 + 字号补删文本规则判不出的页脚
     # （例如每页只有裸数字的页码）。拿不到坐标时自动不启用；置 0 关闭。
@@ -109,6 +109,20 @@ class Settings(BaseSettings):
     # 单次 OCR 上传的原始文件大小上限（MB）；超过时 PDF 会被自动拆分成多个文件
     # 逐份上传。百度接口 base64 后的硬上限是 8MB，原始文件最大约 6MB。
     ocr_max_file_mb: int = 6
+    # 通用外部 OCR 容器协议：本服务只发 HTTP 请求，不在本地加载 OCR 模型。
+    # 对接方按 app/services/ocr.HttpOCRProvider 的请求/响应约定实现即可。
+    ocr_endpoint: str = ""
+    ocr_api_token: str = ""
+
+    # 语义相似二阶段扩展接口（A1/A2）。默认关闭：不加载任何向量模型、
+    # 不产生额外计算；启用后由注册表按 SEMANTIC_PROVIDER 构造实现。
+    semantic_enabled: bool = False
+    semantic_provider: str = "none"
+    semantic_endpoint: str = ""
+    semantic_timeout_seconds: int = 30
+
+    # DOCX 没有 Word 分页标记时，按版面字数估算页码（约 A4 正文一页的容量）
+    docx_estimated_chars_per_page: int = 1200
 
     algorithm_version: str = "shared-shingle+sequencematcher+merged-evidence-v5"
 

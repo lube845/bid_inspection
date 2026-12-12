@@ -17,9 +17,10 @@ from app.services import audit, ocr, rule_service, system_service
 
 router = APIRouter(prefix="/system", tags=["system"])
 
-# 可选的 OCR 调用方式（V1 只有百度智能云 OCR）
+# 可选的 OCR 调用方式：百度智能云，或部署方提供的独立 OCR 容器（HTTP 协议）
 OCR_PROVIDERS = [
     {"value": "baidu", "label": "百度智能云 OCR", "doc": "https://cloud.baidu.com/doc/OCR/s/vk3h7y58v"},
+    {"value": "http", "label": "外部 OCR 容器（HTTP）", "doc": ""},
 ]
 
 
@@ -72,6 +73,11 @@ def test_ocr_connection(
 ) -> dict:
     """测试 OCR 凭据是否可用（只验证能否换取 access_token）。"""
     config = rule_service.active_ocr_config(db)
+    if str(config.get("ocr_provider") or "").strip().lower() == "http":
+        endpoint = str(config.get("ocr_endpoint") or "").strip()
+        if not endpoint:
+            raise HTTPException(400, "外部 OCR 未配置 OCR_ENDPOINT")
+        return {"ok": True, "message": f"外部 OCR 端点已配置：{endpoint}", "token_preview": ""}
     api_key = (payload.api_key or "").strip() or str(config.get("baidu_api_key") or "")
     secret_key = (payload.secret_key or "").strip() or str(
         config.get("baidu_secret_key") or ""

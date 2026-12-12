@@ -35,6 +35,7 @@ import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -439,27 +440,215 @@ class BaiduOCRProvider(OCRProvider):
         return payload
 
 
+class HttpOCRProvider(OCRProvider):
+    """通用外部 OCR 容器协议。
+
+    本服务不加载任何本地 OCR 模型，只通过标准 HTTP POST 把文件交给独立容器：
+
+    请求（``application/json``）::
+
+        POST <OCR_ENDPOINT>
+        Authorization: Bearer <OCR_API_TOKEN>        # 配置了 token 时
+        {
+          "file_name": "投标文件.pdf",
+          "file_type": "pdf",
+          "page_indexes": [1, 2, 3],
+          "file_base64": "..."
+        }
+
+    响应支持以下任一形态（按顺序兼容）::
+
+        {"text": "整份文件文字"}
+        {"pages": {"1": "第一页", "2": "第二页"}}
+        {"pages": [{"page_index": 1, "text": "第一页"}]}
+        {"words_result": [{"words": "第一行"}, ...]}   # 兼容百度风格
+        {"result": {"text": "..."}}
+
+    单个页面识别失败时该页返回 None，不伪造文本；网络/协议错误记录日志后
+    同样按“未识别”返回，不中断整份文件解析。
+    """
+
+    name = "外部 OCR"
+
+    def __init__(
+        self,
+        endpoint: str,
+        *,
+        api_token: str = "",
+        timeout: int = 60,
+        extra_headers: dict | None = None,
+    ):
+        endpoint = (endpoint or "").strip()
+        if not endpoint:
+            raise OCRError("外部 OCR 需要配置 OCR_ENDPOINT")
+        if not endpoint.lower().startswith(("http://", "https://")):
+            raise OCRError("外部 OCR 的 OCR_ENDPOINT 必须是 http(s) 地址")
+        self.endpoint = endpoint
+        self.api_token = (api_token or "").strip()
+        self.timeout = max(5, int(timeout or 60))
+        self.extra_headers = dict(extra_headers or {})
+
+    def extract_text(self, file_path: Path, page_index: int) -> str | None:
+        return self.extract_pages(Path(file_path), [page_index]).get(page_index)
+
+    def extract_pages(
+        self, file_path: Path, page_indexes: list[int]
+    ) -> dict[int, str | None]:
+        path = Path(file_path)
+        if not page_indexes:
+            return {}
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise OCRError(f"读取文件失败：{exc}") from exc
+
+        body = {
+            "file_name": path.name,
+            "file_type": path.suffix.lower().lstrip("."),
+            "page_indexes": list(page_indexes),
+            "file_base64": base64.b64encode(raw).decode("ascii"),
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            **self.extra_headers,
+        }
+        if self.api_token:
+            headers["Authorization"] = f"Bearer {self.api_token}"
+        request = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "ignore")[:300]
+            logger.warning("外部 OCR 返回 HTTP %s：%s", exc.code, detail)
+            return {index: None for index in page_indexes}
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            logger.warning("外部 OCR 网络请求失败：%s", exc)
+            return {index: None for index in page_indexes}
+        except json.JSONDecodeError as exc:
+            logger.warning("外部 OCR 返回内容不是合法 JSON：%s", exc)
+            return {index: None for index in page_indexes}
+        return self._parse_payload(payload, page_indexes)
+
+    @staticmethod
+    def _parse_payload(payload: dict, page_indexes: list[int]) -> dict[int, str | None]:
+        results: dict[int, str | None] = {index: None for index in page_indexes}
+
+        pages = payload.get("pages")
+        if isinstance(pages, dict):
+            for key, value in pages.items():
+                try:
+                    index = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if index in results:
+                    results[index] = _clean_text(value)
+            return results
+        if isinstance(pages, list):
+            for position, item in enumerate(pages, start=1):
+                if not isinstance(item, dict):
+                    continue
+                raw_index = item.get("page_index", position)
+                try:
+                    index = int(raw_index)
+                except (TypeError, ValueError):
+                    continue
+                text = item.get("text") or item.get("content") or item.get("words")
+                if index in results:
+                    results[index] = _clean_text(text)
+            return results
+
+        words = payload.get("words_result")
+        if isinstance(words, list):
+            text = _clean_text(
+                "\n".join(str(item.get("words") or "") for item in words if isinstance(item, dict))
+            )
+        else:
+            result = payload.get("result")
+            text = _clean_text(
+                payload.get("text")
+                or payload.get("content")
+                or (result.get("text") if isinstance(result, dict) else None)
+            )
+        if text:
+            # 单次请求包含多页时，统一把同一份文本回填到每一页由上层按需使用；
+            # 外部服务若需要按页区分，应返回上面的 pages 结构。
+            for index in page_indexes:
+                results[index] = text
+        return results
+
+
+def _clean_text(value) -> str | None:
+    text = str(value or "").strip()
+    return text or None
+
+
+OCRFactory = Callable[[dict], OCRProvider]
+_OCR_PROVIDERS: dict[str, OCRFactory] = {}
+
+
+def register_ocr_provider(name: str, factory: OCRFactory) -> None:
+    """注册 OCR 提供方（``baidu`` / ``http`` 或部署方自定义名称）。"""
+    key = (name or "").strip().lower()
+    if not key:
+        raise ValueError("OCR 提供方名称不能为空")
+    if not callable(factory):
+        raise TypeError("OCR 提供方工厂必须可调用")
+    _OCR_PROVIDERS[key] = factory
+
+
+def registered_ocr_providers() -> list[str]:
+    return sorted(_OCR_PROVIDERS)
+
+
+def _build_baidu(config: dict) -> OCRProvider:
+    return BaiduOCRProvider(
+        api_key=config.get("baidu_api_key"),
+        secret_key=config.get("baidu_secret_key"),
+        language_type=config.get("baidu_language_type") or "CHN_ENG",
+        detect_direction=bool(config.get("baidu_detect_direction", True)),
+        probability=bool(config.get("baidu_probability", False)),
+        timeout=int(config.get("ocr_timeout_seconds") or 60),
+        max_file_mb=int(config.get("ocr_max_file_mb") or MAX_RAW_FILE_MB),
+    )
+
+
+def _build_http(config: dict) -> OCRProvider:
+    from app.core.config import settings
+
+    return HttpOCRProvider(
+        endpoint=str(config.get("ocr_endpoint") or settings.ocr_endpoint or ""),
+        api_token=str(config.get("ocr_api_token") or settings.ocr_api_token or ""),
+        timeout=int(config.get("ocr_timeout_seconds") or 60),
+    )
+
+
+register_ocr_provider("baidu", _build_baidu)
+register_ocr_provider("http", _build_http)
+
+
 def build_ocr_provider(config: dict | None) -> OCRProvider:
     """按当前 OCR 配置构造识别器。
 
     未启用或配置不完整时返回空实现，解析流程照常进行（扫描页标记为未识别）。
+    ``baidu`` 与 ``http``（外部独立容器）通过注册表分派，新增实现无需改这里。
     """
     config = config or {}
     if not config.get("ocr_enabled"):
         return NoopOCRProvider()
     provider = str(config.get("ocr_provider") or "").strip().lower()
-    if provider == "baidu":
-        try:
-            return BaiduOCRProvider(
-                api_key=config.get("baidu_api_key"),
-                secret_key=config.get("baidu_secret_key"),
-                language_type=config.get("baidu_language_type") or "CHN_ENG",
-                detect_direction=bool(config.get("baidu_detect_direction", True)),
-                probability=bool(config.get("baidu_probability", False)),
-                timeout=int(config.get("ocr_timeout_seconds") or 60),
-                max_file_mb=int(config.get("ocr_max_file_mb") or MAX_RAW_FILE_MB),
-            )
-        except OCRError as exc:
-            logger.warning("百度 OCR 未启用：%s", exc)
-            return NoopOCRProvider()
-    return NoopOCRProvider()
+    factory = _OCR_PROVIDERS.get(provider)
+    if factory is None:
+        logger.warning("未知 OCR 提供方 %s，已退回未启用", provider or "(空)")
+        return NoopOCRProvider()
+    try:
+        return factory(config)
+    except OCRError as exc:
+        logger.warning("OCR 未启用：%s", exc)
+        return NoopOCRProvider()

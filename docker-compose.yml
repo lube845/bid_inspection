@@ -61,6 +61,14 @@ services:
       BAIDU_LANGUAGE_TYPE: ${BAIDU_LANGUAGE_TYPE:-CHN_ENG}
       OCR_TIMEOUT_SECONDS: ${OCR_TIMEOUT_SECONDS:-60}
       OCR_MAX_FILE_MB: ${OCR_MAX_FILE_MB:-6}
+      # 通用外部 OCR 容器（OCR_PROVIDER=http）
+      OCR_ENDPOINT: ${OCR_ENDPOINT:-}
+      OCR_API_TOKEN: ${OCR_API_TOKEN:-}
+      # 语义/向量二阶段扩展接口（默认关闭，零重依赖）
+      SEMANTIC_ENABLED: ${SEMANTIC_ENABLED:-false}
+      SEMANTIC_PROVIDER: ${SEMANTIC_PROVIDER:-none}
+      SEMANTIC_ENDPOINT: ${SEMANTIC_ENDPOINT:-}
+      SEMANTIC_TIMEOUT_SECONDS: ${SEMANTIC_TIMEOUT_SECONDS:-30}
     volumes:
       - storage:/data/storage
     ports:
@@ -109,6 +117,14 @@ services:
       BAIDU_LANGUAGE_TYPE: ${BAIDU_LANGUAGE_TYPE:-CHN_ENG}
       OCR_TIMEOUT_SECONDS: ${OCR_TIMEOUT_SECONDS:-60}
       OCR_MAX_FILE_MB: ${OCR_MAX_FILE_MB:-6}
+      # 通用外部 OCR 容器（OCR_PROVIDER=http）
+      OCR_ENDPOINT: ${OCR_ENDPOINT:-}
+      OCR_API_TOKEN: ${OCR_API_TOKEN:-}
+      # 语义/向量二阶段扩展接口（默认关闭，零重依赖）
+      SEMANTIC_ENABLED: ${SEMANTIC_ENABLED:-false}
+      SEMANTIC_PROVIDER: ${SEMANTIC_PROVIDER:-none}
+      SEMANTIC_ENDPOINT: ${SEMANTIC_ENDPOINT:-}
+      SEMANTIC_TIMEOUT_SECONDS: ${SEMANTIC_TIMEOUT_SECONDS:-30}
     volumes:
       - storage:/data/storage
     depends_on:

@@ -98,6 +98,9 @@ OCR_PARAMS = {
     "ocr_timeout_seconds": 60,
     # 单次 OCR 上传的原始文件大小上限（MB），超过时 PDF 自动拆分成多个文件
     "ocr_max_file_mb": 6,
+    # 通用外部 OCR 容器协议（OCR_PROVIDER=http 时使用）
+    "ocr_endpoint": "",
+    "ocr_api_token": "",
 }
 
 DIMENSION_PARAMS: dict[str, dict] = {
@@ -118,7 +121,7 @@ DIMENSION_LABELS = {
 NOT_ENFORCED_PARAMS: dict[str, set[str]] = {}
 
 # 敏感参数：对外只返回脱敏占位符，只有管理员能读写真实值
-SENSITIVE_PARAMS = {"baidu_api_key", "baidu_secret_key"}
+SENSITIVE_PARAMS = {"baidu_api_key", "baidu_secret_key", "ocr_api_token"}
 SECRET_MASK = "********"
 
 # OCR 属于解析期设置：不进入分析任务的规则快照，
@@ -176,6 +179,8 @@ def default_params(dimension: str) -> dict:
             "baidu_probability": settings.baidu_probability,
             "ocr_timeout_seconds": settings.ocr_timeout_seconds,
             "ocr_max_file_mb": settings.ocr_max_file_mb,
+            "ocr_endpoint": settings.ocr_endpoint,
+            "ocr_api_token": settings.ocr_api_token,
         }
     return dict(PERSONNEL_PARAMS)
 
@@ -448,8 +453,8 @@ def _normalize_ocr_params(params: dict) -> None:
 def _validate_ocr_params(params: dict) -> None:
     """OCR 参数校验，避免管理员误填导致解析阶段整批失败。"""
     provider = str(params.get("ocr_provider") or "").strip().lower()
-    if provider not in {"baidu"}:
-        raise RuleError("OCR 调用方式必须是 baidu")
+    if provider not in {"baidu", "http"}:
+        raise RuleError("OCR 调用方式必须是 baidu 或 http")
     language = str(params.get("baidu_language_type") or "CHN_ENG").strip().upper()
     if language not in BAIDU_LANGUAGE_TYPES:
         raise RuleError(
@@ -471,6 +476,12 @@ def _validate_ocr_params(params: dict) -> None:
             raise RuleError("启用 OCR 前必须填写百度 API Key")
         if not str(params.get("baidu_secret_key") or "").strip():
             raise RuleError("启用 OCR 前必须填写百度 Secret Key")
+    if params.get("ocr_enabled") and provider == "http":
+        endpoint = str(params.get("ocr_endpoint") or "").strip()
+        if not endpoint:
+            raise RuleError("启用外部 OCR 前必须填写 OCR_ENDPOINT")
+        if not endpoint.lower().startswith(("http://", "https://")):
+            raise RuleError("OCR_ENDPOINT 必须是 http(s) 地址")
 
 
 def create_version(
