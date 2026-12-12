@@ -9,8 +9,9 @@ celery[redis]==5.4.0
 redis==5.2.1
 kombu==5.4.2
 packaging==24.2
-python-jose[cryptography]==3.3.0
-passlib==1.7.4
+# 令牌签名 / 校验（纯 Python + cryptography 可选），替代已停止维护的 python-jose
+PyJWT==2.10.1
+# 口令哈希。直接使用 bcrypt，替代不再维护的 passlib
 bcrypt==4.0.1
 openpyxl==3.1.5
 pypdf==5.1.0

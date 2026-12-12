@@ -1,20 +1,38 @@
 from datetime import datetime, timedelta, timezone
 
-from jose import JWTError, jwt
-from passlib.context import CryptContext
+import bcrypt
+import jwt
 
 from app.core.config import settings
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 ALGORITHM = "HS256"
+# bcrypt 只处理前 72 字节。早期的 passlib 实现会静默截断，这里保持同样的
+# 语义，保证超长口令不会抛异常，且与数据库中已有的哈希继续匹配。
+_BCRYPT_MAX_BYTES = 72
+
+
+def _password_bytes(password: str) -> bytes:
+    return password.encode("utf-8")[:_BCRYPT_MAX_BYTES]
 
 
 def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
+    return bcrypt.hashpw(_password_bytes(password), bcrypt.gensalt()).decode("ascii")
 
 
-def verify_password(plain_password: str, password_hash: str) -> bool:
-    return pwd_context.verify(plain_password, password_hash)
+def verify_password(plain_password: str, password_hash: str | None) -> bool:
+    """校验口令。
+
+    数据库里可能存在 ``$2a$`` / ``$2b$`` 等不同前缀的 bcrypt 哈希；
+    ``bcrypt.checkpw`` 均可验证。非法/截断的哈希返回 ``False`` 而不是抛异常。
+    """
+    if not password_hash:
+        return False
+    try:
+        return bcrypt.checkpw(
+            _password_bytes(plain_password), password_hash.encode("utf-8")
+        )
+    except (ValueError, TypeError):
+        return False
 
 
 def create_access_token(
@@ -39,7 +57,7 @@ def create_access_token(
 def decode_access_token(token: str) -> dict | None:
     try:
         return jwt.decode(token, settings.secret_key, algorithms=[ALGORITHM])
-    except JWTError:
+    except jwt.InvalidTokenError:
         return None
 
 
