@@ -1,4 +1,4 @@
-/* 围标团伙关系图谱：纯 SVG 环形布局与渲染，无外部依赖。
+/* 围标团伙关系图谱：纯 SVG 环形布局与圆角徽章节点渲染，无外部依赖。
    通过 window.BidUI 读取工具函数，并暴露渲染/绑定入口供 app.js 调用。 */
 (function () {
   "use strict";
@@ -25,32 +25,43 @@
 
   function graphEdgeLabel(edge) {
     const dims = graphEdgeDimensions(edge);
+    const hasSimilarity = num(edge.weighted_similarity) > 0;
     const similarity = fmtPercent(edge.weighted_similarity);
-    return dims.length ? `${similarity} · ${dims.join(" · ")}` : similarity;
+    if (hasSimilarity) return dims.length ? `${similarity} · ${dims.join("·")}` : similarity;
+    return dims.length ? dims.join(" · ") : similarity;
+  }
+
+  /* 清洗企业名称用于图谱节点展示：去掉重复的【标签】前缀，保留最有辨识度的核心简称 */
+  function shortCompanyName(rawName, maxChars = 9) {
+    const text = String(rawName || "").trim();
+    const cleaned = text.replace(/^【[^】]{1,10}】\s*/, "") || text;
+    if (cleaned.length <= maxChars) return cleaned;
+    return `${cleaned.slice(0, maxChars - 1)}…`;
   }
 
   function graphLayout(graph) {
     const width = 860;
-    const height = 620;
+    const height = 470;
     const cx = width / 2;
-    const cy = height / 2 - 6;
+    const cy = height / 2 + 12;
     const clusterIndex = new Map();
     (graph.clusters || []).forEach((cluster, index) => clusterIndex.set(cluster.cluster_id, index));
-    // 同一团伙的企业排在相邻位置，才能让团伙高亮圈住连续的一段弧
+    // 同一团伙的企业排在相邻位置，让团伙外圈能圈住连续弧段
     const nodes = [...(graph.nodes || [])].sort((left, right) => {
       const leftIndex = left.cluster_id && clusterIndex.has(left.cluster_id) ? clusterIndex.get(left.cluster_id) : 9999;
       const rightIndex = right.cluster_id && clusterIndex.has(right.cluster_id) ? clusterIndex.get(right.cluster_id) : 9999;
       if (leftIndex !== rightIndex) return leftIndex - rightIndex;
       return graphRiskRank(right.max_risk) - graphRiskRank(left.max_risk);
     });
-    const radius = nodes.length <= 1 ? 0 : Math.max(130, Math.min(235, nodes.length * 24));
+    const rx = nodes.length <= 1 ? 0 : Math.max(155, Math.min(280, nodes.length * 46));
+    const ry = nodes.length <= 1 ? 0 : Math.max(118, Math.min(156, nodes.length * 32));
     const positions = new Map();
     nodes.forEach((node, index) => {
       const angle = -Math.PI / 2 + (index * 2 * Math.PI) / Math.max(nodes.length, 1);
       positions.set(node.company_id, {
         node,
-        x: cx + Math.cos(angle) * radius,
-        y: cy + Math.sin(angle) * radius,
+        x: cx + Math.cos(angle) * rx,
+        y: cy + Math.sin(angle) * ry,
       });
     });
     return { width, height, cx, cy, nodes, positions };
@@ -61,15 +72,22 @@
     const { width, height, nodes, positions } = layout;
     if (!nodes.length) return `<div class="empty">本次分析暂无参与企业</div>`;
 
+    const nodeW = 148;
+    const nodeH = 48;
+
     const halos = (graph.clusters || []).map((cluster) => {
       const points = (cluster.company_ids || []).map((id) => positions.get(id)).filter(Boolean);
       if (points.length < 2) return "";
-      const hx = points.reduce((sum, point) => sum + point.x, 0) / points.length;
-      const hy = points.reduce((sum, point) => sum + point.y, 0) / points.length;
-      const hr = Math.max(...points.map((point) => Math.hypot(point.x - hx, point.y - hy))) + 46;
+      const minX = Math.min(...points.map((p) => p.x)) - nodeW / 2 - 22;
+      const maxX = Math.max(...points.map((p) => p.x)) + nodeW / 2 + 22;
+      const minY = Math.min(...points.map((p) => p.y)) - nodeH / 2 - 26;
+      const maxY = Math.max(...points.map((p) => p.y)) + nodeH / 2 + 22;
+      const rx = Math.max(24, Math.min(48, (maxY - minY) * 0.2));
+      const labelY = Math.max(18, minY - 8);
+      const dims = [...new Set(cluster.dimensions || [])].join("、") || "组合异常";
       return `<g class="rg-cluster" data-cluster-id="${esc(cluster.cluster_id)}">
-      <circle cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" r="${hr.toFixed(1)}" class="rg-cluster-halo rg-risk-${esc(cluster.risk_level || "none")}"></circle>
-      <text x="${hx.toFixed(1)}" y="${(hy - hr + 18).toFixed(1)}" class="rg-cluster-name">${esc(cluster.name)} · ${esc((cluster.dimensions || []).join("、") || "组合异常")}</text>
+      <rect x="${minX.toFixed(1)}" y="${minY.toFixed(1)}" width="${(maxX - minX).toFixed(1)}" height="${(maxY - minY).toFixed(1)}" rx="${rx.toFixed(1)}" class="rg-cluster-halo rg-risk-${esc(cluster.risk_level || "none")}"></rect>
+      <text x="${((minX + maxX) / 2).toFixed(1)}" y="${labelY.toFixed(1)}" class="rg-cluster-name">${esc(cluster.name)} · ${esc(dims)}</text>
     </g>`;
     }).join("");
 
@@ -83,9 +101,8 @@
       const dx = target.x - source.x;
       const dy = target.y - source.y;
       const length = Math.hypot(dx, dy) || 1;
-      // 标签沿连线法线偏移，避免压在企业节点和连线上
-      const labelX = mx + (-dy / length) * 13;
-      const labelY = my + (dx / length) * 13;
+      const labelX = mx + (-dy / length) * 14;
+      const labelY = my + (dx / length) * 14;
       const title = [
         `${edge.company_a} ↔ ${edge.company_b}（${RISK[edge.overall_risk] || "无"}风险）`,
         `加权相似度 ${fmtPercent(edge.weighted_similarity)}`,
@@ -106,14 +123,18 @@
     const nodeMarks = nodes.map((node) => {
       const point = positions.get(node.company_id);
       const name = String(node.name || node.company_id);
-      const shortName = name.length > 5 ? `${name.slice(0, 4)}…` : name;
+      const shortName = shortCompanyName(name, 9);
+      const left = point.x - nodeW / 2;
+      const top = point.y - nodeH / 2;
+      const risk = node.max_risk || "none";
       return `<g class="rg-node${node.cluster_id ? " rg-node-clustered" : ""}"
-        data-company-id="${esc(node.company_id)}" data-risk="${esc(node.max_risk || "none")}">
-      <title>${esc(`${name}｜${RISK[node.max_risk] || "无"}风险｜${node.evidence_count} 条关联证据`)}</title>
-      <circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="28" class="rg-node-halo rg-risk-${esc(node.max_risk || "none")}"></circle>
-      <circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="23" class="rg-node-dot rg-risk-${esc(node.max_risk || "none")}"></circle>
-      <text x="${point.x.toFixed(1)}" y="${(point.y + 4).toFixed(1)}" class="rg-node-label">${esc(shortName)}</text>
-      <text x="${point.x.toFixed(1)}" y="${(point.y + 43).toFixed(1)}" class="rg-node-meta">${RISK[node.max_risk] || "无"}风险 · ${num(node.evidence_count)} 条</text>
+        data-company-id="${esc(node.company_id)}" data-risk="${esc(risk)}" tabindex="0" role="button"
+        aria-label="${esc(`${name}，${RISK[risk] || "无"}风险，${num(node.evidence_count)} 条关联证据`)}">
+      <title>${esc(`${name}｜${RISK[risk] || "无"}风险｜${node.evidence_count} 条关联证据`)}</title>
+      <rect x="${left.toFixed(1)}" y="${top.toFixed(1)}" width="${nodeW}" height="${nodeH}" rx="10" class="rg-node-card rg-risk-${esc(risk)}"></rect>
+      <circle cx="${(left + 14).toFixed(1)}" cy="${(top + 17).toFixed(1)}" r="4" class="rg-node-pip rg-risk-${esc(risk)}"></circle>
+      <text x="${(left + 24).toFixed(1)}" y="${(top + 21).toFixed(1)}" class="rg-node-label">${esc(shortName)}</text>
+      <text x="${(left + 24).toFixed(1)}" y="${(top + 37).toFixed(1)}" class="rg-node-meta">${RISK[risk] || "无"}风险 · ${num(node.evidence_count)} 条证据</text>
     </g>`;
     }).join("");
 
@@ -126,7 +147,7 @@
 
   function graphDetailHtml(edge, project) {
     if (!edge) {
-      return `<div class="small muted">悬停或聚焦一条连线，查看该企业组合的异常摘要；点击连线进入三栏比对复核。</div>`;
+      return `<div class="small muted">点击或悬停图谱中的连线，查看该企业组合的异常摘要并进入三栏复核。</div>`;
     }
     const dims = graphEdgeDimensions(edge);
     const counts = edge.evidence_counts || {};
@@ -138,21 +159,27 @@
       <strong>${esc(edge.company_a)} ↔ ${esc(edge.company_b)}</strong>
       ${riskPill(edge.overall_risk)}
     </div>
-    <div class="small muted" style="margin-top:4px">
+    <div class="small muted" style="margin-top:6px">
       加权相似度 ${fmtPercent(edge.weighted_similarity)} · 最高 ${fmtPercent(edge.max_similarity)} · 匹配字符 ${num(edge.matched_chars)}
     </div>
     <div class="rg-detail-summary">${esc(edge.summary || "存在待复核的异常线索")}</div>
-    <div class="row small" style="gap:6px;flex-wrap:wrap">
+    <div class="row small" style="gap:6px;flex-wrap:wrap;margin-top:8px">
       <span class="meta-chip">命中维度：${esc(dims.join("、") || "—")}</span>
       ${countText ? `<span class="meta-chip">证据：${esc(countText)}</span>` : ""}
     </div>
-    ${project ? `<a class="btn small" style="margin-top:10px" href="#/projects/${project.id}?tab=analysis&pair=${esc(edge.pair_id)}">进入三栏复核 →</a>` : ""}`;
+    ${project ? `<a class="btn small primary" style="margin-top:12px" href="#/projects/${project.id}?tab=analysis&pair=${esc(edge.pair_id)}">进入三栏复核 →</a>` : ""}`;
   }
 
-  function graphNodeDetailHtml(node) {
+  function graphNodeDetailHtml(node, relatedEdges = [], project = null) {
+    const links = relatedEdges.slice(0, 4).map((edge) => {
+      const peer = edge.source === node.company_id ? edge.company_b : edge.company_a;
+      return `<a class="rg-peer-link" href="#/projects/${project.id}?tab=analysis&pair=${esc(edge.pair_id)}">
+        <span>↔ ${esc(peer)}</span>${riskPill(edge.overall_risk)}
+      </a>`;
+    }).join("");
     return `<div class="rg-detail-head"><strong>${esc(node.name)}</strong>${riskPill(node.max_risk)}</div>
-    <div class="small muted" style="margin-top:4px">${num(node.evidence_count)} 条关联证据${node.cluster_id ? " · 已归入疑似围标团伙" : ""}</div>
-    <div class="rg-detail-summary">该企业的关联风险来自与之存在异常组合的其他投标企业。点击右侧连线或图谱中的连线查看具体组合。</div>`;
+    <div class="small muted" style="margin-top:6px">${num(node.evidence_count)} 条关联证据${node.cluster_id ? " · 已归入疑似围标团伙" : ""}</div>
+    ${links ? `<div class="rg-peer-list">${links}</div>` : `<div class="rg-detail-summary">该企业暂无关联异常连线。</div>`}`;
   }
 
   function riskGraphCard(project, graph) {
@@ -166,26 +193,30 @@
     const edges = graph.edges || [];
     const clusters = graph.clusters || [];
     const clusterList = clusters.length ? `
-    <div class="rg-cluster-list">
+    <div class="rg-cluster-list${clusters.length === 1 ? " rg-cluster-list--single" : ""}">
       <h3 style="margin:18px 0 8px">疑似围标团伙</h3>
-      ${clusters.map((cluster) => `
-        <div class="rg-cluster-item">
+      ${clusters.map((cluster) => {
+        const uniqueReasons = [...new Set((cluster.core_reasons || []).map((r) => String(r || "").trim()).filter(Boolean))];
+        const uniqueDims = [...new Set(cluster.dimensions || [])];
+        return `
+        <div class="rg-cluster-item rg-risk-${esc(cluster.risk_level || "medium")}">
           <div class="row" style="flex-wrap:wrap">
             <strong>${esc(cluster.name)}</strong>
             ${riskPill(cluster.risk_level)}
             <span class="spacer"></span>
             <span class="small muted">${num(cluster.pair_count)} 组组合 · ${num(cluster.evidence_count)} 条证据</span>
           </div>
-          <div class="small" style="margin-top:4px">成员企业：${esc((cluster.companies || []).join("、"))}</div>
-          <div class="small muted" style="margin-top:2px">涉及维度：${esc((cluster.dimensions || []).join("、") || "—")}</div>
-          <div class="small muted" style="margin-top:2px">核心原因：${esc((cluster.core_reasons || []).slice(0, 2).join("；") || "—")}</div>
-        </div>`).join("")}
+          <div class="small" style="margin-top:6px">成员企业：${esc((cluster.companies || []).join("、"))}</div>
+          <div class="small muted" style="margin-top:3px">涉及维度：${esc(uniqueDims.join("、") || "—")}</div>
+          <div class="small muted" style="margin-top:3px">核心原因：${esc(uniqueReasons.slice(0, 3).join("；") || "—")}</div>
+        </div>`;
+      }).join("")}
     </div>` : "";
     return `<div class="card" id="risk-graph-card" style="margin-top:16px">
     <div class="rg-head">
       <div>
         <h2 style="margin:0">围标团伙关系图谱</h2>
-        <div class="small muted" style="margin-top:4px">节点为参与企业，连线为异常组合；虚线圈表示疑似围标团伙。悬停或聚焦连线查看摘要，点击连线进入三栏复核。</div>
+        <div class="small muted" style="margin-top:4px">卡片为参与企业，连线为异常组合，虚线框表示疑似围标团伙。点击连线直接进入三栏复核。</div>
       </div>
       <div class="rg-legend" aria-hidden="true">
         ${["high", "medium", "low"].map((level) => `<span class="rg-legend-item"><i class="rg-legend-dot rg-risk-${level}"></i>${RISK[level]}风险</span>`).join("")}
@@ -211,7 +242,8 @@
   function bindRiskGraph(container, project, graph) {
     const card = $("#risk-graph-card", container);
     if (!card || !graph) return;
-    const edgeByPair = new Map((graph.edges || []).map((edge) => [edge.pair_id, edge]));
+    const edgeList = graph.edges || [];
+    const edgeByPair = new Map(edgeList.map((edge) => [edge.pair_id, edge]));
     const nodeByCompany = new Map((graph.nodes || []).map((node) => [node.company_id, node]));
     const detail = $("#rg-detail", card);
     const edgeMarks = $$(".rg-edge", card);
@@ -222,6 +254,24 @@
       if (!edge || !detail) return;
       detail.innerHTML = graphDetailHtml(edge, project);
       edgeMarks.forEach((item) => item.classList.toggle("is-active", item === mark));
+      nodeMarks.forEach((item) => {
+        const linked = item.dataset.companyId === edge.source || item.dataset.companyId === edge.target;
+        item.classList.toggle("is-active", linked);
+      });
+    };
+
+    const showNode = (mark) => {
+      const node = nodeByCompany.get(mark.dataset.companyId);
+      if (!node || !detail) return;
+      const related = edgeList
+        .filter((e) => e.source === node.company_id || e.target === node.company_id)
+        .sort((a, b) => graphRiskRank(b.overall_risk) - graphRiskRank(a.overall_risk));
+      detail.innerHTML = graphNodeDetailHtml(node, related, project);
+      nodeMarks.forEach((item) => item.classList.toggle("is-active", item === mark));
+      edgeMarks.forEach((item) => {
+        const linked = item.dataset.source === node.company_id || item.dataset.target === node.company_id;
+        item.classList.toggle("is-active", linked);
+      });
     };
 
     edgeMarks.forEach((mark) => {
@@ -239,14 +289,22 @@
     });
 
     nodeMarks.forEach((mark) => {
-      mark.addEventListener("mouseenter", () => {
-        const node = nodeByCompany.get(mark.dataset.companyId);
-        if (node && detail) {
-          detail.innerHTML = graphNodeDetailHtml(node);
-          edgeMarks.forEach((item) => item.classList.remove("is-active"));
-        }
-      });
+      mark.addEventListener("mouseenter", () => showNode(mark));
+      mark.addEventListener("focus", () => showNode(mark));
+      mark.addEventListener("click", () => showNode(mark));
     });
+
+    // 默认选中风险最高的一条组合连线，让右侧面板打开即展示核心摘要
+    if (edgeMarks.length) {
+      const topMark = [...edgeMarks].sort((a, b) => {
+        const ea = edgeByPair.get(a.dataset.pairId);
+        const eb = edgeByPair.get(b.dataset.pairId);
+        const rankDiff = graphRiskRank(eb?.overall_risk) - graphRiskRank(ea?.overall_risk);
+        if (rankDiff !== 0) return rankDiff;
+        return num(eb?.weighted_similarity) - num(ea?.weighted_similarity);
+      })[0];
+      if (topMark) showEdge(topMark);
+    }
 
     const filterButtons = $$("[data-rg-filter]", card);
     filterButtons.forEach((button) => button.addEventListener("click", () => {

@@ -428,6 +428,7 @@ async function route() {
      用 closeActiveModal 走完整关闭流程，焦点与滚动锁一并清理。 */
   closeActiveModal();
   setDrawer(false);
+  document.body.classList.remove("viewer-focus-mode");
   const raw = (location.hash || "#/workbench").slice(1);
   const [path, queryString] = raw.split("?");
   const params = new URLSearchParams(queryString || "");
@@ -1896,7 +1897,7 @@ async function renderCompare(container, project, options = {}) {
       return;
     }
     viewerEl.innerHTML = `<div class="card"><div class="loading">加载三栏对比…</div></div>`;
-    await mountPairViewer(viewerEl, pairId, evidenceId);
+    await mountPairViewer(viewerEl, pairId, evidenceId, { embedded: true });
   };
 
   const onSelectChange = () => {
@@ -2296,8 +2297,10 @@ async function renderResults(container, project) {
     </div>
     <div class="card">
       <h2>企业组合列表</h2>
-      <table><thead><tr><th>企业组合</th><th class="num">加权相似度</th><th class="num">最高相似度</th><th class="num">相似字符</th><th class="num">文本证据</th><th class="num">人员重复</th><th class="num">价格异常</th><th class="num">文件指纹</th><th class="num">元数据</th><th class="col-secondary">文本风险</th><th class="col-secondary">人员风险</th><th class="col-secondary">价格风险</th><th class="col-secondary">取证风险</th><th>综合风险</th><th>操作</th></tr></thead>
-        <tbody>${pairRows || `<tr><td colspan="15"><div class="empty">暂无结果</div></td></tr>`}</tbody></table>
+      <div class="table-scroll">
+        <table><thead><tr><th>企业组合</th><th class="num">加权相似度</th><th class="num">最高相似度</th><th class="num">相似字符</th><th class="num">文本证据</th><th class="num">人员重复</th><th class="num">价格异常</th><th class="num">文件指纹</th><th class="num">元数据</th><th class="col-secondary">文本风险</th><th class="col-secondary">人员风险</th><th class="col-secondary">价格风险</th><th class="col-secondary">取证风险</th><th>综合风险</th><th>操作</th></tr></thead>
+          <tbody>${pairRows || `<tr><td colspan="15"><div class="empty">暂无结果</div></td></tr>`}</tbody></table>
+      </div>
     </div>
     <div class="card">
       <div class="row" style="justify-content:space-between"><h2 style="margin:0">重点异常证据</h2><span class="small muted">待审核 ${stats.pending_review_count} 条</span></div>
@@ -2734,17 +2737,22 @@ function evidenceCardHtml(item, side, index, fallbackName, activeId) {
       <div class="ev-source small muted">${sideSourceLine(payload, fallbackName)}</div>
       ${bodyHtml}
       <div class="ev-actions">
-        <button type="button" class="btn tiny" data-expand="before"${payload?.has_more_before ? "" : " disabled"}>展开更多前文</button>
-        <button type="button" class="btn tiny" data-expand="after"${payload?.has_more_after ? "" : " disabled"}>展开更多后文</button>
-        <button type="button" class="btn tiny ghost" data-expand="collapse"${expanded ? "" : " disabled"}>收起扩展</button>
-        <button type="button" class="btn tiny" data-original>${icon("file")}查看完整原文</button>
-        ${previewAction}
+        <div class="ev-actions-group">
+          <button type="button" class="btn tiny" data-expand="before"${payload?.has_more_before ? "" : " disabled"}>展开前文</button>
+          <button type="button" class="btn tiny" data-expand="after"${payload?.has_more_after ? "" : " disabled"}>展开后文</button>
+          ${expanded ? `<button type="button" class="btn tiny ghost" data-expand="collapse">收起</button>` : ""}
+        </div>
+        <div class="ev-actions-group">
+          <button type="button" class="btn tiny" data-original>${icon("file")}完整原文</button>
+          ${previewAction}
+        </div>
       </div>
       <div class="ev-pdf-panel" hidden></div>
     </article>`;
 }
 
-async function mountPairViewer(container, pairId, evidenceId) {
+async function mountPairViewer(container, pairId, evidenceId, options = {}) {
+  const embedded = Boolean(options.embedded);
   const meta = await api(`/pairs/${pairId}`);
   const pair = meta.pair;
   const pairStaleReasons = meta.stale_reasons || [];
@@ -2773,14 +2781,26 @@ async function mountPairViewer(container, pairId, evidenceId) {
     }
   }
 
-  container.innerHTML = `
-    <div class="card viewer-toolbar">
-      <div class="row">
+  const standaloneHead = embedded ? "" : `
+      <div class="row viewer-pair-head">
         <strong>${esc(pair.company_a)} ↔ ${esc(pair.company_b)}</strong>
         ${riskPill(pair.overall_risk)}
         <span class="small muted">加权相似度 ${(num(pair.weighted_similarity) * 100).toFixed(1)}% · 最高 ${(num(pair.max_similarity) * 100).toFixed(1)}% · 相似字符 ${num(pair.matched_chars)}</span>
-        <span class="spacer"></span>
-        <select id="ev-filter-review" aria-label="按审核状态筛选证据"><option value="">全部审核状态</option>${Object.entries(REVIEW).map(([v, l]) => `<option value="${v}" ${view.review === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+      </div>`;
+  const standaloneStale = !embedded && meta.is_stale ? `<div class="warn-box small" style="margin-top:10px" role="alert">
+        <strong>结果已过期（只读）：</strong>${pairStaleReasons.map(esc).join("；")}。导出已禁用，请重新比对。
+      </div>` : "";
+
+  container.innerHTML = `
+    <div class="card viewer-toolbar${embedded ? " viewer-toolbar--compact" : ""}">
+      ${standaloneHead}
+      <div class="row viewer-filter-row">
+        <select id="ev-filter-queue" aria-label="按审核队列筛选证据">
+          <option value="">全部队列</option>
+          <option value="pending" ${view.queue === "pending" ? "selected" : ""}>仅待审核</option>
+          <option value="reviewed" ${view.queue === "reviewed" ? "selected" : ""}>仅已审核</option>
+        </select>
+        <select id="ev-filter-review" aria-label="按审核结论筛选证据"><option value="">全部审核结论</option>${Object.entries(REVIEW).map(([v, l]) => `<option value="${v}" ${view.review === v ? "selected" : ""}>${l}</option>`).join("")}</select>
         <select id="ev-filter-severity" aria-label="按风险等级筛选证据"><option value="">全部风险</option>${Object.entries(RISK).map(([v, l]) => `<option value="${v}" ${view.severity === v ? "selected" : ""}>${l}</option>`).join("")}</select>
         <select id="ev-filter-tender" aria-label="按招标文件命中情况筛选">
           <option value="">全部内容</option>
@@ -2788,25 +2808,24 @@ async function mountPairViewer(container, pairId, evidenceId) {
           <option value="template" ${view.tender === "template" ? "selected" : ""}>批次共同模板</option>
           <option value="effective" ${view.tender === "effective" ? "selected" : ""}>有效内容（两类都不命中）</option>
         </select>
-        <select id="ev-filter-queue" aria-label="按审核状态筛选证据">
-          <option value="">全部审核状态</option>
-          <option value="pending" ${view.queue === "pending" ? "selected" : ""}>待审核</option>
-          <option value="reviewed" ${view.queue === "reviewed" ? "selected" : ""}>已审核</option>
-        </select>
-        <label class="small" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+        <label class="small viewer-checkbox">
           <input type="checkbox" id="ev-cluster-lead" ${view.clusterLeadOnly ? "checked" : ""} /> 按线索折叠
         </label>
-        <button type="button" class="btn small" id="viewer-focus" aria-pressed="false" title="隐藏右栏证据清单，让两侧原文更宽">专注阅读</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn small" id="viewer-focus" aria-pressed="false" title="收起侧边栏与右栏清单，专注对照两侧原文">${icon("eye")}专注阅读</button>
       </div>
-      <div class="small muted" id="count-note" style="margin-top:8px" aria-live="polite"></div>
-      ${meta.is_stale ? `<div class="warn-box small" style="margin-top:10px" role="alert">
-        <strong>结果已过期（只读）：</strong>${pairStaleReasons.map(esc).join("；")}。导出已禁用，请重新比对。
-      </div>` : ""}
-      <div class="small muted" style="margin-top:8px">
-        左列与中列只展示命中片段及其前后必要上下文，完整原文按需打开；<span class="flag-inline tender">命中招标说明</span>
-        表示内容命中招标文件公共内容，<span class="flag-inline tender">批次共同模板</span> 表示多家企业共有的行业范本套话——
-        两者都已从风险计数中排除，但仍保留识别记录。筛选条件只影响清单展示，不影响原始识别结果。
+      <div class="viewer-meta-line">
+        <div class="small muted" id="count-note" aria-live="polite"></div>
+        <details class="viewer-help">
+          <summary>${icon("info")}口径说明</summary>
+          <div class="viewer-help-body small muted">
+            左列与中列只展示命中片段及其前后必要上下文，完整原文可按需打开；<span class="flag-inline tender">命中招标说明</span>
+            表示内容命中招标文件公共内容，<span class="flag-inline tender">批次共同模板</span> 表示多家企业共有的行业范本套话——
+            两者均已从风险计数中排除，但仍保留识别记录。筛选条件仅影响清单展示，不影响原始识别结果。
+          </div>
+        </details>
       </div>
+      ${standaloneStale}
     </div>
     <div class="tabs" id="evidence-tabs" role="tablist" aria-label="证据类型">
       ${Object.entries(TYPE).map(([type, label]) => `<button type="button" class="tab ${type === view.type ? "active" : ""}" role="tab" aria-selected="${type === view.type}" data-type="${type}">${label}（${view.counts[type] || 0}）</button>`).join("")}
@@ -3232,13 +3251,15 @@ async function mountPairViewer(container, pairId, evidenceId) {
   $("#ev-filter-queue", container).addEventListener("change", applyFilters);
   $("#ev-cluster-lead", container).addEventListener("change", applyFilters);
 
-  /* 专注阅读：隐藏右栏，把宽度让给两侧原文 */
+  /* 专注阅读：同时隐藏侧边栏与右栏，把整屏宽度让给两侧原文对照 */
   const focusBtn = $("#viewer-focus", container);
   focusBtn?.addEventListener("click", () => {
     const grid = $(".viewer-grid", container);
     const active = grid.classList.toggle("focus");
+    document.body.classList.toggle("viewer-focus-mode", active);
+    focusBtn.classList.toggle("primary", active);
     focusBtn.setAttribute("aria-pressed", String(active));
-    focusBtn.textContent = active ? "退出专注" : "专注阅读";
+    focusBtn.innerHTML = active ? `${icon("eye-off")}退出专注` : `${icon("eye")}专注阅读`;
   });
 
   $$("#evidence-tabs [data-type]", container).forEach((tab) => tab.addEventListener("click", async () => {
@@ -3604,15 +3625,18 @@ async function renderWorkbench() {
   const stats = data.stats || {};
   const risk = data.risk || {};
 
-  const todoRows = (data.todos || []).map((todo) => `
-    <tr>
-      <td>${pill(todo.severity === "high" ? "high" : todo.severity === "medium" ? "medium" : "low", todo.type_label)}</td>
-      <td><a href="#/projects/${esc(todo.project_id)}">${esc(todo.project_name)}</a></td>
-      <td>${esc(todo.title)}<div class="small muted">${esc(todo.detail || "")}</div></td>
-      <td class="col-secondary">${fmtDate(todo.created_at)}</td>
-      <td>${pill(todo.status, todo.status === "failed" ? "需处理" : "待处理")}</td>
-      <td><a class="btn small" href="${esc(todo.link)}">去处理</a></td>
-    </tr>`).join("");
+  const allTodos = data.todos || [];
+  const TODO_PREVIEW_LIMIT = 6;
+  const todoRowHtml = (todo, hidden = false) => `
+    <tr${hidden ? ' class="todo-extra hidden"' : ""}>
+      <td class="nowrap">${pill(todo.severity === "high" ? "high" : todo.severity === "medium" ? "medium" : "low", todo.type_label)}</td>
+      <td class="cell-main"><a href="#/projects/${esc(todo.project_id)}">${esc(todo.project_name)}</a></td>
+      <td><div class="todo-title">${esc(todo.title)}</div>${todo.detail ? `<div class="small muted todo-detail" title="${esc(todo.detail)}">${esc(todo.detail)}</div>` : ""}</td>
+      <td class="col-secondary nowrap">${fmtDate(todo.created_at)}</td>
+      <td class="nowrap">${pill(todo.status, todo.status === "failed" ? "需处理" : "待处理")}</td>
+      <td class="nowrap"><a class="btn small" href="${esc(todo.link)}">去处理</a></td>
+    </tr>`;
+  const todoRows = allTodos.map((todo, idx) => todoRowHtml(todo, idx >= TODO_PREVIEW_LIMIT)).join("");
 
   /* 审核入口在项目内（比对结果页）：取待审最多的项目作为「去处理」的落点 */
   const firstPendingProject = (data.recent_projects || [])
@@ -3711,9 +3735,10 @@ async function renderWorkbench() {
     <div class="card">
       <div class="card-head">
         <h2>待办事项</h2>
-        <span class="small muted">${(data.todos || []).length} 项待处理</span>
+        <span class="small muted">${allTodos.length} 项待处理</span>
       </div>
-      ${todoRows ? `<div class="table-scroll"><table><thead><tr><th>类型</th><th>所属项目</th><th>事项</th><th class="col-secondary">创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody>${todoRows}</tbody></table></div>`
+      ${todoRows ? `<div class="table-scroll"><table><thead><tr><th>类型</th><th>所属项目</th><th>事项</th><th class="col-secondary">创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody>${todoRows}</tbody></table></div>
+        ${allTodos.length > TODO_PREVIEW_LIMIT ? `<div class="todo-toggle-bar"><button type="button" class="btn small ghost" id="todo-toggle-btn" aria-expanded="false">展开其余 ${allTodos.length - TODO_PREVIEW_LIMIT} 项待办</button></div>` : ""}`
         : `<div class="empty">暂无待办事项。项目资料齐备后，系统会自动开始比对。</div>`}
     </div>
 
@@ -3725,20 +3750,31 @@ async function renderWorkbench() {
         <div class="card-head" style="margin-top:18px"><h2>按维度</h2></div>
         ${typeRows || `<div class="muted small">暂无数据</div>`}
       </div>
-      <div class="card">
+      <div class="card review-progress-card">
         <div class="card-head" id="review-progress"><h2>审核进度</h2><span class="small muted">已审 ${reviewedCount} / ${reviewTotal}</span></div>
-        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="${reviewTotal}" aria-valuenow="${reviewedCount}" aria-label="证据审核进度">
-          <div class="progress-fill" style="width:${reviewedPercent}%"></div>
+        <div class="review-progress-hero">
+          <span class="review-progress-pct">${reviewedPercent}<small>%</small></span>
+          <span class="small muted">${reviewTotal ? `剩余 ${num(byReview.pending)} 条待人工复核` : "暂无待审证据"}</span>
         </div>
+        ${reviewTotal
+          ? `<div class="dist-bar" role="progressbar" aria-valuemin="0" aria-valuemax="${reviewTotal}" aria-valuenow="${reviewedCount}" aria-label="证据审核进度">
+              ${reviewOrder.map((key) => {
+                const value = num(byReview[key]);
+                if (!value) return "";
+                return `<span class="dist-seg seg-${key}" style="flex:${value}" title="${REVIEW[key]} ${value} 条"></span>`;
+              }).join("")}
+            </div>`
+          : `<div class="progress-track"><div class="progress-fill" style="width:0%"></div></div>`}
         <div class="dist-legend-row">
           ${reviewOrder.map((key) => `<span class="dist-legend"><i class="dot seg-${key}"></i>${REVIEW[key]} <b>${num(byReview[key])}</b></span>`).join("")}
         </div>
-        <div class="small muted" style="margin-top:12px">
+        <div class="review-progress-cta">
           ${num(byReview.pending)
-            ? `还有 ${num(byReview.pending)} 条证据没有结论。${firstPendingProject
-                ? `<a href="#/projects/${esc(firstPendingProject.id)}?tab=results">去「${esc(firstPendingProject.project_name)}」的比对结果页审核 →</a>`
-                : `<a href="#/projects">进入项目审核 →</a>`}`
-            : "所有证据都已给出结论。"}
+            ? `<div><strong>下一步审核建议</strong><div class="small muted" style="margin-top:2px">还有 ${num(byReview.pending)} 条证据等待给出人工结论。</div></div>
+              ${firstPendingProject
+                ? `<a class="btn small primary" href="#/projects/${esc(firstPendingProject.id)}?tab=results">去「${esc(firstPendingProject.project_name)}」审核 →</a>`
+                : `<a class="btn small primary" href="#/projects">进入项目审核 →</a>`}`
+            : `<div class="small muted">所有异常证据均已完成人工复核。</div>`}
         </div>
       </div>
     </div>
@@ -3761,6 +3797,18 @@ async function renderWorkbench() {
     if (link.startsWith("#/")) { location.hash = link; return; }
     document.querySelector(link)?.scrollIntoView({ behavior: "smooth" });
   }));
+  const todoToggleBtn = $("#todo-toggle-btn");
+  if (todoToggleBtn) {
+    todoToggleBtn.addEventListener("click", () => {
+      const expanded = todoToggleBtn.getAttribute("aria-expanded") === "true";
+      const next = !expanded;
+      $$(".todo-extra", main).forEach((row) => row.classList.toggle("hidden", !next));
+      todoToggleBtn.setAttribute("aria-expanded", String(next));
+      todoToggleBtn.textContent = next
+        ? "收起待办列表"
+        : `展开其余 ${allTodos.length - TODO_PREVIEW_LIMIT} 项待办`;
+    });
+  }
   const refreshBtn = $("#refresh-workbench");
   refreshBtn.addEventListener("click", () => withBusy(refreshBtn, renderWorkbench, "刷新中…"));
 }
@@ -4777,9 +4825,7 @@ $("#login-form").addEventListener("submit", async (event) => {
       }
       await route();
       if (result.user?.warn_default_password) {
-        /* 仍在用部署配置的初始口令：登录后强制引导改密（管理员代改做不到，
-           密码只有本人知道）。改密成功会吊销旧令牌，需要重新登录。 */
-        toast("当前仍在使用部署配置的初始管理员口令，请立即修改密码。", "error");
+        /* 仍在用部署配置的初始口令：登录后直接弹出改密引导弹窗，不再叠加重复错误 Toast。 */
         openChangePassword({ forced: true, username: result.user.username });
       }
     } catch (error) {
