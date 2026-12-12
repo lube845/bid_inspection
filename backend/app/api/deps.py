@@ -105,6 +105,27 @@ def get_file_access_user(
     return _load_active_user(db, payload["sub"], payload.get("tv"))
 
 
+def get_export_user(
+    project_id: str,
+    ticket: str | None = Query(default=None, description="报告导出的短期访问票据"),
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> User:
+    """报告导出认证：优先 Authorization，其次校验限定到该项目的短期票据。
+
+    报告可能通过浏览器原生下载/新窗口打开，URL 中不能放长期登录 JWT；
+    票据用途固定为 ``export``，且只能用于对应项目。
+    """
+    if authorization and authorization.lower().startswith("bearer "):
+        return _user_from_token(authorization[7:].strip(), db)
+    payload = decode_scoped_ticket(ticket, "export", project_id)
+    if not payload:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="访问票据无效或已过期"
+        )
+    return _load_active_user(db, payload["sub"], payload.get("tv"))
+
+
 def get_stream_user(
     project_id: str,
     ticket: str | None = Query(default=None, description="SSE 的短期访问票据"),

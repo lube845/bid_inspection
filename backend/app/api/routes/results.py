@@ -6,11 +6,20 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, get_project
+from app.api.deps import get_current_user, get_export_user, get_project
+from app.core.config import settings
+from app.core.security import create_scoped_ticket
 from app.db.session import get_db
 from app.models import AnalysisTask, ComparisonEvidence, ComparisonPair, Project, User
 from app.schemas.analysis import ClusterReviewRequest, ReviewRequest
-from app.services import access_service, audit, results_service, template_service
+from app.services import (
+    access_service,
+    audit,
+    docx_report,
+    results_service,
+    risk_graph,
+    template_service,
+)
 
 router = APIRouter(tags=["results"])
 
@@ -262,6 +271,81 @@ def export_pair_excel(
     return StreamingResponse(
         BytesIO(content),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=headers,
+    )
+
+
+@router.get("/projects/{project_id}/risk-graph")
+def project_risk_graph(
+    project_id: str,
+    task_id: str | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """企业关系图谱：节点、异常连线与疑似团伙分组。"""
+    project = get_project(db, project_id, user)
+    return risk_graph.build(db, project, task_id)
+
+
+@router.post("/projects/{project_id}/export-docx/ticket")
+def export_docx_ticket(
+    project_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """签发限定到该项目的报告导出票据，供浏览器原生下载使用。"""
+    get_project(db, project_id, user)
+    ttl = settings.scoped_ticket_expire_seconds
+    return {
+        "ticket": create_scoped_ticket(
+            user.id, "export", project_id, ttl, token_version=user.token_version or 0
+        ),
+        "expires_in": ttl,
+    }
+
+
+@router.get("/projects/{project_id}/export-docx")
+def export_docx(
+    project_id: str,
+    task_id: str | None = None,
+    pair_id: str | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_export_user),
+) -> StreamingResponse:
+    """导出正式 Word 核查报告；结果过期时与 Excel 一致直接拦截。"""
+    project = get_project(db, project_id, user)
+    try:
+        content, filename = docx_report.build_report(
+            db, project, task_id=task_id, pair_id=pair_id
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    headers = {
+        "Content-Disposition": (
+            "attachment; filename=report.docx; "
+            f"filename*=UTF-8''{quote(filename)}"
+        )
+    }
+    audit.log_audit(
+        db,
+        "report.export",
+        "project",
+        project.id,
+        user,
+        {
+            "task_id": task_id,
+            "scope": "pair" if pair_id else "project",
+            "pair_id": pair_id,
+            "format": "docx",
+        },
+        entity_name=project.project_name,
+    )
+    db.commit()
+    return StreamingResponse(
+        BytesIO(content),
+        media_type=(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ),
         headers=headers,
     )
 

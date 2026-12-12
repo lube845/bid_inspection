@@ -377,6 +377,27 @@ def file_content(
     )
 
 
+@router.get("/files/{file_id}/preview")
+def preview_file(
+    file_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_file_access_user),
+) -> FileResponse:
+    """同源 iframe 用的 PDF 预览；非 PDF 明确拒绝并提示下载原文。"""
+    file = _get_file(db, file_id, user)
+    if file.file_type != "pdf":
+        raise HTTPException(400, "仅 PDF 文件支持原件在线预览，请下载原文查看")
+    try:
+        path = get_storage().local_path(file.storage_key)
+    except FileNotFoundError:
+        raise HTTPException(404, "原始文件已丢失")
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "inline"},
+    )
+
+
 @router.get("/files/{file_id}/download")
 def download_file(
     file_id: str,
