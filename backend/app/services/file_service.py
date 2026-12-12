@@ -37,6 +37,7 @@ from app.services import (
     project_service,
     rule_service,
 )
+from app.services.file_signature import check_file_signature
 from app.services.ocr import build_ocr_provider
 from app.services.parser import ParseError, parse_document
 from app.storage.local import get_storage
@@ -116,6 +117,11 @@ async def _stream_to_temp(
             hasher.update(chunk)
             temp.write(chunk)
         temp.close()
+        # 扩展名可被伪造：落盘后用文件头魔数确认真实类型，避免把 ELF / 脚本 /
+        # 纯文本伪装成 PDF、DOCX、XLSX 等送进解析器。
+        problem = check_file_signature(Path(temp.name), suffix)
+        if problem is not None:
+            raise FileValidationError(problem)
     except Exception:
         temp.close()
         Path(temp.name).unlink(missing_ok=True)

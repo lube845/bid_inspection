@@ -20,6 +20,8 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from app.services.file_signature import check_file_signature
+
 
 class ArchiveError(Exception):
     """整个压缩包不可用（损坏、加密、超限等），调用方据此拒绝该条目。"""
@@ -76,6 +78,26 @@ def _decode_zip_name(info: zipfile.ZipInfo) -> str:
 
 def _suffix_of(name: str) -> str:
     return PurePosixPath(name).suffix.lower().lstrip(".")
+
+
+def _safe_extracted_path(root: Path, name: str) -> tuple[Path | None, str | None]:
+    """校验 7Z 解压落盘结果，返回 (安全路径, 跳过原因)。
+
+    必须先看原始路径是否符号链接，再 ``resolve()``：符号链接可能指向目录外，
+    仅靠 resolve 后的 ``is_relative_to`` 虽然能拦住越界，但会把「符号链接」
+    误报成「结果异常」。两类情况都拒绝，便于向用户如实说明。
+    """
+    root = root.resolve()
+    raw = root / name
+    if raw.is_symlink():
+        return None, "是符号链接"
+    try:
+        target = raw.resolve()
+    except OSError:
+        return None, "解压结果异常，已跳过"
+    if not target.is_relative_to(root) or target.is_symlink() or not target.is_file():
+        return None, "解压结果异常，已跳过"
+    return target, None
 
 
 def _write_stream(
@@ -178,6 +200,11 @@ def _expand_zip(
             if size == 0:
                 result.skipped.append({"file_name": display, "reason": "是空文件"})
                 continue
+            problem = check_file_signature(target, _suffix_of(name))
+            if problem is not None:
+                target.unlink(missing_ok=True)
+                result.skipped.append({"file_name": display, "reason": problem})
+                continue
             consumed += size
             result.documents.append(
                 StagedArchiveFile(display, _suffix_of(name), target, size, digest)
@@ -243,12 +270,9 @@ def _expand_7z(
             consumed = 0
             for name, _declared in selected:
                 display = _display_name(name)
-                extracted = (tmp_root / name).resolve()
-                if not extracted.is_relative_to(tmp_root) or not extracted.is_file():
-                    result.skipped.append({"file_name": display, "reason": "解压结果异常，已跳过"})
-                    continue
-                if extracted.is_symlink():
-                    result.skipped.append({"file_name": display, "reason": "是符号链接"})
+                extracted, problem = _safe_extracted_path(tmp_root, name)
+                if problem is not None:
+                    result.skipped.append({"file_name": display, "reason": problem})
                     continue
                 try:
                     with extracted.open("rb") as source:
@@ -260,6 +284,11 @@ def _expand_7z(
                     continue
                 if size == 0:
                     result.skipped.append({"file_name": display, "reason": "是空文件"})
+                    continue
+                problem = check_file_signature(target, _suffix_of(name))
+                if problem is not None:
+                    target.unlink(missing_ok=True)
+                    result.skipped.append({"file_name": display, "reason": problem})
                     continue
                 consumed += size
                 result.documents.append(

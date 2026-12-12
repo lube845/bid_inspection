@@ -70,8 +70,12 @@ def test_xlsx_is_allowed_for_upload_and_archive(tmp_path):
     assert _validate_upload("工程量清单.xlsx", 1024) == "xlsx"
 
     archive_path = tmp_path / "bundle.zip"
+    # 压缩包内的文件同样要过文件头魔数校验，这里用带 xl/ 结构的最小合法 XLSX。
+    xlsx_buffer = io.BytesIO()
+    with zipfile.ZipFile(xlsx_buffer, "w") as xlsx_archive:
+        xlsx_archive.writestr("xl/workbook.xml", b"<workbook/>")
     with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("甲公司/报价明细.xlsx", b"PK fake")
+        archive.writestr("甲公司/报价明细.xlsx", xlsx_buffer.getvalue())
     result = expand_archive(
         archive_path,
         "zip",
