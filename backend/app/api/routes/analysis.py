@@ -120,6 +120,25 @@ def cancel_task(
     return analysis_service.task_detail(db, task)
 
 
+@router.post("/projects/{project_id}/analysis-tasks/{task_id}/cancel")
+def cancel_project_task(
+    project_id: str,
+    task_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """按项目路径取消分析任务（与旧的 /tasks/{id}/cancel 等价）。
+
+    先校验项目权限，再确认任务确实属于该项目，避免通过其他项目 id 越权操作。
+    """
+    get_project(db, project_id, user, access_service.MANAGE)
+    task = db.get(AnalysisTask, task_id)
+    if not task or task.project_id != project_id:
+        raise HTTPException(404, "分析任务不存在")
+    task = analysis_service.cancel_task(db, task, user)
+    return analysis_service.task_detail(db, task)
+
+
 @router.post("/tasks/{task_id}/pairs/{pair_id}/retry")
 def retry_pair(
     task_id: str,

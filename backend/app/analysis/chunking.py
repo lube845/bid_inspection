@@ -109,6 +109,9 @@ class _Line(NamedTuple):
     text: str  # 去掉行尾空白后的原始文本
     indented: bool  # 是否带缩进（PDF 段落起始的常见信号）
     heading: tuple[str, str] | None = None  # 已知标题 (level, label)
+    # 该行的规范化文本。分块过程要在噪声过滤、页眉页脚统计、长度计算与
+    # 标题判定里反复使用同一结果，按行缓存一次即可。
+    normalized: str = ""
 
 
 @dataclass
@@ -275,12 +278,13 @@ def _split_inline_heading(text: str) -> tuple[str, str, int] | None:
     return level, label, match.end() + end + 1
 
 
-def _is_body_line(text: str) -> bool:
+def _is_body_line(text: str, normalized: str | None = None) -> bool:
     """判断一行是否是正文（用于编号标题的上下文确认）。"""
     stripped = text.strip()
     if not stripped:
         return False
-    normalized, _ = normalize_with_map(stripped)
+    if normalized is None:
+        normalized = normalize_with_map(stripped)[0]
     if not normalized:
         return False
     if len(normalized) > _MAX_HEADING_CHARS:
@@ -294,17 +298,26 @@ def _is_body_line(text: str) -> bool:
 
 
 def _classify_line(
-    text: str, next_text: str | None, block_type: str = "paragraph"
+    text: str,
+    next_text: str | None,
+    block_type: str = "paragraph",
+    *,
+    normalized: str | None = None,
+    next_normalized: str | None = None,
 ) -> _Heading | None:
     """判断一行是否为章节标题。
 
     ``next_text`` 是同一文件中的下一行，用于确认「3.1 xxx」这类编号标题后面
     确实跟着正文，避免把正文句子当成标题剥离掉。
+
+    ``normalized`` / ``next_normalized`` 允许调用方复用已经算好的规范化文本
+    （分行缓存），不传时行为与旧版完全一致。
     """
     stripped = text.strip()
     if not stripped:
         return None
-    normalized, _ = normalize_with_map(stripped)
+    if normalized is None:
+        normalized = normalize_with_map(stripped)[0]
     if not normalized or len(normalized) > _MAX_HEADING_CHARS:
         return None
     if _looks_like_sentence(normalized):
@@ -321,7 +334,7 @@ def _classify_line(
         if (
             len(normalized) <= _MAX_NUMBERED_HEADING_CHARS
             and next_text is not None
-            and _is_body_line(next_text)
+            and _is_body_line(next_text, next_normalized)
         ):
             return _Heading("section", stripped, True)
         return None
@@ -397,14 +410,15 @@ def _split_spans(content: str, max_chars: int, target_min: int) -> list[tuple[in
 
 
 def _make_segment(block: BlockRef, start: int, end: int) -> ChunkSegment:
-    text = block.content[start:end]
-    normalized, index_map = normalize_with_map(text)
+    # 复用按块缓存的规范化结果：规范化逐字符进行，整块缓存按原文区间
+    # 截取与对区间单独规范化完全等价，但避免每个片段重复跑 NFKC。
+    normalized, index_map = block.normalized_slice(start, end)
     return ChunkSegment(
         block=block,
         start=start,
         end=end,
         normalized=normalized,
-        index_map=[start + offset for offset in index_map],
+        index_map=index_map,
     )
 
 
@@ -442,50 +456,78 @@ def _expand_plain_line(
     indented: bool,
     max_chars: int,
     target_min: int,
+    normalized: str | None = None,
 ) -> list[_Line]:
     """一行普通正文；超长时按句子边界再切。"""
     if len(text) <= max_chars:
-        return [_Line(block, start, end, text, indented)]
+        if normalized is None:
+            normalized = block.normalized_slice(start, end)[0]
+        return [_Line(block, start, end, text, indented, normalized=normalized)]
     lines: list[_Line] = []
     for span_start, span_end in _split_spans(text, max_chars, target_min):
         piece = text[span_start:span_end]
         if not piece.strip():
             continue
+        piece_start = start + span_start
+        piece_end = start + span_end
         lines.append(
             _Line(
                 block,
-                start + span_start,
-                start + span_end,
+                piece_start,
+                piece_end,
                 piece,
                 indented and span_start == 0,
+                normalized=block.normalized_slice(piece_start, piece_end)[0],
             )
         )
     return lines
 
 
 def _expand_lines(block: BlockRef, max_chars: int, target_min: int) -> list[_Line]:
-    """把一个块展开成行序列，并识别行内标题。"""
+    """把一个块展开成行序列，并识别行内标题。
+
+    每行的规范化文本只计算一次（复用 BlockRef 的按块缓存），后续噪声过滤、
+    页眉页脚统计、长度计算与标题判定都直接使用该结果。
+    """
     lines: list[_Line] = []
     for start, end, text, indented in _iter_lines(block.content):
-        normalized, _ = normalize_with_map(text)
+        normalized = block.normalized_slice(start, end)[0]
         if _is_noise(normalized, text):
             continue
         inline = _split_inline_heading(text)
         if inline is not None:
             level, label, split_at = inline
+            split_at_end = start + split_at
             lines.append(
-                _Line(block, start, start + split_at, text[:split_at], indented, (level, label))
+                _Line(
+                    block,
+                    start,
+                    split_at_end,
+                    text[:split_at],
+                    indented,
+                    (level, label),
+                    block.normalized_slice(start, split_at_end)[0],
+                )
             )
             remainder = text[split_at:]
             if remainder.strip():
                 lines.extend(
                     _expand_plain_line(
-                        block, start + split_at, end, remainder, False, max_chars, target_min
+                        block,
+                        split_at_end,
+                        end,
+                        remainder,
+                        False,
+                        max_chars,
+                        target_min,
+                        block.normalized_slice(split_at_end, end)[0],
                     )
                 )
             continue
         lines.extend(
-            _expand_plain_line(block, start, end, text, indented, max_chars, target_min)
+            _expand_plain_line(
+                block, start, end, text, indented, max_chars, target_min, normalized
+            )
         )
     return lines
 
@@ -523,9 +565,8 @@ def build_chunks(blocks: list[BlockRef], rules: dict) -> list[TextChunk]:
     page_counts: dict[str, set[tuple[str, int]]] = {}
     for lines in file_lines.values():
         for line in lines:
-            normalized, _ = normalize_with_map(line.text)
-            if len(normalized) <= 60:
-                page_counts.setdefault(normalized, set()).add(
+            if len(line.normalized) <= 60:
+                page_counts.setdefault(line.normalized, set()).add(
                     (line.block.file_id, line.block.page_index)
                 )
 
@@ -536,10 +577,9 @@ def build_chunks(blocks: list[BlockRef], rules: dict) -> list[TextChunk]:
         content_type = "general"
         kept: list[_Line] = []
         for line in file_lines[file_id]:
-            normalized, _ = normalize_with_map(line.text)
             if (
-                len(normalized) <= 60
-                and len(page_counts.get(normalized, set())) >= 3
+                len(line.normalized) <= 60
+                and len(page_counts.get(line.normalized, set())) >= 3
             ):
                 continue  # 页眉/页脚
             kept.append(line)
@@ -566,7 +606,8 @@ def build_chunks(blocks: list[BlockRef], rules: dict) -> list[TextChunk]:
             buffer, buffer_length = [], 0
 
         for index, line in enumerate(kept):
-            next_text = kept[index + 1].text if index + 1 < len(kept) else None
+            next_line = kept[index + 1] if index + 1 < len(kept) else None
+            next_text = next_line.text if next_line is not None else None
             if line.heading is not None:
                 # 行内标题（「一、项目实施方案。正文……」）已在展开时切出来
                 level, label = line.heading
@@ -578,7 +619,13 @@ def build_chunks(blocks: list[BlockRef], rules: dict) -> list[TextChunk]:
                     section = label
                 content_type = classify_content(chapter, section)
                 continue
-            heading = _classify_line(line.text, next_text, line.block.block_type)
+            heading = _classify_line(
+                line.text,
+                next_text,
+                line.block.block_type,
+                normalized=line.normalized,
+                next_normalized=next_line.normalized if next_line is not None else None,
+            )
             if heading is not None:
                 if heading.level == "chapter":
                     flush()
@@ -589,7 +636,7 @@ def build_chunks(blocks: list[BlockRef], rules: dict) -> list[TextChunk]:
                 continue
 
             content_type = classify_content(chapter, section)
-            line_length = len(normalize_with_map(line.text)[0])
+            line_length = len(line.normalized)
             # 先判断「再加这一行是否超上限」：否则一个接近上限的缓冲再塞进
             # 一整行，会切出超过 max_chars 的块。
             if buffer and buffer_length + line_length > max_chars:

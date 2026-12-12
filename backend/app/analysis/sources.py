@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from bisect import bisect_left
+from dataclasses import dataclass, field
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.models import DocumentPage, OriginalFile
-from app.utils.text import compact_snippet
+from app.utils.text import compact_snippet, normalize_with_map
 
 LOCATOR_PRECISION_BLOCK = "block"
 
@@ -66,6 +67,39 @@ class BlockRef:
     # 该块文本的真实来源：native（PDF/DOCX 原生文本）或 ocr（扫描页识别）。
     # 证据链必须如实反映来源，否则复核人会把 OCR 结果当成原生文本。
     extraction_method: str = "native"
+    # 惰性缓存：规范化文本 + 每个规范化字符对应的原文下标。
+    # 解析阶段已经把 normalize(content) 存进 normalized_content，同一块在分块、
+    # 页眉页脚识别、证据定位里会被反复用到；按块缓存一次，避免 O(N²) 级别的
+    # 重复 NFKC / 正则开销。缓存不参与相等性比较与展示。
+    _normalized_cache: tuple[str, list[int]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def normalized_with_map(self) -> tuple[str, list[int]]:
+        """返回整块的 (规范化文本, 原文下标映射)，每块只计算一次。
+
+        解析产物 ``normalized``（数据库列 ``normalized_content``）与
+        :func:`normalize_with_map` 使用同一套规则。只有二者完全一致时才直接
+        复用解析缓存；历史数据或测试构造的 ``BlockRef`` 若未做规范化，仍以
+        实时计算结果为准，保证比对结果与旧版 100% 一致。
+        """
+        if self._normalized_cache is None:
+            normalized, index_map = normalize_with_map(self.content)
+            if self.normalized and self.normalized == normalized:
+                normalized = self.normalized
+            self._normalized_cache = (normalized, index_map)
+        return self._normalized_cache
+
+    def normalized_slice(self, start: int, end: int) -> tuple[str, list[int]]:
+        """取原文区间 ``[start, end)`` 的规范化文本与原文下标。
+
+        规范化是逐字符进行的，因此对整块缓存做区间过滤等价于对该区间单独
+        调用 ``normalize_with_map``；下标映射保持为原文绝对偏移。
+        """
+        normalized, index_map = self.normalized_with_map()
+        left = bisect_left(index_map, start)
+        right = bisect_left(index_map, end)
+        return normalized[left:right], index_map[left:right]
 
     def source(self, start: int | None = None, end: int | None = None) -> dict:
         """构造可回溯到原始文件的证据位置。start/end 为原文偏移量。"""

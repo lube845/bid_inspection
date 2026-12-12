@@ -29,7 +29,9 @@ def enqueue_analysis(task_id: str) -> None:
         return
     from app.workers.tasks import run_analysis_task
 
-    run_analysis_task.delay(task_id)
+    # 固定 Celery 任务 id = 分析任务 id：取消接口无需额外字段就能精确定位
+    # 尚未开始或正在排队的任务并撤销它。
+    run_analysis_task.apply_async(args=[task_id], task_id=task_id)
 
 
 def enqueue_retry_pair(task_id: str, pair_id: str) -> None:

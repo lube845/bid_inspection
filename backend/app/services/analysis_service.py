@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from itertools import combinations
 
 from sqlalchemy import and_, or_, select
@@ -111,6 +112,8 @@ class AnalysisValidationError(Exception):
         self.errors = errors or [{"code": "invalid", "message": message}]
         self.warnings = warnings or []
 
+
+logger = logging.getLogger(__name__)
 
 PARSED_STATUSES = {FileParseStatus.SUCCESS.value, FileParseStatus.PARTIAL.value}
 PENDING_STATUSES = {
@@ -822,6 +825,16 @@ def _load_template_library(db: Session, task: AnalysisTask, thresholds: dict):
     )
 
 
+def _cancelled(db: Session, task: AnalysisTask) -> bool:
+    """重新读取任务状态，判断是否已被用户取消。
+
+    Worker 持有的是长事务里的 ORM 对象，取消请求来自另一个会话；必须显式
+    ``refresh`` 才能看到最新状态，不能只读内存里的 ``task.status``。
+    """
+    db.refresh(task)
+    return task.status == TaskStatus.CANCELLED.value
+
+
 def run_task(db: Session, task_id: str) -> AnalysisTask:
     task = db.get(AnalysisTask, task_id)
     if task is None:
@@ -904,6 +917,8 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
     key_positions = (task_thresholds or {}).get("key_positions") or []
     try:
         for company in companies:
+            if _cancelled(db, task):
+                return task
             blocks = _blocks_for_snapshot(db, company)
             blocks_by_company[company["company_id"]] = blocks
             if Dimension.PERSONNEL.value in dimensions:
@@ -916,6 +931,8 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
                 f"已加载 {company['company_name']} 的 {len(blocks)} 个文本文块",
             )
         db.commit()
+        if _cancelled(db, task):
+            return task
 
         # 批次级取证上下文（招标标题基准、批次共性错字、结构指纹）只算一次
         forensic_context = _prepare_forensic_context(
@@ -987,8 +1004,8 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
         )
         failed_pairs = 0
         for pair in pairs:
-            db.refresh(task)
-            if task.status == TaskStatus.CANCELLED.value:
+            # 每个企业组合开始前重新读取状态：取消请求可能在别的会话里提交
+            if _cancelled(db, task):
                 return task
             try:
                 _run_pair(
@@ -1019,6 +1036,11 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
                 _bump_progress(task, dimensions, failed=True)
                 db.commit()
 
+        # 组合循环结束后再做一次检查：最后一个组合执行期间可能收到取消请求，
+        # 此时不应继续证据聚类、价格阶段或把任务改写成完成态。
+        if _cancelled(db, task):
+            return task
+
         if template_hits:
             template_service.bump_hits(db, template_hits)
             db.commit()
@@ -1040,6 +1062,9 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
             task = db.get(AnalysisTask, task_id)
             _log(db, task, f"证据聚类失败: {exc}", "warning")
             db.commit()
+
+        if _cancelled(db, task):
+            return task
 
         price_failed = False
         if Dimension.PRICE.value in dimensions:
@@ -1068,6 +1093,8 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
         task = db.get(AnalysisTask, task_id)
         _apply_price_risk_to_pairs(db, task)
         db.commit()
+        if _cancelled(db, task):
+            return task
 
         for dimension in dimensions:
             entry = (task.progress or {}).get(dimension) or {}
@@ -1130,6 +1157,10 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
         db.rollback()
         task = db.get(AnalysisTask, task_id)
         if task:
+            # 取消与异常可能同时发生：用户已经取消的任务保持 cancelled，
+            # 不因后续清理步骤的错误改写成 failed。
+            if task.status == TaskStatus.CANCELLED.value:
+                return task
             task.status = TaskStatus.FAILED.value
             task.error_message = str(exc)
             task.finished_at = utcnow()
@@ -2105,9 +2136,17 @@ def retry_pair(db: Session, task: AnalysisTask, pair: ComparisonPair) -> Compari
 
 
 def cancel_task(db: Session, task: AnalysisTask, actor: User | None = None) -> AnalysisTask:
-    if task.status in {TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value}:
-        return task
+    """取消排队中或执行中的分析任务。
+
+    只有 ``queued`` / ``running`` 可以取消；已完成、已失败或已取消的任务
+    再次取消属于无效操作，返回业务错误而不是静默成功，前端才能给出准确提示。
+    取消是协作式的：这里先把数据库状态置为 ``cancelled``，运行中的 Worker
+    在每个企业组合开始前会重新读取状态并提前退出。
+    """
+    if task.status not in {TaskStatus.QUEUED.value, TaskStatus.RUNNING.value}:
+        raise AnalysisValidationError("仅排队中或执行中的分析任务可以取消")
     task.status = TaskStatus.CANCELLED.value
+    task.error_message = "已被用户手动取消"
     task.finished_at = utcnow()
     _log(db, task, "用户取消分析任务", "warning")
     project = db.get(Project, task.project_id)
@@ -2115,6 +2154,17 @@ def cancel_task(db: Session, task: AnalysisTask, actor: User | None = None) -> A
         project_service.refresh_project_status(db, project)
     audit.log_audit(db, "analysis.cancel", "analysis_task", task.id, actor)
     db.commit()
+
+    # 尽力撤销尚未开始或仍在排队的 Celery 任务。同步模式没有 Celery，
+    # 且 revoke 失败不应影响“已取消”这一业务结果，因此只记日志。
+    if not settings.sync_tasks:
+        celery_task_id = getattr(task, "celery_task_id", None) or task.id
+        try:
+            from app.workers.celery_app import celery_app
+
+            celery_app.control.revoke(celery_task_id, terminate=False)
+        except Exception:  # pragma: no cover - broker 不可用时的兜底
+            logger.warning("撤销 Celery 任务失败：%s", celery_task_id, exc_info=True)
     return task
 
 

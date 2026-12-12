@@ -2199,8 +2199,6 @@ async function renderTaskDetail(container, project, taskId) {
     <div class="card">
       <div class="row">
         <h2 style="margin:0">任务 #${task.task_no} 进度</h2><span id="live-task-status" aria-live="polite" aria-atomic="true">${taskPill(task.status)}</span>
-        <span class="spacer"></span>
-        ${["queued", "running"].includes(task.status) ? `<button class="btn small" id="cancel-task">取消任务</button>` : ""}
       </div>
       <div class="small muted" id="live-task-counts" aria-live="polite" style="margin:8px 0 14px">算法版本 ${esc(task.algorithm_version)} · 企业组合 ${task.pair_count} 组 · 完成 ${task.completed_pair_count} 组 · 失败 ${task.failed_pair_count} 组</div>
       <div class="small muted" style="margin:-8px 0 14px">规则版本：${esc(ruleVersionLabel(task.analysis_config))}</div>
@@ -2208,6 +2206,11 @@ async function renderTaskDetail(container, project, taskId) {
       ${staleTenderHtml}
       ${staleHtml}
       ${staleTaskHtml}
+      <div class="row" style="margin:8px 0 10px">
+        <h3 style="margin:0">分析进度</h3>
+        <span class="spacer"></span>
+        ${["queued", "running"].includes(task.status) ? `<button class="btn small" id="cancel-task">取消比对</button>` : ""}
+      </div>
       ${progressRows || `<div class="empty">暂无进度</div>`}
       ${priceCoverageHtml}
       ${failedHtml}
@@ -2226,7 +2229,7 @@ async function renderTaskDetail(container, project, taskId) {
     });
     if (!ok) return;
     withBusy(cancelBtn, async () => {
-      try { await api(`/tasks/${task.id}/cancel`, { method: "POST" }); toast("任务已取消", "success"); renderTaskDetail(container, project, task.id); }
+      try { await api(`/projects/${task.project_id}/analysis-tasks/${task.id}/cancel`, { method: "POST" }); toast("任务已取消", "success"); renderTaskDetail(container, project, task.id); }
       catch (error) { toast(error.message, "error"); }
     }, "取消中…");
   });
