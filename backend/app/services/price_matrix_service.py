@@ -62,6 +62,21 @@ def _task_blocks(db: Session, task: AnalysisTask) -> list[dict]:
     ]
 
 
+def _source_payload(source: dict | None) -> dict:
+    """单元格来源统一补齐定位字段。
+
+    正文识别出的 ``BlockRef.source`` 本来就带 ``file_id/file_name/page_index``；
+    价格 Excel 导入的来源只有文件名。这里统一补齐键，前端点击单元格时可以
+    直接按 ``file_id + page_index`` 打开原件，无需再判断来源类型。
+    """
+    payload = dict(source or {})
+    payload.setdefault("file_id", None)
+    payload.setdefault("file_name", "")
+    if payload.get("page_index") in (None, ""):
+        payload["page_index"] = 1
+    return payload
+
+
 def _cell_payload(cell: _Cell, *, status: str, peers: list[float]) -> dict:
     return {
         "company_id": cell.company_id,
@@ -69,7 +84,7 @@ def _cell_payload(cell: _Cell, *, status: str, peers: list[float]) -> dict:
         "status": status,
         # 同项其他企业的价格（去重、升序），前端悬浮提示直接展示
         "peers": sorted({round(value, 4) for value in peers}),
-        "source": cell.source,
+        "source": _source_payload(cell.source),
         "raw_name": cell.raw_name,
     }
 
@@ -116,7 +131,13 @@ def build_price_matrix(db: Session, project: Project) -> dict:
                 source={
                     "locator_precision": "price_file",
                     "source_kind": "import",
-                    "file_name": (row.get("source_ref") or {}).get("filename") or "价格文件",
+                    "file_id": (row.get("source_ref") or {}).get("file_id"),
+                    "file_name": (
+                        (row.get("source_ref") or {}).get("filename")
+                        or (row.get("source_ref") or {}).get("file_name")
+                        or "价格文件"
+                    ),
+                    "page_index": (row.get("source_ref") or {}).get("page_index") or 1,
                     "raw_name": row["name"],
                 },
                 raw_name=row["name"],

@@ -15,6 +15,7 @@ from app.models import (
     Project,
 )
 from app.services.price_matrix_service import build_price_matrix
+from app.utils.text import normalize_item_name
 
 
 TABLE_A = (
@@ -198,6 +199,104 @@ def test_price_matrix_without_task_returns_hint(db):
     assert data["rows"] == []
     assert data["task"] is None
     assert "价格 Excel" in data["reason"]
+
+
+# ---------------------------------------------------------------- 模糊归一
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "1. 土方开挖",
+        "1、土方开挖",
+        "（一）土方开挖",
+        "(1) 土方开挖",
+        "A1. 土方开挖",
+        "１．土方开挖",
+        "土方　开挖",
+    ],
+)
+def test_normalize_item_name_ignores_layout_noise(raw):
+    """序号前缀、空白、全半角都只是排版差异，不能拆散同一个清单项。"""
+    assert normalize_item_name(raw) == "土方开挖"
+
+
+def test_normalize_item_name_does_not_treat_decimal_as_sequence():
+    """``1.5匹空调`` 的点是小数，序号剥离不能连数字一起吃掉。
+
+    通用规范化本来就会忽略标点，因此小数点最终仍会被去掉；这里要保证的是
+    序号规则没有把 ``1`` 当成 ``1.`` 前缀剥掉（正确结果是 ``15匹空调``，
+    而不是 ``5匹空调``）。
+    """
+    assert normalize_item_name("1.5匹空调") == "15匹空调"
+
+
+TABLE_PREFIXED_B = (
+    "序号\t项目名称\t单位\t数量\t单价\t合价\n"
+    "１．\t（一）土方开挖\tm3\t120\t12.50\t1500\n"
+    "2、\t(二) 混凝土浇筑\tm3\t200\t380.00\t76000\n"
+    "A3.\t钢筋 制安\tt\t30\t4200\t126000"
+)
+
+
+def test_price_matrix_aligns_names_across_layout_variants(db):
+    """不同企业的序号写法、全半角与空白差异不应产生三条互不相干的行。"""
+    project = _project_with_tables(db, [TABLE_A, TABLE_PREFIXED_B, TABLE_C])
+    data = build_price_matrix(db, project)
+
+    assert data["summary"]["row_count"] == 3
+    assert data["summary"]["cell_count"] == 9
+    rows = {row["key"]: row for row in data["rows"]}
+    assert set(rows) == {"土方开挖", "混凝土浇筑", "钢筋制安"}
+    # 甲、乙的单价一致，归一后能正确对齐并标为 identical
+    soil = rows["土方开挖"]
+    assert sum(1 for cell in soil["cells"] if cell["status"] == "identical") == 2
+
+
+def test_price_matrix_cell_source_contains_file_id(db):
+    """正文识别的单元格必须带 file_id，供前端直接打开原件。"""
+    project = _project_with_tables(db, [TABLE_A])
+    file = db.query(OriginalFile).filter(OriginalFile.project_id == project.id).first()
+    data = build_price_matrix(db, project)
+    soil = next(row for row in data["rows"] if row["name"] == "土方开挖")
+    source = soil["cells"][0]["source"]
+    assert source["file_id"] == file.id
+    assert source["page_index"] == 1
+
+
+def test_imported_price_item_source_keeps_file_id(db):
+    """价格 Excel 导入的单元格同样补齐 file_id / page_index。"""
+    from app.models import PriceItem
+
+    project = _project_with_tables(db, [TABLE_A])
+    company = db.query(Company).filter(Company.project_id == project.id).order_by(
+        Company.sort_order
+    ).first()
+    db.add(
+        PriceItem(
+            project_id=project.id,
+            company_id=company.id,
+            item_key="土方开挖",
+            item_name="土方开挖",
+            unit_price=88.8,
+            source_kind="import",
+            source_ref={
+                "file_id": "price-file-1",
+                "filename": "甲公司价格.xlsx",
+                "page_index": 2,
+            },
+            version_no=1,
+            is_active=True,
+        )
+    )
+    db.commit()
+
+    data = build_price_matrix(db, project)
+    soil = next(row for row in data["rows"] if row["name"] == "土方开挖")
+    target = next(cell for cell in soil["cells"] if cell["company_id"] == company.id)
+    assert target["source"]["file_id"] == "price-file-1"
+    assert target["source"]["file_name"] == "甲公司价格.xlsx"
+    assert target["source"]["page_index"] == 2
 
 
 def test_imported_price_items_take_priority_over_text(db):

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from app.analysis.base import EvidenceDraft
 from app.analysis.sources import BlockRef, BlockSpan
 from app.models.enums import EvidenceType, RiskLevel
-from app.utils.text import fold_for_match, normalize
+from app.utils.text import fold_for_match, normalize_item_name
 
 # 行内单价识别：形如「1  土方开挖  1200  12.50」或「土方开挖\t12.50元」
 # 小数优先。整数也接受（工程量清单里「钢筋制安 4200」很常见），但只有在
@@ -133,7 +133,8 @@ def _parse_row(
     if not name_cells:
         return None
     raw_name = max(name_cells, key=len)
-    key = normalize(raw_name)
+    # 对齐键剥离「1. / （一）/ A1.」等序号前缀；展示名仍保留原文。
+    key = normalize_item_name(raw_name)
     # 名称太短（如「其他」）无法可靠对齐，跳过
     if len(key) < 2:
         return None

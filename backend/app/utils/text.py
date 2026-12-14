@@ -94,6 +94,35 @@ def normalize(text: str) -> str:
     return normalize_with_map(text)[0]
 
 
+# 清单项常见序号前缀：`1.` `1、` `(1)` `（一）` `A1.` 等。
+# 这些前缀只是排版编号，同一分项在不同企业的清单里写法不同，不能进入对齐键。
+# 数字后紧跟数字时不剥离（`1.5匹空调` 的小数点不是序号）。
+_ITEM_SEQ_PREFIX = re.compile(
+    r"^\s*(?:"
+    r"[（(]\s*(?:\d{1,3}|[一二三四五六七八九十百]+|[A-Za-z]\d{0,3})\s*[)）]"
+    r"|[A-Za-z]\s*\d{1,3}\s*[.．、]"
+    r"|\d{1,3}\s*[.．、](?!\d)"
+    r"|[一二三四五六七八九十百]+\s*[.．、]"
+    r")\s*"
+)
+
+
+def normalize_item_name(text: str) -> str:
+    """清单项名称的跨企业对齐键。
+
+    在通用 :func:`normalize` 之上额外剥离序号前缀：``1. 土方开挖``、
+    ``（一）土方开挖``、``A1. 土方开挖`` 都应落到同一个键上。通用规范化
+    已经处理了全半角标点、空白与大小写差异，这里只补序号这一层。
+    """
+    value = str(text or "")
+    for _ in range(3):
+        stripped = _ITEM_SEQ_PREFIX.sub("", value, count=1)
+        if stripped == value:
+            break
+        value = stripped
+    return normalize(value)
+
+
 def tidy_whitespace(text: str) -> str:
     """规整排版空白，不改动任何语义字符。
 

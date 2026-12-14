@@ -27,7 +27,7 @@ from app.analysis.price import parse_upper_amount
 from app.models import AnalysisTask, Company, PriceItem, PriceQuote, Project, User
 from app.models.base import utcnow
 from app.services import audit
-from app.utils.text import normalize
+from app.utils.text import normalize_item_name
 
 # 模板列：企业名称与信用代码二选一即可
 TEMPLATE_HEADERS = ["企业名称", "统一社会信用代码", "投标总报价（元）", "大写金额", "备注"]
@@ -482,7 +482,7 @@ def set_price_items(
         price = entry.get("unit_price")
         if not name or price is None or float(price) <= 0:
             continue
-        key = entry.get("key") or normalize(name)
+        key = entry.get("key") or normalize_item_name(name)
         if len(key) < 2:
             continue
         created.append(
