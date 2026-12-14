@@ -40,7 +40,10 @@ def upload_config() -> dict:
     return {
         "max_file_mb": settings.max_upload_size_mb,
         "max_archive_mb": settings.max_archive_mb,
-        "max_archive_unpacked_mb": settings.max_archive_unpacked_mb,
+        # max_archive_unpacked_mb 为兼容旧前端保留的字段名，语义等同累计解压上限
+        "max_archive_unpacked_mb": settings.max_archive_uncompressed_mb,
+        "max_archive_uncompressed_mb": settings.max_archive_uncompressed_mb,
+        "max_archive_compression_ratio": settings.max_archive_compression_ratio,
         "max_archive_entries": settings.max_archive_entries,
         "max_batch_mb": settings.effective_max_batch_mb,
         "max_documents_per_target": settings.max_documents_per_target,

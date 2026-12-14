@@ -71,6 +71,64 @@ def test_zip_total_size_limit_rejects_whole_archive(tmp_path):
         )
 
 
+def test_zip_bomb_high_compression_ratio_is_rejected(tmp_path):
+    """高膨胀比条目在解压前就被拒绝，避免先写盘再发现。"""
+    path = tmp_path / "ratio-bomb.zip"
+    # 2MB 全零在 DEFLATE 下膨胀比远高于 10:1
+    path.write_bytes(_zip_bytes({"a.txt": b"\0" * (2 * 1024 * 1024)}))
+    with pytest.raises(ArchiveError, match="膨胀比"):
+        expand_archive(
+            path,
+            "zip",
+            allowed={"txt"},
+            max_file_bytes=10 * 1024 * 1024,
+            max_total_bytes=50 * 1024 * 1024,
+            max_entries=10,
+            max_compression_ratio=10,
+        )
+
+
+def test_zip_small_entry_is_exempt_from_ratio_check(tmp_path):
+    """<1MB 的文件不按膨胀比误杀，正常小文件仍可解压。"""
+    path = tmp_path / "small.zip"
+    path.write_bytes(_zip_bytes({"a.txt": b"a" * (200 * 1024)}))
+    result = expand_archive(
+        path,
+        "zip",
+        allowed={"txt"},
+        max_file_bytes=1024 * 1024,
+        max_total_bytes=10 * 1024 * 1024,
+        max_entries=10,
+        max_compression_ratio=1,
+    )
+    assert len(result.documents) == 1
+    for item in result.documents:
+        item.temp_path.unlink(missing_ok=True)
+
+
+def test_zip_bomb_total_uncompressed_limit_rejects_whole_archive(tmp_path):
+    """多个条目累计超过总解压上限时整包拒绝（不能只跳过一个继续解压）。"""
+    path = tmp_path / "total-bomb.zip"
+    path.write_bytes(
+        _zip_bytes(
+            {
+                "a.txt": b"\0" * (700 * 1024),
+                "b.txt": b"\0" * (700 * 1024),
+            }
+        )
+    )
+    with pytest.raises(ArchiveError, match="总大小"):
+        expand_archive(
+            path,
+            "zip",
+            allowed={"txt"},
+            max_file_bytes=1024 * 1024,
+            max_total_bytes=1024 * 1024,
+            max_entries=10,
+            max_compression_ratio=100,
+        )
+
+
 def test_zip_entry_count_limit_rejects_whole_archive(tmp_path):
     path = tmp_path / "many.zip"
     path.write_bytes(_zip_bytes({f"{i}.txt": b"x" for i in range(5)}))
@@ -115,6 +173,8 @@ def test_upload_config_route_reports_three_level_limits():
     assert data["max_file_mb"] > 0
     assert data["max_archive_mb"] > 0
     assert data["max_archive_unpacked_mb"] > 0
+    assert data["max_archive_uncompressed_mb"] > 0
+    assert data["max_archive_compression_ratio"] >= 1
     assert data["max_batch_mb"] >= data["max_file_mb"]
     assert "zip" in data["archive_extensions"]
     assert "pdf" in data["allowed_extensions"]

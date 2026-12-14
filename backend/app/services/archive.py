@@ -27,6 +27,30 @@ class ArchiveError(Exception):
     """整个压缩包不可用（损坏、加密、超限等），调用方据此拒绝该条目。"""
 
 
+class ArchiveBombError(ArchiveError):
+    """命中压缩炸弹防护：立即终止整包解压，不再继续消耗 CPU / 磁盘。"""
+
+
+# 小于 1MB 的条目不做膨胀比校验：正常的小文件（如重复短语）压缩率波动很大，
+# 强制按比例判断容易误杀；伪造压缩头的包仍会被实际写入字节数拦住。
+_RATIO_CHECK_MIN_BYTES = 1024 * 1024
+
+
+def _ratio_problem(
+    uncompressed: int, compressed: int | None, max_ratio: int
+) -> str | None:
+    """单条目膨胀比超限时返回拒绝原因（仅对 >=1MB 的条目生效）。"""
+    if uncompressed < _RATIO_CHECK_MIN_BYTES:
+        return None
+    if not compressed or compressed <= 0:
+        # 元数据缺失压缩后大小时无法算比例，交给实际字节计数兜底
+        return None
+    ratio = uncompressed / max(compressed, 1)
+    if ratio > max_ratio:
+        return f"压缩膨胀比 {ratio:.0f}:1 超过 {max_ratio}:1 上限，疑似压缩炸弹"
+    return None
+
+
 @dataclass
 class StagedArchiveFile:
     file_name: str
@@ -105,10 +129,15 @@ def _write_stream(
     limit: int,
     consumed: int,
     total_limit: int,
+    *,
+    compressed_bytes: int | None = None,
+    max_compression_ratio: int = 100,
 ) -> tuple[Path, int, str]:
     """把文件对象写到临时文件，返回 (路径, 字节数, sha256)。
 
     超限时删除半截文件并抛 ArchiveError；空文件同样删除。
+    总解压量或单条目膨胀比超限属于压缩炸弹，抛 ArchiveBombError 终止整包，
+    不能只跳过当前条目——否则攻击者可以靠后续条目继续消耗磁盘。
     """
     digest = hashlib.sha256()
     size = 0
@@ -121,9 +150,13 @@ def _write_stream(
                 if size > limit:
                     raise ArchiveError(f"解压后单个文件超过 {limit // (1024 * 1024)}MB 上限")
                 if consumed + size > total_limit:
-                    raise ArchiveError(
-                        f"解压后总大小超过 {total_limit // (1024 * 1024)}MB 上限，疑似压缩炸弹"
+                    raise ArchiveBombError(
+                        f"实际解压总大小超过 {total_limit // (1024 * 1024)}MB 上限，"
+                        "疑似压缩炸弹，已终止解压"
                     )
+                ratio_problem = _ratio_problem(size, compressed_bytes, max_compression_ratio)
+                if ratio_problem:
+                    raise ArchiveBombError(f"{ratio_problem}，已终止解压")
                 digest.update(chunk)
                 temp.write(chunk)
     except BaseException:
@@ -141,6 +174,7 @@ def _expand_zip(
     max_file_bytes: int,
     max_total_bytes: int,
     max_entries: int,
+    max_compression_ratio: int,
 ) -> ArchiveResult:
     result = ArchiveResult()
     try:
@@ -182,6 +216,15 @@ def _expand_zip(
                 f"解压后总大小约 {declared // (1024 * 1024)}MB，超过 "
                 f"{max_total_bytes // (1024 * 1024)}MB 上限"
             )
+        # 元数据预检：高膨胀比条目在解压前就拒绝，避免先写盘再发现。
+        for info, name in selected:
+            ratio_problem = _ratio_problem(
+                info.file_size, info.compress_size, max_compression_ratio
+            )
+            if ratio_problem:
+                raise ArchiveBombError(
+                    f"{_display_name(name)}：{ratio_problem}，已拒绝整个压缩包"
+                )
 
         consumed = 0
         for info, name in selected:
@@ -189,8 +232,16 @@ def _expand_zip(
             try:
                 with zf.open(info) as source:
                     target, size, digest = _write_stream(
-                        source, max_file_bytes, consumed, max_total_bytes
+                        source,
+                        max_file_bytes,
+                        consumed,
+                        max_total_bytes,
+                        compressed_bytes=info.compress_size,
+                        max_compression_ratio=max_compression_ratio,
                     )
+            except ArchiveBombError:
+                # 炸弹防护必须终止整包，不能继续解压后续条目。
+                raise
             except ArchiveError as exc:
                 result.skipped.append({"file_name": display, "reason": str(exc)})
                 continue
@@ -219,6 +270,7 @@ def _expand_7z(
     max_file_bytes: int,
     max_total_bytes: int,
     max_entries: int,
+    max_compression_ratio: int,
 ) -> ArchiveResult:
     import py7zr
 
@@ -235,7 +287,7 @@ def _expand_7z(
         if len(infos) > max_entries:
             raise ArchiveError(f"压缩包内文件过多（{len(infos)} 个，上限 {max_entries} 个）")
 
-        selected: list[tuple[str, int]] = []
+        selected: list[tuple[str, int, int]] = []
         for info in infos:
             name = info.filename
             problem = _entry_problem(name)
@@ -247,28 +299,39 @@ def _expand_7z(
                     {"file_name": _display_name(name), "reason": "格式不支持（仅支持可解析的文档）"}
                 )
                 continue
-            selected.append((name, info.uncompressed or 0))
+            # py7zr 的压缩后大小可能为 None（固实压缩等），此时跳过比例预检，
+            # 由解压后的实际字节计数兜底。
+            compressed = int(getattr(info, "compressed", None) or 0)
+            selected.append((name, info.uncompressed or 0, compressed))
 
         if not selected:
             raise ArchiveError("压缩包里没有支持的文档")
-        declared = sum(size for _, size in selected)
+        declared = sum(size for _, size, _ in selected)
         if declared > max_total_bytes:
             raise ArchiveError(
                 f"解压后总大小约 {declared // (1024 * 1024)}MB，超过 "
                 f"{max_total_bytes // (1024 * 1024)}MB 上限"
             )
+        for name, declared_size, compressed in selected:
+            ratio_problem = _ratio_problem(
+                declared_size, compressed, max_compression_ratio
+            )
+            if ratio_problem:
+                raise ArchiveBombError(
+                    f"{_display_name(name)}：{ratio_problem}，已拒绝整个压缩包"
+                )
 
         with tempfile.TemporaryDirectory(prefix="bid-7z-") as tmp:
             tmp_root = Path(tmp).resolve()
             try:
-                archive.extract(path=tmp, targets=[name for name, _ in selected])
+                archive.extract(path=tmp, targets=[name for name, _, _ in selected])
             except py7zr.exceptions.PasswordRequired as exc:
                 raise ArchiveError("压缩包已加密，请先解压并去掉密码后再打包上传") from exc
             except Exception as exc:  # noqa: BLE001
                 raise ArchiveError(f"解压 7z 失败：{exc}") from exc
 
             consumed = 0
-            for name, _declared in selected:
+            for name, _declared, compressed in selected:
                 display = _display_name(name)
                 extracted, problem = _safe_extracted_path(tmp_root, name)
                 if problem is not None:
@@ -277,8 +340,16 @@ def _expand_7z(
                 try:
                     with extracted.open("rb") as source:
                         target, size, digest = _write_stream(
-                            source, max_file_bytes, consumed, max_total_bytes
+                            source,
+                            max_file_bytes,
+                            consumed,
+                            max_total_bytes,
+                            compressed_bytes=compressed,
+                            max_compression_ratio=max_compression_ratio,
                         )
+                except ArchiveBombError:
+                    # 伪造头绕过元数据预检时，实际字节计数仍会命中并终止整包。
+                    raise
                 except ArchiveError as exc:
                     result.skipped.append({"file_name": display, "reason": str(exc)})
                     continue
@@ -305,6 +376,7 @@ def expand_archive(
     max_file_bytes: int,
     max_total_bytes: int,
     max_entries: int,
+    max_compression_ratio: int = 100,
 ) -> ArchiveResult:
     """把压缩包展开成待入库文件；整个包不可用时抛 ArchiveError。"""
     if suffix == "zip":
@@ -314,6 +386,7 @@ def expand_archive(
             max_file_bytes=max_file_bytes,
             max_total_bytes=max_total_bytes,
             max_entries=max_entries,
+            max_compression_ratio=max_compression_ratio,
         )
     if suffix == "7z":
         return _expand_7z(
@@ -322,5 +395,6 @@ def expand_archive(
             max_file_bytes=max_file_bytes,
             max_total_bytes=max_total_bytes,
             max_entries=max_entries,
+            max_compression_ratio=max_compression_ratio,
         )
     raise ArchiveError(f"不支持的压缩格式 .{suffix}")

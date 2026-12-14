@@ -308,8 +308,9 @@ async def upload_files(
                     archive.suffix,
                     allowed=settings.allowed_extensions,
                     max_file_bytes=settings.max_upload_size_mb * 1024 * 1024,
-                    max_total_bytes=settings.max_archive_unpacked_mb * 1024 * 1024,
+                    max_total_bytes=settings.max_archive_uncompressed_mb * 1024 * 1024,
                     max_entries=settings.max_archive_entries,
+                    max_compression_ratio=settings.max_archive_compression_ratio,
                 )
             except ArchiveError as exc:
                 rejected.append({"file_name": archive.file_name, "reason": str(exc)})
