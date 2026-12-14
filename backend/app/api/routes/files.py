@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -10,7 +10,7 @@ from app.core.config import settings
 from app.db.session import get_db
 from app.models import Company, DocumentPage, OriginalFile, User
 from app.models.enums import FileKind, FileParseStatus
-from app.services import access_service, audit, file_service
+from app.services import access_service, audit, bulk_import_service, file_service
 from app.storage import get_storage
 from app.workers import dispatch
 
@@ -80,6 +80,61 @@ async def _finish_upload(db: Session, result: dict, company: Company | None, kin
         "archives": result.get("archives") or [],
         "message": f"已上传 {len(items)} 份{label}",
     }
+
+
+def _discard_staged_archive(result) -> None:
+    for item in result.documents:
+        item.temp_path.unlink(missing_ok=True)
+
+
+@router.post("/projects/{project_id}/bulk-import/preview")
+async def bulk_import_preview(
+    project_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """预览压缩包内的一级分组候选企业；不写库、不保留临时文件。"""
+    project = get_project(db, project_id, user, access_service.MANAGE)
+    try:
+        result = await bulk_import_service.stage_archive_upload(file)
+    except bulk_import_service.BulkImportError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
+        return bulk_import_service.preview(db, project, result)
+    finally:
+        _discard_staged_archive(result)
+
+
+@router.post("/projects/{project_id}/bulk-import")
+async def bulk_import(
+    project_id: str,
+    file: UploadFile = File(...),
+    mapping: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """按压缩包分组自动建企/复用企业，逐份入库并排队解析。"""
+    project = get_project(db, project_id, user, access_service.MANAGE)
+    try:
+        result = await bulk_import_service.stage_archive_upload(file)
+    except bulk_import_service.BulkImportError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
+        payload = bulk_import_service.import_archive(
+            db, project, result, mapping_raw=mapping, actor=user
+        )
+    except bulk_import_service.BulkImportError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        _discard_staged_archive(result)
+    for file_id in payload["file_ids"]:
+        dispatch.enqueue_parse(file_id)
+    payload["message"] = (
+        f"已创建 {payload['created_companies']} 家企业、"
+        f"入库 {payload['imported_files']} 份文件"
+    )
+    return payload
 
 
 @router.post("/projects/{project_id}/tender-files", status_code=201)

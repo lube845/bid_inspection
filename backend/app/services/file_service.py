@@ -228,6 +228,29 @@ def _persist_staged_file(
     return record
 
 
+def persist_staged_file(
+    db: Session,
+    project: Project,
+    company: Company | None,
+    kind: str,
+    item: _StagedUpload | StagedArchiveFile,
+    actor: User | None = None,
+    *,
+    commit: bool = True,
+) -> OriginalFile:
+    """公开入口：把已展开的临时文件入库（批量导入复用同一逻辑）。"""
+    return _persist_staged_file(
+        db, project, company, kind, item, actor=actor, commit=commit
+    )
+
+
+async def stage_upload_to_temp(
+    upload: UploadFile, max_size: int, *, allow_archive: bool = False
+) -> tuple[str, int, str, str]:
+    """公开入口：上传流落临时文件并做魔数校验（批量导入预览/导入复用）。"""
+    return await _stream_to_temp(upload, max_size, allow_archive=allow_archive)
+
+
 async def create_file(
     db: Session,
     project: Project,
