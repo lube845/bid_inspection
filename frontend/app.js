@@ -2,12 +2,60 @@
 const API = "/api/v1";
 
 const state = {
-  token: localStorage.getItem("bid_token") || "",
-  user: JSON.parse(localStorage.getItem("bid_user") || "null"),
+  authenticated: false,
+  user: null,
   lastProjectId: localStorage.getItem("bid_last_project") || "",
   // 当前项目的权限级别（viewer / reviewer / manager），由项目页加载时写入
   projectRole: null,
 };
+/* 清理历史版本留在 localStorage 中的明文令牌，统一使用 HttpOnly Cookie 认证 */
+try { localStorage.removeItem("bid_token"); } catch (_) { /* ignore */ }
+
+/* 会话活跃续期与空闲超时自动登出（纯内网安全基线） */
+const SESSION_IDLE_MS = 30 * 60 * 1000;
+const SESSION_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+let sessionLastActivity = Date.now();
+let sessionLastRefresh = 0;
+let sessionGuardTimer = null;
+
+function markSessionActivity() {
+  sessionLastActivity = Date.now();
+}
+
+function startSessionGuard() {
+  stopSessionGuard();
+  sessionLastActivity = Date.now();
+  sessionLastRefresh = Date.now();
+  ["click", "keydown", "mousemove", "scroll"].forEach((evt) => {
+    window.addEventListener(evt, markSessionActivity, { passive: true });
+  });
+  sessionGuardTimer = window.setInterval(async () => {
+    if (!state.authenticated) return;
+    const now = Date.now();
+    if (now - sessionLastActivity >= SESSION_IDLE_MS) {
+      toast("长时间未操作，已自动退出登录", "error");
+      logout();
+      return;
+    }
+    if (now - sessionLastRefresh >= SESSION_REFRESH_INTERVAL_MS) {
+      sessionLastRefresh = now;
+      try {
+        const refreshed = await api("/auth/refresh", { method: "POST", allow401: true });
+        if (refreshed?.user) state.user = refreshed.user;
+      } catch (_) { /* 续期失败由下次正常请求 401 处理 */ }
+    }
+  }, 60 * 1000);
+}
+
+function stopSessionGuard() {
+  if (sessionGuardTimer) {
+    clearInterval(sessionGuardTimer);
+    sessionGuardTimer = null;
+  }
+  ["click", "keydown", "mousemove", "scroll"].forEach((evt) => {
+    window.removeEventListener(evt, markSessionActivity);
+  });
+}
 
 /* 纯工具函数与文案映射由 /js/utils.js 提供（无构建步骤，命名空间 window.BidUI） */
 const {
@@ -108,7 +156,7 @@ function uploadWithProgress(path, files, onProgress) {
     files.forEach((file) => form.append("files", file));
     const xhr = new XMLHttpRequest();
     xhr.open("POST", API + path);
-    if (state.token) xhr.setRequestHeader("Authorization", `Bearer ${state.token}`);
+    xhr.withCredentials = true;
     xhr.upload.addEventListener("progress", (event) => {
       if (event.lengthComputable && onProgress) onProgress(event.loaded / event.total);
     });
@@ -253,7 +301,6 @@ const API_GET_TTL = 1200;
 async function api(path, options = {}) {
   const method = options.method || "GET";
   const headers = { ...(options.headers || {}) };
-  if (state.token) headers.Authorization = `Bearer ${state.token}`;
   let body = options.body;
   if (body && !(body instanceof FormData)) {
     headers["Content-Type"] = "application/json";
@@ -267,7 +314,7 @@ async function api(path, options = {}) {
     /* 写操作后清空 GET 缓存，保证页面看到最新数据 */
     apiGetCache.clear();
   }
-  const response = await fetch(API + path, { method, headers, body });
+  const response = await fetch(API + path, { method, headers, body, credentials: "same-origin" });
   /* 登录接口的 401 是「账号或密码错误」，不是会话过期：这类请求要原样把
      后端 detail 透出，绝不能触发 logout() 覆盖成过期提示。 */
   if (response.status === 401 && !options.allow401) {
@@ -377,34 +424,35 @@ function showApp() {
   }
   const mobile = $("#mobile-user");
   if (mobile) mobile.textContent = name;
+  const isAdmin = Boolean(state.user && state.user.role === "admin");
+  $$("[data-admin-only]").forEach((el) => el.classList.toggle("hidden", !isAdmin));
 }
 let loggingOut = false;
 function logout() {
-  /* 先吊销服务端令牌（递增 token_version），再清除本地登录态。
-     即使请求失败也继续退出，但此时旧令牌仍有效，下一次请求会 401 并再次回到登录页。 */
+  /* 先吊销服务端令牌并清除 HttpOnly Cookie，再清理本地视图状态。 */
   if (loggingOut) return;
   loggingOut = true;
-  if (state.token) api("/auth/logout", { method: "POST" }).catch(() => {});
+  stopSessionGuard();
+  if (state.authenticated) api("/auth/logout", { method: "POST", allow401: true }).catch(() => {});
   closeEventStream();
   closeActiveModal();
   const modalRoot = $("#modal-root");
   if (modalRoot) modalRoot.innerHTML = "";
   document.body.classList.remove("modal-open");
+  document.body.classList.remove("viewer-focus-mode");
   /* 清空主内容，避免退出后旧页面 DOM（含用户列表等）仍留在页面中 */
   const main = $("#main");
   if (main) main.innerHTML = "";
   clearTimeout(pollTimer);
   pollTimer = null;
   apiGetCache.clear();
-  state.token = "";
+  state.authenticated = false;
   state.user = null;
   selectedCompanyByProject = {};
   localStorage.removeItem("bid_token");
   localStorage.removeItem("bid_user");
   showLogin();
   loggingOut = false;
-  /* 退出登录在路由中不做 401 二次处理：login 页的 401 不应再触发退出 */
-  state.token = "";
 }
 function navigate(hash) {
   if (location.hash === hash) route();
@@ -435,11 +483,11 @@ async function route() {
   /* #/login 不是页面路由：未登录时本来就在登录视图；已登录时视为「回首页」。
      否则登录成功后地址栏停在 #/login，主区域显示「页面不存在」。 */
   if (path === "/login") {
-    if (!state.token) { showLogin(); return; }
+    if (!state.authenticated) { showLogin(); return; }
     location.replace("#/workbench");
     return;
   }
-  if (!state.token) { showLogin(); return; }
+  if (!state.authenticated) { showLogin(); return; }
   showApp();
   const main = $("#main");
   if (!main) return;
@@ -462,6 +510,9 @@ async function route() {
     } else if (path === "/settings") {
       setNav("settings");
       await renderSettingsPage();
+    } else if (path === "/ops") {
+      setNav("ops");
+      await renderOpsPageView();
     } else if (path === "/audit") {
       setNav("audit");
       await renderAuditPage();
@@ -3550,10 +3601,6 @@ function reviewFormHtml(evidence) {
       <button class="btn small" data-review-status="undecided">暂不判断</button>
       ${revoke}
     </div>
-    <label class="small" style="display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer">
-      <input type="checkbox" id="review-learn-template" />
-      同时加入行业模板库
-    </label>
     <div class="review-actions">
       <button class="btn small" id="review-next" type="button" disabled>${nextLabel}</button>
     </div>
@@ -3570,18 +3617,15 @@ function bindReviewForm(root, evidence, refresh) {
   const submit = async (button, status, comment) => {
     await withBusy(button, async () => {
       try {
-        const learn = status === "excluded" && $("#review-learn-template", root)?.checked;
         await api(`/evidences/${evidence.id}/review`, {
           method: "POST",
           body: {
             status,
             comment: comment || null,
-            learn_as_template: Boolean(learn),
-            template_scope: "project",
           },
         });
         toast(
-          learn ? "已保存并记为模板" : status === "pending" ? "审核结论已撤回" : "审核结论已保存",
+          status === "pending" ? "审核结论已撤回" : "审核结论已保存",
           "success",
         );
         await refresh();
@@ -3896,6 +3940,13 @@ async function renderSettingsPage() {
   await renderSystemRules(container);
 }
 
+async function renderOpsPageView() {
+  const main = $("#main");
+  const isAdmin = Boolean(state.user && state.user.role === "admin");
+  const container = pageShell(main, { title: "系统运维" });
+  await window.BidUI.renderOpsPage(container, { api, isAdmin, toast, confirmDialog, withBusy });
+}
+
 async function renderAuditPage() {
   const main = $("#main");
   const isAdmin = Boolean(state.user && state.user.role === "admin");
@@ -4162,11 +4213,10 @@ async function renderSystemRules(container) {
       </label>
     </div>
     <div class="rule-ocr-bar">
-      <span class="small">调用方式 <strong>百度智能云 OCR</strong></span>
-      <a class="small" href="https://cloud.baidu.com/doc/OCR/s/vk3h7y58v" target="_blank" rel="noopener">接口文档</a>
+      <span class="small">调用方式 <strong>${esc(params.ocr_provider === "http" ? "外部 OCR 容器（HTTP）" : "百度智能云 OCR")}</strong></span>
       <span class="spacer"></span>
       <span class="small muted">凭据 ${params.baidu_api_key ? "已配置" : "未配置"}</span>
-      <span class="small muted">单次上传 ≤ ${num(params.ocr_max_file_mb, 6)}MB，超出自动拆分</span>
+      <span class="small muted">单次上限 ${num(params.ocr_max_file_mb, 6)} MB</span>
       ${isAdmin ? `<button type="button" class="btn small" id="ocr-test">${icon("refresh")}测试连接</button>` : ""}
     </div>` : "";
 
@@ -4806,10 +4856,10 @@ $("#login-form").addEventListener("submit", async (event) => {
     try {
       const data = Object.fromEntries(new FormData(form).entries());
       const result = await api("/auth/login", { method: "POST", body: data, allow401: true });
-      state.token = result.access_token;
+      state.authenticated = true;
       state.user = result.user;
-      localStorage.setItem("bid_token", state.token);
       localStorage.setItem("bid_user", JSON.stringify(state.user));
+      startSessionGuard();
       showApp();
       /* 登录成功后统一回到工作台：地址栏残留的 #/login 或退出前的旧路由
          都可能指向登录页/不存在页，因此这里显式重置。 */
@@ -4888,17 +4938,21 @@ if (mainEl && typeof MutationObserver !== "undefined") {
 }
 
 (async function boot() {
-  if (!state.token) { showLogin(); return; }
   try {
-    const me = await api("/auth/me");
+    const me = await api("/auth/me", { allow401: true });
+    state.authenticated = true;
     state.user = me;
     localStorage.setItem("bid_user", JSON.stringify(me));
+    startSessionGuard();
     showApp();
     await route();
   } catch (error) {
-    /* 只有明确的 401 才清除登录态；网络抖动/网关异常时保留令牌并允许重试 */
+    /* 401 表示无有效 HttpOnly Cookie，直接展示登录页 */
     if (error.status === 401) {
-      logout();
+      state.authenticated = false;
+      state.user = null;
+      localStorage.removeItem("bid_user");
+      showLogin();
       return;
     }
     showApp();

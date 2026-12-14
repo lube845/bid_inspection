@@ -1737,3 +1737,20 @@ html { caret-color: var(--primary); scrollbar-color: #cbd5e1 transparent; scroll
 @media (max-width: 720px) {
   .task-kpi-grid, .task-dim-grid { grid-template-columns: 1fr; }
 }
+
+/* ============================================================
+   系统运维面板（仅管理员）
+   ============================================================ */
+.ops-toolbar {
+  display: flex; align-items: center; gap: 10px;
+  margin-bottom: 12px;
+}
+.kpi.kpi--static { cursor: default; }
+.kpi.kpi--static:hover { background: transparent; }
+.ops-key-list {
+  margin-top: 8px; padding: 8px 10px;
+  background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  white-space: pre-wrap; max-height: 160px; overflow: auto;
+}
+.ops-recover-form label { max-width: 280px; }
