@@ -42,8 +42,14 @@ class Settings(BaseSettings):
     s3_endpoint_url: str = ""
     s3_bucket: str = ""
     s3_region: str = ""
-    s3_access_key_id: str = ""
-    s3_secret_access_key: str = ""
+    # 主用变量名与 .env.example / compose 保持一致；同时兼容简写形式。
+    s3_access_key_id: str = Field(
+        default="", validation_alias=AliasChoices("S3_ACCESS_KEY_ID", "S3_ACCESS_KEY")
+    )
+    s3_secret_access_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("S3_SECRET_ACCESS_KEY", "S3_SECRET_KEY"),
+    )
     # 所有对象统一写入该前缀下，便于与其他系统共用 bucket。
     s3_prefix: str = ""
     # MinIO 等不支持 virtual-hosted-style 的服务需要设为 true。

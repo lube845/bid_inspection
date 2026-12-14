@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
 from pathlib import Path
 
 import pytest
 
+import app.api.routes.system as system_routes
 import app.storage as storage_pkg
 from app.core.config import settings
 from app.storage import get_storage
@@ -27,9 +29,22 @@ class FakeClientError(Exception):
 
 
 class FakeS3Client:
-    def __init__(self):
+    def __init__(self, buckets: set[str] | None = None):
         self.objects: dict[tuple[str, str], bytes] = {}
         self.calls: list[tuple] = []
+        self.buckets = buckets or {"bucket"}
+
+    def head_bucket(self, Bucket):
+        self.calls.append(("head_bucket", Bucket))
+        if Bucket not in self.buckets:
+            raise FakeClientError("NoSuchBucket", 404)
+        return {}
+
+    def list_objects_v2(self, Bucket, MaxKeys=1000):
+        self.calls.append(("list_objects_v2", Bucket))
+        if Bucket not in self.buckets:
+            raise FakeClientError("NoSuchBucket", 404)
+        return {"KeyCount": 0, "Contents": []}
 
     def upload_file(self, Filename, Bucket, Key, **kwargs):
         self.objects[(Bucket, Key)] = Path(Filename).read_bytes()
@@ -189,3 +204,154 @@ def test_factory_passes_s3_settings(monkeypatch, tmp_path):
         "prefix": "bid/",
         "force_path_style": True,
     }
+
+
+# --------------------------------------------------------------------------- 连通性检测接口
+
+
+def _login(client, username="admin", password="admin123"):
+    response = client.post(
+        "/api/v1/auth/login", json={"username": username, "password": password}
+    )
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+def test_check_connection_uses_head_bucket(tmp_path):
+    storage = _storage(tmp_path)
+    storage.check_connection()
+    assert ("head_bucket", "bucket") in storage._client.calls
+
+
+def test_check_connection_falls_back_to_list_objects(tmp_path):
+    class HeadUnsupportedClient(FakeS3Client):
+        def head_bucket(self, Bucket):
+            raise NotImplementedError("HeadBucket not supported")
+
+    client = HeadUnsupportedClient()
+    storage = S3Storage(bucket="bucket", client=client, cache_root=tmp_path)
+    storage.check_connection()
+    assert ("list_objects_v2", "bucket") in client.calls
+
+
+def test_check_connection_reports_missing_bucket(tmp_path):
+    storage = S3Storage(
+        bucket="missing-bucket", client=FakeS3Client(), cache_root=tmp_path
+    )
+    with pytest.raises(RuntimeError, match="Bucket 不存在"):
+        storage.check_connection()
+
+
+def test_storage_test_endpoint_local(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    root = tmp_path / "storage"
+    monkeypatch.setattr(settings, "storage_backend", "local")
+    monkeypatch.setattr(settings, "storage_root", str(root))
+
+    with TestClient(app) as client:
+        headers = _login(client)
+        response = client.post("/api/v1/system/storage/test", headers=headers)
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["ok"] is True
+    assert payload["backend"] == "local"
+    assert payload["target"] == str(root.resolve())
+    assert "读写正常" in payload["message"]
+    assert root.is_dir()
+    # 探针文件必须被清理
+    assert list(root.glob(".storage-probe-*")) == []
+
+
+class _FakeS3Storage:
+    bucket = "bid-bucket"
+    endpoint_url = "https://minio.local:9000"
+
+    def __init__(self, error: str | None = None):
+        self.error = error
+        self.checked = 0
+
+    def check_connection(self):
+        self.checked += 1
+        if self.error:
+            raise RuntimeError(self.error)
+
+
+def test_storage_test_endpoint_s3_success(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    fake = _FakeS3Storage()
+    monkeypatch.setattr(settings, "storage_backend", "s3")
+    monkeypatch.setattr(settings, "s3_bucket", fake.bucket)
+    monkeypatch.setattr(settings, "s3_endpoint_url", fake.endpoint_url)
+    monkeypatch.setattr(system_routes, "get_storage", lambda: fake)
+
+    with TestClient(app) as client:
+        headers = _login(client)
+        response = client.post("/api/v1/system/storage/test", headers=headers)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "ok": True,
+        "backend": "s3",
+        "target": "bid-bucket",
+        "endpoint": "https://minio.local:9000",
+        "message": "对象存储连接正常（Bucket：bid-bucket）",
+    }
+    assert fake.checked == 1
+
+
+def test_storage_test_endpoint_s3_failure(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    fake = _FakeS3Storage("凭据无效或无权访问该 Bucket")
+    monkeypatch.setattr(settings, "storage_backend", "s3")
+    monkeypatch.setattr(system_routes, "get_storage", lambda: fake)
+
+    with TestClient(app) as client:
+        headers = _login(client)
+        response = client.post("/api/v1/system/storage/test", headers=headers)
+
+    assert response.status_code == 400
+    assert "凭据无效" in response.json()["detail"]
+    assert fake.checked == 1
+
+
+def test_storage_overview_exposes_backend_and_masks_credentials(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    monkeypatch.setattr(settings, "storage_backend", "s3")
+    monkeypatch.setattr(settings, "s3_bucket", "bid-bucket")
+    monkeypatch.setattr(
+        settings, "s3_endpoint_url", "https://user:password@minio.local:9000"
+    )
+    monkeypatch.setattr(settings, "s3_region", "cn-east-1")
+    monkeypatch.setattr(settings, "s3_prefix", "bid/")
+    monkeypatch.setattr(settings, "s3_access_key_id", "AKIA-TEST")
+    monkeypatch.setattr(settings, "s3_secret_access_key", "SECRET-VALUE-XYZ")
+
+    with TestClient(app) as client:
+        headers = _login(client)
+        response = client.get("/api/v1/system/storage", headers=headers)
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["backend"] == "s3"
+    assert payload["s3"]["bucket"] == "bid-bucket"
+    assert payload["s3"]["endpoint"] == "https://minio.local:9000"
+    assert payload["s3"]["region"] == "cn-east-1"
+    assert payload["s3"]["prefix"] == "bid/"
+    assert payload["s3"]["credentials_configured"] is True
+
+    serialized = json.dumps(payload, ensure_ascii=False)
+    for secret in ("AKIA-TEST", "SECRET-VALUE-XYZ", "user:password"):
+        assert secret not in serialized

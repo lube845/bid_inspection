@@ -43,6 +43,28 @@ def _is_not_found_error(exc: BaseException) -> bool:
     return code in _NOT_FOUND_CODES or status == 404
 
 
+def _connection_error_message(exc: BaseException) -> str:
+    """把 S3 / 兼容服务的错误转成运维能直接看懂的中文原因。"""
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        code = str((response.get("Error") or {}).get("Code", ""))
+        status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+        if code in _NOT_FOUND_CODES or status == 404:
+            return "Bucket 不存在（请检查 S3_BUCKET 或先在对象存储中创建该桶）"
+        if code in {
+            "AccessDenied",
+            "InvalidAccessKeyId",
+            "SignatureDoesNotMatch",
+            "403",
+        } or status == 403:
+            return (
+                "凭据无效或无权访问该 Bucket（请检查 S3_ACCESS_KEY_ID / "
+                "S3_SECRET_ACCESS_KEY 与桶策略）"
+            )
+    text = str(exc).strip()
+    return text or exc.__class__.__name__
+
+
 def _build_client(
     *,
     endpoint_url: str | None,
@@ -106,6 +128,7 @@ class S3Storage(StorageBackend):
 
         self.bucket = bucket
         self.prefix = (prefix or "").strip().strip("/")
+        self.endpoint_url = (endpoint_url or "").strip()
         self.force_path_style = bool(force_path_style)
         self._client = client or _build_client(
             endpoint_url=(endpoint_url or "").strip() or None,
@@ -118,6 +141,26 @@ class S3Storage(StorageBackend):
             cache_root or Path(tempfile.gettempdir()) / "bid-inspection-s3-cache"
         )
         self.cache_root.mkdir(parents=True, exist_ok=True)
+
+    # -- connectivity --------------------------------------------------------
+    def check_connection(self) -> None:
+        """校验 Endpoint / 凭据 / Bucket 是否可用（只读探测）。
+
+        ``head_bucket`` 最轻量；部分 S3 兼容实现不支持该方法时退化为
+        ``list_objects_v2(MaxKeys=1)``。两者都失败时抛出带清晰原因的错误。
+        """
+        last_error: Exception | None = None
+        for probe in (
+            lambda: self._client.head_bucket(Bucket=self.bucket),
+            lambda: self._client.list_objects_v2(Bucket=self.bucket, MaxKeys=1),
+        ):
+            try:
+                probe()
+                return
+            except Exception as exc:  # 记录最后一次失败原因（boto3 / mock 均适用）
+                last_error = exc
+        assert last_error is not None
+        raise RuntimeError(_connection_error_message(last_error)) from last_error
 
     # -- key / cache helpers -------------------------------------------------
     def _object_key(self, key: str) -> str:

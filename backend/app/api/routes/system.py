@@ -1,7 +1,12 @@
+import os
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import error_response, get_current_user, parse_date_bound, require_admin
+from app.core.config import settings
 from app.db.session import get_db
 from app.models import User
 from app.models.enums import UserRole
@@ -16,6 +21,7 @@ from app.schemas.system import (
     UserUpdate,
 )
 from app.services import audit, ocr, rule_service, storage_maintenance, system_service, task_recovery
+from app.storage import get_storage
 
 router = APIRouter(prefix="/system", tags=["system"])
 
@@ -264,13 +270,94 @@ def runtime_metrics(
     return system_service.runtime_metrics(db)
 
 
+def _safe_endpoint(url: str) -> str:
+    """脱敏 endpoint：即便误配成 ``https://user:pass@host`` 也不回传凭据。"""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parts = urlsplit(raw)
+    if parts.username is None and parts.password is None:
+        return raw
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return urlunsplit(parts._replace(netloc=host))
+
+
+def _s3_summary() -> dict:
+    """运维面板用的 S3 配置概要（只含非敏感字段）。"""
+    return {
+        "bucket": settings.s3_bucket,
+        "endpoint": _safe_endpoint(settings.s3_endpoint_url),
+        "region": settings.s3_region,
+        "prefix": settings.s3_prefix,
+        "force_path_style": settings.s3_force_path_style,
+        "configured": bool(settings.s3_bucket),
+        "credentials_configured": bool(
+            settings.s3_access_key_id and settings.s3_secret_access_key
+        ),
+    }
+
+
 @router.get("/storage")
 def storage_overview(
     db: Session = Depends(get_db),
     user: User = Depends(require_admin),
 ) -> dict:
-    """查看本地存储占用、数据库引用与孤儿文件统计。"""
-    return storage_maintenance.storage_stats(db)
+    """查看存储占用、数据库引用与孤儿文件统计，并带出当前存储后端概要。"""
+    stats = storage_maintenance.storage_stats(db)
+    stats["backend"] = settings.storage_backend
+    stats["s3"] = _s3_summary()
+    return stats
+
+
+@router.post("/storage/test")
+def test_storage_connection(
+    user: User = Depends(require_admin),
+) -> dict:
+    """检测当前存储后端是否可读写 / 可连通（管理员）。
+
+    - local：在存储根目录写入并删除临时探针文件；
+    - s3：通过 ``head_bucket``（必要时退化为 ``list_objects_v2``）验证
+      Endpoint、凭据与 Bucket 是否可用。
+    """
+    backend = (settings.storage_backend or "local").strip().lower()
+    if backend == "local":
+        root = Path(settings.storage_root).resolve()
+        probe = root / f".storage-probe-{os.getpid()}-{os.urandom(4).hex()}"
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            payload = b"bid-storage-probe"
+            probe.write_bytes(payload)
+            if probe.read_bytes() != payload:
+                raise OSError("探针文件内容校验失败")
+        except OSError as exc:
+            raise HTTPException(400, f"本地存储目录不可读写：{exc}") from exc
+        finally:
+            probe.unlink(missing_ok=True)
+        return {
+            "ok": True,
+            "backend": "local",
+            "target": str(root),
+            "message": "本地存储目录读写正常",
+        }
+
+    try:
+        storage = get_storage()
+        storage.check_connection()
+    except Exception as exc:
+        reason = str(exc).strip() or exc.__class__.__name__
+        raise HTTPException(400, f"对象存储连通性检测失败：{reason}") from exc
+
+    bucket = getattr(storage, "bucket", settings.s3_bucket)
+    endpoint = getattr(storage, "endpoint_url", "") or settings.s3_endpoint_url
+    return {
+        "ok": True,
+        "backend": "s3",
+        "target": bucket,
+        "endpoint": endpoint,
+        "message": f"对象存储连接正常（Bucket：{bucket}）",
+    }
 
 
 @router.post("/storage/cleanup")
