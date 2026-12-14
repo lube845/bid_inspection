@@ -574,7 +574,7 @@ def _login(client, username="admin", password="admin123"):
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
-def test_rules_api_masks_secrets_for_analyst(db):
+def test_rules_api_requires_admin(db):
     from fastapi.testclient import TestClient
 
     from app.core.security import hash_password
@@ -604,13 +604,8 @@ def test_rules_api_masks_secrets_for_analyst(db):
 
     with TestClient(app) as client:
         headers = _login(client, "A001", "secret")
-        payload = client.get("/api/v1/system/rules", headers=headers).json()
-        ocr_dimension = next(
-            item for item in payload["dimensions"] if item["dimension"] == "ocr"
-        )
-        assert ocr_dimension["active"]["params"]["baidu_api_key"] == rule_service.SECRET_MASK
-        assert "ak-real" not in json.dumps(payload, ensure_ascii=False)
-        assert payload["can_edit"] is False
+        # 非管理员不能读取系统规则
+        assert client.get("/api/v1/system/rules", headers=headers).status_code == 403
         # 非管理员不能新建规则版本
         created = client.post(
             "/api/v1/system/rules/versions",
@@ -618,6 +613,14 @@ def test_rules_api_masks_secrets_for_analyst(db):
             headers=headers,
         )
         assert created.status_code == 403
+        # 管理员可以读取系统规则
+        admin_headers = _login(client)
+        payload = client.get("/api/v1/system/rules", headers=admin_headers).json()
+        ocr_dimension = next(
+            item for item in payload["dimensions"] if item["dimension"] == "ocr"
+        )
+        assert ocr_dimension["active"]["params"]["baidu_api_key"] == "ak-real"
+        assert payload["can_edit"] is True
 
 
 def test_ocr_test_endpoint_requires_admin(db):

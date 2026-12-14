@@ -261,9 +261,10 @@ def test_rule_version_endpoints_require_admin():
         )
         assert forbidden.status_code == 403
 
-        # 规则读取对所有登录用户开放
-        allowed = client.get("/api/v1/system/rules", headers=analyst_headers)
-        assert allowed.status_code == 200
+        # 规则读取仅系统管理员开放
+        assert client.get("/api/v1/system/rules", headers=headers).status_code == 200
+        forbidden_read = client.get("/api/v1/system/rules", headers=analyst_headers)
+        assert forbidden_read.status_code == 403
         # 操作日志仅管理员可见
         assert client.get("/api/v1/system/logs", headers=analyst_headers).status_code == 403
 

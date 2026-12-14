@@ -5,7 +5,7 @@ from urllib.parse import urlsplit, urlunsplit
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from app.api.deps import error_response, get_current_user, parse_date_bound, require_admin
+from app.api.deps import error_response, parse_date_bound, require_admin
 from app.core.config import settings
 from app.db.session import get_db
 from app.models import User
@@ -47,11 +47,11 @@ OCR_PROVIDERS = [
 @router.get("/rules")
 def list_rules(
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_admin),
 ) -> dict:
-    """当前生效规则 + 版本历史（分析人员也需要查看当前生效规则）。
+    """当前生效规则 + 版本历史（仅系统管理员可见）。
 
-    OCR 凭据属于敏感配置：非管理员只能看到脱敏后的占位符。
+    规则与 OCR/Semantic 凭据均属于系统配置，非管理员不应读取。
     """
     include_secrets = user.role == UserRole.ADMIN.value
     versions = rule_service.list_versions(db)

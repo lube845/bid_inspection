@@ -4108,7 +4108,12 @@ function pageShell(main, { title, sub = "" }) {
 }
 
 async function renderSettingsPage() {
+  const isAdmin = Boolean(state.user && state.user.role === "admin");
   const container = pageShell($("#main"), { title: "系统配置" });
+  if (!isAdmin) {
+    container.innerHTML = `<div class="info-box">系统配置需要系统管理员权限。</div>`;
+    return;
+  }
   await renderSystemRules(container);
 }
 
