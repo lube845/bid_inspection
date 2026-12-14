@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_optional_current_user
 from app.core.config import settings
 from app.core.security import create_access_token, verify_password
 from app.db.session import get_db
@@ -82,6 +82,33 @@ def _user_payload(user: User, *, warn_default_password: bool = False) -> dict:
     return payload
 
 
+def _set_auth_cookie(response: Response, token: str) -> None:
+    """种下 HttpOnly 登录 Cookie。
+
+    纯内网 HTTP 部署默认 ``secure=False``；同一套代码在 HTTPS 反向代理后
+    把 ``AUTH_COOKIE_SECURE`` 设为 true 即可，无需改代码。
+    """
+    response.set_cookie(
+        key=settings.auth_cookie_name,
+        value=token,
+        max_age=settings.access_token_expire_minutes * 60,
+        httponly=True,
+        samesite=settings.auth_cookie_samesite,
+        secure=settings.auth_cookie_secure,
+        path="/",
+    )
+
+
+def _clear_auth_cookie(response: Response) -> None:
+    response.delete_cookie(
+        key=settings.auth_cookie_name,
+        path="/",
+        httponly=True,
+        samesite=settings.auth_cookie_samesite,
+        secure=settings.auth_cookie_secure,
+    )
+
+
 def _token_response(user: User, password: str | None = None) -> TokenResponse:
     # 仍在使用部署配置里的初始口令时下发告警标记，前端引导立即修改密码。
     # 只比较口令本身，不落库明文。
@@ -103,7 +130,10 @@ def _token_response(user: User, password: str | None = None) -> TokenResponse:
 
 @router.post("/login", response_model=TokenResponse)
 def login(
-    payload: LoginRequest, request: Request, db: Session = Depends(get_db)
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
 ) -> TokenResponse:
     user = _login_with_rate_limit(db, request, payload.username, payload.password)
     audit.log_audit(
@@ -116,12 +146,16 @@ def login(
         entity_name=user.username,
     )
     db.commit()
-    return _token_response(user, payload.password)
+    result = _token_response(user, payload.password)
+    # JSON 令牌保持原样（兼容既有脚本与测试），同时为浏览器种下 HttpOnly Cookie。
+    _set_auth_cookie(response, result.access_token)
+    return result
 
 
 @router.post("/token", response_model=TokenResponse, include_in_schema=False)
 def login_form(
     request: Request,
+    response: Response,
     form: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ) -> TokenResponse:
@@ -136,28 +170,47 @@ def login_form(
         entity_name=user.username,
     )
     db.commit()
-    return _token_response(user, form.password)
+    result = _token_response(user, form.password)
+    _set_auth_cookie(response, result.access_token)
+    return result
+
+
+@router.post("/refresh", response_model=TokenResponse)
+def refresh(
+    response: Response, user: User = Depends(get_current_user)
+) -> TokenResponse:
+    """用当前有效的 Bearer / Cookie 换发新令牌，并刷新 Cookie 有效期。"""
+    result = _token_response(user)
+    _set_auth_cookie(response, result.access_token)
+    return result
 
 
 @router.post("/logout")
-def logout(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
-    """退出登录：递增令牌版本号，立即吊销该账号已签发的全部令牌与票据。
+def logout(
+    response: Response,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(get_optional_current_user),
+) -> dict:
+    """退出登录：清除认证 Cookie，并在已登录时吊销该账号的全部令牌与票据。
 
     无状态 JWT 无法逐条撤回，令牌版本号是等价的撤销机制——旧令牌里的
-    ``tv`` 与数据库中的版本对不上，后续请求一律 401。
+    ``tv`` 与数据库中的版本对不上，后续请求一律 401。未登录时也返回成功，
+    保证退出操作可重复调用、Cookie 一定被清除。
     """
-    user.token_version = int(user.token_version or 0) + 1
-    audit.log_audit(
-        db,
-        "auth.logout",
-        "app_user",
-        user.id,
-        user,
-        {"username": user.username, "token_version": user.token_version},
-        entity_name=user.username,
-    )
-    db.commit()
-    return {"message": "已退出登录"}
+    if user is not None:
+        user.token_version = int(user.token_version or 0) + 1
+        audit.log_audit(
+            db,
+            "auth.logout",
+            "app_user",
+            user.id,
+            user,
+            {"username": user.username, "token_version": user.token_version},
+            entity_name=user.username,
+        )
+        db.commit()
+    _clear_auth_cookie(response)
+    return {"ok": True}
 
 
 @router.get("/me")

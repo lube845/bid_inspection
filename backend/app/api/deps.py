@@ -1,8 +1,9 @@
 from datetime import datetime, time, timezone
 
-from fastapi import Depends, Header, HTTPException, Query, status
+from fastapi import Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.security import decode_access_token, decode_scoped_ticket
 from app.db.session import SessionLocal, get_db
 from app.models import Company, Project, User
@@ -75,28 +76,59 @@ def _user_from_token(token: str | None, db: Session) -> User:
     return user
 
 
+def _extract_token(request: Request, authorization: str | None) -> str | None:
+    """优先 Bearer，缺失时回退到 HttpOnly Cookie。
+
+    浏览器自动携带 Cookie，脚本 / 旧客户端继续用 Authorization；
+    两者同时存在时 Bearer 优先，避免过期 Cookie 覆盖显式传入的令牌。
+    """
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip() or None
+    return request.cookies.get(settings.auth_cookie_name) or None
+
+
 def get_current_user(
+    request: Request,
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> User:
-    token = None
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization[7:].strip()
-    return _user_from_token(token, db)
+    return _user_from_token(_extract_token(request, authorization), db)
+
+
+def get_optional_current_user(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> User | None:
+    """用于「已登录则记录、未登录也放行」的接口（如退出登录）。
+
+    令牌缺失、过期或已撤销一律视为未登录，不阻断请求；这样退出登录可以
+    重复调用，且 Cookie 一定会被清除。
+    """
+    token = _extract_token(request, authorization)
+    if not token:
+        return None
+    try:
+        return _user_from_token(token, db)
+    except HTTPException:
+        return None
 
 
 def get_file_access_user(
     file_id: str,
+    request: Request,
     ticket: str | None = Query(default=None, description="文件预览的短期访问票据"),
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> User:
-    """文件预览认证：优先用 Authorization，其次校验限定到该文件的短期票据。
+    """文件预览认证：优先 Authorization / Cookie，其次校验限定到该文件的短期票据。
 
-    URL 中不再接受长期登录 JWT，避免令牌进入浏览器历史、Referer 与访问日志。
+    URL 中不再接受长期登录 JWT，避免令牌进入浏览器历史、Referer 与访问日志；
+    浏览器同源预览可直接复用 HttpOnly Cookie。
     """
-    if authorization and authorization.lower().startswith("bearer "):
-        return _user_from_token(authorization[7:].strip(), db)
+    token = _extract_token(request, authorization)
+    if token:
+        return _user_from_token(token, db)
     payload = decode_scoped_ticket(ticket, "file", file_id)
     if not payload:
         raise HTTPException(
@@ -107,17 +139,19 @@ def get_file_access_user(
 
 def get_export_user(
     project_id: str,
+    request: Request,
     ticket: str | None = Query(default=None, description="报告导出的短期访问票据"),
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> User:
-    """报告导出认证：优先 Authorization，其次校验限定到该项目的短期票据。
+    """报告导出认证：优先 Authorization / Cookie，其次校验限定到该项目的短期票据。
 
     报告可能通过浏览器原生下载/新窗口打开，URL 中不能放长期登录 JWT；
     票据用途固定为 ``export``，且只能用于对应项目。
     """
-    if authorization and authorization.lower().startswith("bearer "):
-        return _user_from_token(authorization[7:].strip(), db)
+    token = _extract_token(request, authorization)
+    if token:
+        return _user_from_token(token, db)
     payload = decode_scoped_ticket(ticket, "export", project_id)
     if not payload:
         raise HTTPException(
@@ -128,9 +162,21 @@ def get_export_user(
 
 def get_stream_user(
     project_id: str,
+    request: Request,
     ticket: str | None = Query(default=None, description="SSE 的短期访问票据"),
 ) -> User:
-    """SSE 认证：校验限定到项目的短期票据，校验完立即释放数据库连接。"""
+    """SSE 认证：优先 Cookie，其次校验限定到项目的短期票据。
+
+    EventSource 无法自定义请求头，但同源请求会自动携带 HttpOnly Cookie；
+    票据仍保留给跨域或特殊客户端。校验完立即释放数据库连接。
+    """
+    cookie_token = request.cookies.get(settings.auth_cookie_name)
+    if cookie_token:
+        db = SessionLocal()
+        try:
+            return _user_from_token(cookie_token, db)
+        finally:
+            db.close()
     payload = decode_scoped_ticket(ticket, "events", project_id)
     if not payload:
         raise HTTPException(

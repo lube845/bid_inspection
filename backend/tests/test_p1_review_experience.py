@@ -193,6 +193,8 @@ def test_docx_export_endpoint_supports_bearer_and_scoped_ticket(db):
         assert ticket_download.status_code == 200
         assert ticket_download.content[:2] == b"PK"
 
+        # 清掉登录 Cookie，确保这里验证的是票据本身而不是 Cookie 认证
+        client.cookies.clear()
         invalid = client.get(
             f"/api/v1/projects/{project.id}/export-docx?ticket=not-a-ticket"
         )
@@ -243,6 +245,8 @@ def test_risk_graph_returns_nodes_edges_and_clusters(db):
         assert len(payload["edges"]) == 1
         assert payload["clusters"][0]["name"] == "疑似团伙 1"
 
+        # 清掉登录 Cookie，验证未认证请求会被拒绝
+        client.cookies.clear()
         assert client.get(f"/api/v1/projects/{project.id}/risk-graph").status_code == 401
         assert client.get("/api/v1/projects/not-found/risk-graph", headers=headers).status_code == 404
 
@@ -291,6 +295,8 @@ def test_pdf_preview_uses_file_ticket_and_inline_headers(db):
         export_ticket = client.post(
             f"/api/v1/projects/{project.id}/export-docx/ticket", headers=headers
         ).json()["ticket"]
+        # 清掉登录 Cookie，确保验证的是票据用途而不是 Cookie 认证
+        client.cookies.clear()
         wrong_purpose = client.get(f"/api/v1/files/{pdf.id}/preview?ticket={export_ticket}")
         assert wrong_purpose.status_code == 401
 

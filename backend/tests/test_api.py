@@ -33,5 +33,7 @@ def test_health_login_and_project_creation():
         assert listed.status_code == 200
         assert any(item["id"] == project["id"] for item in listed.json()["items"])
 
+        # 登录已种下 HttpOnly Cookie，先清掉再验证未认证请求会被拒绝
+        client.cookies.clear()
         unauthorized = client.get("/api/v1/projects")
         assert unauthorized.status_code == 401
