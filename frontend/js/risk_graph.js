@@ -147,7 +147,7 @@
 
   function graphDetailHtml(edge, project) {
     if (!edge) {
-      return `<div class="small muted">点击或悬停图谱中的连线，查看该企业组合的异常摘要并进入三栏复核。</div>`;
+      return `<div class="small muted">请选择连线或节点</div>`;
     }
     const dims = graphEdgeDimensions(edge);
     const counts = edge.evidence_counts || {};
@@ -179,14 +179,14 @@
     }).join("");
     return `<div class="rg-detail-head"><strong>${esc(node.name)}</strong>${riskPill(node.max_risk)}</div>
     <div class="small muted" style="margin-top:6px">${num(node.evidence_count)} 条关联证据${node.cluster_id ? " · 已归入疑似围标团伙" : ""}</div>
-    ${links ? `<div class="rg-peer-list">${links}</div>` : `<div class="rg-detail-summary">该企业暂无关联异常连线。</div>`}`;
+    ${links ? `<div class="rg-peer-list">${links}</div>` : `<div class="small muted" style="margin-top:8px">暂无关联连线</div>`}`;
   }
 
   function riskGraphCard(project, graph) {
     if (!graph || !(graph.nodes || []).length) {
       return `<div class="card" id="risk-graph-card" style="margin-top:16px">
       <h2>围标团伙关系图谱</h2>
-      <div class="empty">本次分析暂无可用于关系图谱的企业组合。</div>
+      <div class="empty">暂无图谱数据</div>
     </div>`;
     }
     const nodes = graph.nodes || [];
@@ -214,10 +214,7 @@
     </div>` : "";
     return `<div class="card" id="risk-graph-card" style="margin-top:16px">
     <div class="rg-head">
-      <div>
-        <h2 style="margin:0">围标团伙关系图谱</h2>
-        <div class="small muted" style="margin-top:4px">卡片为参与企业，连线为异常组合，虚线框表示疑似围标团伙。点击连线直接进入三栏复核。</div>
-      </div>
+      <h2 style="margin:0">围标团伙关系图谱</h2>
       <div class="rg-legend" aria-hidden="true">
         ${["high", "medium", "low"].map((level) => `<span class="rg-legend-item"><i class="rg-legend-dot rg-risk-${level}"></i>${RISK[level]}风险</span>`).join("")}
       </div>

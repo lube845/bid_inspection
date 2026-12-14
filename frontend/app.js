@@ -601,7 +601,7 @@ async function renderProjects() {
 
   main.innerHTML = `
     <div class="page-head">
-      <div><h1>项目管理</h1><div class="sub">共 ${data.total} 个项目 · 单个项目最多 20 家投标企业</div></div>
+      <div><h1>项目管理</h1><div class="sub">共 ${data.total} 个项目</div></div>
       <button class="btn primary" id="create-project">${icon("plus")}创建项目</button>
     </div>
     <div class="card">
@@ -630,8 +630,8 @@ async function renderProjects() {
       ${rows
         ? `<table><thead><tr><th>项目名称</th><th>我的权限</th><th>企业数</th><th>文件数</th><th>项目状态</th><th>最近分析</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`
         : hasFilters
-          ? `<div class="empty">没有符合当前筛选条件的项目。<button class="btn small" id="filter-reset-empty">${icon("refresh")}清除筛选条件</button></div>`
-          : `<div class="empty">暂无项目，创建第一个项目开始整理标书资料。<button class="btn primary" id="empty-create-project">${icon("plus")}创建项目</button></div>`}
+          ? `<div class="empty">无匹配项目<button class="btn small" id="filter-reset-empty">${icon("refresh")}重置筛选</button></div>`
+          : `<div class="empty">暂无项目<button class="btn primary" id="empty-create-project">${icon("plus")}创建项目</button></div>`}
     </div>`;
 
   let searchTimer = null;
@@ -810,27 +810,16 @@ async function renderProjectPermissions(container, project, perms) {
 
   container.innerHTML = `
     <div class="card">
-      <div class="row" style="margin-bottom:12px">
+      <div class="row" style="margin-bottom:14px">
         <h2 style="margin:0">权限管理</h2>
-        <span class="small muted">项目默认只有创建者可见；分享后对方才能看到，并按所选级别操作</span>
+        <span class="pill ${esc(data.my_role || "none")}">我的权限：${esc(PROJECT_ROLE[data.my_role] || "无")}</span>
+        ${data.is_system_admin ? `<span class="small muted">系统管理员</span>` : data.is_owner ? `<span class="small muted">创建者</span>` : ""}
         <span class="spacer"></span>
         ${canManage ? `<button class="btn primary" id="share-project">${icon("users")}分享项目</button>` : ""}
       </div>
-      <div class="info-box" style="margin-bottom:14px">
-        我的权限：<strong>${esc(PROJECT_ROLE[data.my_role] || "无")}</strong>
-        ${data.is_system_admin ? "（系统管理员对所有项目拥有管理权限）" : ""}${data.is_owner ? "（项目创建者）" : ""}
-      </div>
       ${rows
         ? `<div class="table-scroll"><table><thead><tr><th>成员</th><th class="col-secondary">邮箱</th><th>权限</th><th>加入时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`
-        : `<div class="empty">还没有分享给其他用户。</div>`}
-      <div class="small muted" style="margin-top:12px">
-        权限逐级包含（管理 ⊃ 审批 ⊃ 查看），且不能授予高于自己的级别。
-        <ul class="small" style="margin:8px 0 0;padding-left:18px">
-          <li><strong>查看</strong>：看项目全部内容与导出，不能审核或改动</li>
-          <li><strong>审批</strong>：查看 + 审核证据、按线索审核</li>
-          <li><strong>管理</strong>：审批 + 改项目设置、管企业与文件、导入报价、发起分析、继续分享</li>
-        </ul>
-      </div>
+        : `<div class="empty">暂无共享成员</div>`}
     </div>`;
 
   if (!canManage) return;
@@ -1070,23 +1059,22 @@ async function renderOverview(container, project) {
   container.innerHTML = `
     <div class="grid cols-auto">
       ${statCard("投标企业", `${num(stats.company_count)} <small>/ ${num(stats.company_limit, 20)}</small>`, "users")}
-      ${statCard("原始文件（不含招标）", num(stats.file_count), "file")}
+      ${statCard("投标文件", num(stats.file_count), "file")}
       ${statCard("已解析文件", `${num(stats.parsed_file_count)} <small>/ ${num(stats.file_count)}</small>`, "scan")}
-      ${statCard("可参与分析企业", num(stats.analyzable_company_count), "shield", "ok")}
+      ${statCard("可分析企业", num(stats.analyzable_company_count), "shield", "ok")}
       ${statCard(
         "待处理异常",
         num(stats.pending_issue_count),
         "alert",
         num(stats.pending_issue_count) ? "high" : "",
-        `解析问题 ${num(stats.pending_issue_breakdown?.files)} · 资料异常 ${num(stats.pending_issue_breakdown?.companies)}`
+        `解析 ${num(stats.pending_issue_breakdown?.files)} · 资料 ${num(stats.pending_issue_breakdown?.companies)}`
       )}
       ${statCard(
         "证据待审核",
         stats.pending_review_count == null ? "—" : num(stats.pending_review_count),
         "clock",
         num(stats.pending_review_count) ? "high" : "",
-        stats.pending_review_count == null ? "暂无分析结果" : "与结果页同口径（最新任务）",
-        /* 进本项目的比对结果页，在「重点异常证据」与「项目级证据」里逐条审核 */
+        "",
         num(stats.pending_review_count) ? `#/projects/${project.id}?tab=results` : ""
       )}
     </div>
@@ -1094,28 +1082,26 @@ async function renderOverview(container, project) {
       <div class="next-step-body">
         <span class="next-step-label">下一步</span>
         <strong>${esc(todo.label || "继续完善项目资料")}</strong>
-        <span class="small muted">系统根据当前资料准备情况动态推荐下一步操作</span>
       </div>
       <a class="btn primary" href="${todoTarget[todo.code] || `#/projects/${project.id}`}">${esc(todo.label || "进入项目")}</a>
     </div>
     ${priceMissing ? `<div class="warn-box" style="margin-top:16px" role="alert">
-      <strong>价格维度覆盖不足：</strong>${num(priceCoverage.expected)} 家企业中 ${priceMissing} 家未识别到投标总报价
-      ${priceMissingNames ? `（${esc(priceMissingNames)}）` : ""}。这些企业不参与价格异常判断，请核对报价写法或在「分析任务」查看执行日志。
+      <strong>价格未全覆盖：</strong>${priceMissing} / ${num(priceCoverage.expected)} 家未识别总报价${priceMissingNames ? `（${esc(priceMissingNames)}）` : ""}
     </div>` : ""}
     <div class="grid cols-2">
       <div class="card">
         <div class="card-head"><h2>项目准备情况</h2></div>
         <dl class="kv">
-          <dt>招标文件</dt><dd>${stages.tender?.uploaded ? `已上传 ${stages.tender.file_count} 份` : "未上传（跳过公共内容排除）"}</dd>
-          <dt>企业资料</dt><dd>${num(stages.companies?.analyzable)} 家可分析，${num(stages.companies?.abnormal)} 家异常，${num(stages.companies?.pending_confirm)} 家待确认</dd>
-          <dt>文件解析</dt><dd>${num(stages.files?.parsed)} 份已解析，${num(stages.files?.partial)} 份部分成功，${num(stages.files?.failed)} 份失败</dd>
-          <dt>比对分析</dt><dd>${stages.analysis?.started ? `${num(stages.analysis.task_count)} 次任务，最近状态：${TASK_STATUS[stages.analysis.last_status] || stages.analysis.last_status || "—"}` : "尚未启动"}</dd>
-          <dt>总页数</dt><dd>${num(stages.files?.pages)} 页 <span class="small muted">（不含招标文件；解析中心统计含招标文件）</span></dd>
+          <dt>招标文件</dt><dd>${stages.tender?.uploaded ? `已上传 ${stages.tender.file_count} 份` : "未上传"}</dd>
+          <dt>企业资料</dt><dd>${num(stages.companies?.analyzable)} 家可分析 · ${num(stages.companies?.abnormal)} 家异常 · ${num(stages.companies?.pending_confirm)} 家待确认</dd>
+          <dt>文件解析</dt><dd>${num(stages.files?.parsed)} 份成功 · ${num(stages.files?.partial)} 份部分成功 · ${num(stages.files?.failed)} 份失败</dd>
+          <dt>比对分析</dt><dd>${stages.analysis?.started ? `${num(stages.analysis.task_count)} 次任务 · ${TASK_STATUS[stages.analysis.last_status] || stages.analysis.last_status || "—"}` : "未启动"}</dd>
+          <dt>总页数</dt><dd>${num(stages.files?.pages)} 页</dd>
         </dl>
       </div>
       <div class="card">
         <div class="card-head"><h2>最近分析任务</h2></div>
-        ${recent ? `<div class="table-scroll"><table><thead><tr><th>任务</th><th>状态</th><th class="num">企业</th><th>创建时间</th><th>完成时间</th><th></th></tr></thead><tbody>${recent}</tbody></table></div>` : `<div class="empty">还没有分析任务。</div>`}
+        ${recent ? `<div class="table-scroll"><table><thead><tr><th>任务</th><th>状态</th><th class="num">企业</th><th>创建时间</th><th>完成时间</th><th></th></tr></thead><tbody>${recent}</tbody></table></div>` : `<div class="empty">暂无任务</div>`}
       </div>
     </div>`;
 }
@@ -1144,8 +1130,8 @@ function openUploadModal({ title, hint = "", endpoint, onDone }) {
       <div class="upload-dropzone" id="upload-dropzone" role="button" tabindex="0" autofocus
         aria-label="点击选择文件，或将文件拖放到此处批量上传">
         <div class="upload-dropzone-icon">${icon("upload")}</div>
-        <div class="upload-dropzone-title">点击选择文件，或将文件拖放到此处</div>
-        <div class="small muted" id="upload-limit-hint">支持 PDF / DOCX / XLSX / TXT / MD / WPS，以及 ZIP / 7Z 压缩包（服务端自动安全展开）；可批量上传</div>
+        <div class="upload-dropzone-title">点击或拖放文件上传</div>
+        <div class="small muted" id="upload-limit-hint">PDF / DOCX / XLSX / TXT / MD / WPS / ZIP / 7Z</div>
         ${hint ? `<div class="small muted" style="margin-top:6px">${esc(hint)}</div>` : ""}
       </div>
       <input type="file" id="upload-modal-input" multiple accept="${UPLOAD_ACCEPT}" hidden />
@@ -1340,28 +1326,24 @@ async function renderFiles(container, project) {
 
   container.innerHTML = `
     <div class="card">
-      <div class="row" style="justify-content:space-between;align-items:flex-start">
-        <div>
-          <h2 style="margin:0">招标文件</h2>
-          <div class="small muted" style="margin-top:4px">可选 · 用于识别公共内容，避免模板条款产生误报</div>
-        </div>
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">招标文件</h2>
         ${canEditProject() ? `<button class="btn" id="tender-upload">${icon("upload")}上传文件</button>` : ""}
       </div>
-      <div style="margin-top:12px">${tenderRows || `<div class="empty" style="padding:18px">尚未上传招标文件。未上传时分析不执行公共内容排除。</div>`}</div>
+      <div style="margin-top:12px">${tenderRows || `<div class="empty" style="padding:18px">暂无招标文件</div>`}</div>
     </div>
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <h2 style="margin:0">投标企业 <span class="muted" style="font-weight:400">${companyData.total} / ${companyData.limit}</span></h2>
         ${canEditProject() ? `<button class="btn primary" id="add-company" ${companyData.total >= companyData.limit ? "disabled" : ""}>${icon("plus")}添加企业</button>` : ""}
       </div>
-      <div style="margin-top:12px">${companyRows || `<div class="empty">尚未创建投标企业。</div>`}</div>
-      ${companyData.total >= companyData.limit ? `<div class="warn-box" style="margin-top:8px">当前项目最多支持 20 家投标企业。</div>` : ""}
+      <div style="margin-top:12px">${companyRows || `<div class="empty">暂无投标企业</div>`}</div>
+      ${companyData.total >= companyData.limit ? `<div class="warn-box" style="margin-top:8px">已达 20 家企业上限</div>` : ""}
     </div>
     <div id="company-detail">${detail ? companyDetailHtml(detail, project) : ""}</div>`;
 
   $("#tender-upload")?.addEventListener("click", () => openUploadModal({
     title: "上传招标文件",
-    hint: "招标文件为可选项；未上传时分析不执行公共内容排除。",
     endpoint: `/projects/${project.id}/tender-files`,
     onDone: () => renderFiles(container, project),
   }));
@@ -1411,7 +1393,7 @@ function companyDetailHtml(company, project) {
           ${!company.confirmed && company.file_count > 0 ? `<button class="btn primary small" id="confirm-company">${icon("check")}确认企业资料</button>` : ""}` : ""}
         </div>
       </div>
-      ${rows || `<div class="empty" style="padding:20px">该企业还没有文件。</div>`}
+      ${rows || `<div class="empty" style="padding:20px">暂无文件</div>`}
     </div>`;
 }
 
@@ -1421,13 +1403,8 @@ function openCompanyPriceUpload(company, onDone) {
     title: `上传价格 Excel · ${company.company_name}`,
     wide: true,
     body: `
-      <div class="info-box small">
-        上传这家企业的报价资料（.xlsx / .csv）。表头包含「项目名称 + 单价」即按清单导入分项单价，
-        含「合计」或「投标总报价（元）」行则同时导入总价。导入后<strong>以 Excel 为准</strong>，
-        覆盖正文自动识别与手工补录。
-      </div>
-      <div class="form-row" style="margin-top:12px">
-        <label for="company-price-file">价格文件</label>
+      <div class="form-row">
+        <label for="company-price-file">价格文件（.xlsx / .xlsm / .csv）</label>
         <input type="file" id="company-price-file" accept=".xlsx,.xlsm,.csv" />
       </div>
       <div id="company-price-preview" style="margin-top:12px"></div>`,
@@ -1521,7 +1498,6 @@ function bindCompanyDetail(container, company, project) {
   const refresh = () => renderFiles(container, project);
   $("#company-file-upload", container)?.addEventListener("click", () => openUploadModal({
     title: `上传企业文件 · ${company.company_name}`,
-    hint: "一家企业可上传多份文件；上传后拖动文件顺序即逻辑标书顺序。",
     endpoint: `/companies/${company.id}/files`,
     onDone: refresh,
   }));
@@ -1675,8 +1651,7 @@ async function previewLogical(company) {
     openModal({
       title: `逻辑标书预览 · ${company.company_name}`,
       wide: true,
-      body: `<div class="info-box">逻辑标书只组织文件顺序，不合并、不修改原始文件；点击页码打开对应原始文件页。</div>
-        <div class="small muted" style="margin-bottom:10px">版本 v${tree.version_no || "—"} · 逻辑总页数 ${tree.total_pages} · 状态 ${LOGICAL_STATUS[tree.status] || tree.status || "—"}</div>
+      body: `<div class="small muted" style="margin-bottom:10px">版本 v${tree.version_no || "—"} · ${tree.total_pages} 页 · ${LOGICAL_STATUS[tree.status] || tree.status || "—"}</div>
         ${items || `<div class="empty">尚未生成逻辑标书</div>`}`,
     });
   } catch (error) { toast(error.message, "error"); }
@@ -1689,9 +1664,8 @@ async function renderParseCenter(container, project) {
   const emptyPages = (data.rows || []).reduce((sum, row) => sum + num(row.empty_pages), 0);
   const ocrPages = (data.rows || []).reduce((sum, row) => sum + num(row.ocr_pages), 0);
   const ocrHint = emptyPages > 0 && ocrPages === 0
-    ? `<div class="warn-box" style="margin-bottom:14px" role="alert">
-        <strong>有 ${emptyPages} 页没有提取到文本（空白页或扫描页）。</strong>
-        当前没有页面通过 OCR 识别。若这些是扫描件，请在「系统配置 → OCR 识别」中启用 OCR 并配置凭据，否则这部分内容不会参与比对。
+    ? `<div class="warn-box small" style="margin-bottom:14px" role="alert">
+        <strong>${emptyPages} 页未提取到文本</strong>（空白或扫描页），当前未启用 OCR。
       </div>` : "";
   const rows = data.rows.map((row) => `
     <tr>
@@ -1731,8 +1705,8 @@ async function renderParseCenter(container, project) {
         <h2 style="margin:0">文件解析</h2>
         <span class="spacer"></span>
         ${["queued", "running"].includes(data.analysis?.status)
-          ? `<span class="small muted">比对已自动开始（${taskPill(data.analysis.status)}）</span><a class="btn small" href="#/projects/${project.id}?tab=task">查看比对进展</a>`
-          : `<span class="small muted">全部文件解析完成后，系统会自动开始项目内企业两两比对</span>`}
+          ? `${taskPill(data.analysis.status)}<a class="btn small" href="#/projects/${project.id}?tab=task">查看任务</a>`
+          : ""}
         ${canEditProject() ? `<button class="btn primary small" id="parse-all">${icon("scan")}全部解析</button>` : ""}
       </div>
       <table><thead><tr><th>文件名称</th><th>所属企业</th><th>总页数</th><th>成功页数</th><th>OCR页数</th><th>空白页</th><th>状态</th><th>操作</th></tr></thead>
@@ -1844,7 +1818,7 @@ async function renderCompare(container, project, options = {}) {
       <div class="row">
         <h2 style="margin:0">两两比对</h2>
         <span class="spacer"></span>
-        <span class="small muted">共 ${pairs.length} 个企业组合 · 选择任意两家企业查看三栏证据对比</span>
+        <span class="small muted">共 ${pairs.length} 组</span>
       </div>
       <div class="row" style="margin-top:12px">
         <select id="cmp-company-a" aria-label="选择企业A" ${companies.length ? "" : "disabled"}></select>
@@ -1961,7 +1935,7 @@ async function renderCompare(container, project, options = {}) {
     selectB.value = initial.company_b_id;
     await loadPair(initial.pair_id, options.evidenceId);
   } else {
-    viewerEl.innerHTML = `<div class="card"><div class="empty">还没有分析结果。投标文件解析完成后系统会自动开始两两比对，可到「分析任务」查看进展。<a class="btn primary" href="#/projects/${project.id}?tab=task">前往分析任务</a></div></div>`;
+    viewerEl.innerHTML = `<div class="card"><div class="empty">暂无分析结果<a class="btn primary" href="#/projects/${project.id}?tab=task">前往分析任务</a></div></div>`;
   }
 }
 
@@ -2004,11 +1978,11 @@ async function renderTaskPage(container, project) {
           <button type="button" class="btn small primary" id="task-rerun-new" ${hasRunning ? "disabled" : ""} title="${hasRunning ? "已有任务正在执行中" : "按当前项目文件与最新规则重新发起比对"}">${icon("refresh")}重新比对</button>
         </div>
         <div class="task-list">
-          ${taskListHtml || `<div class="empty" style="padding:24px 14px">还没有分析任务。<div class="small muted" style="margin-top:6px">投标文件解析完成后会自动发起两两比对。</div></div>`}
+          ${taskListHtml || `<div class="empty" style="padding:24px 14px">暂无分析任务</div>`}
         </div>
       </aside>
       <section class="task-main" id="task-detail">
-        ${activeTask ? `<div class="card"><div class="loading">加载任务详情…</div></div>` : `<div class="card"><div class="empty">暂无可查看的任务详情。上传并解析至少 2 家企业文件后将自动启动比对。</div></div>`}
+        ${activeTask ? `<div class="card"><div class="loading">加载中…</div></div>` : `<div class="card"><div class="empty">暂无分析任务</div></div>`}
       </section>
     </div>`;
 
@@ -2334,11 +2308,8 @@ async function renderResults(container, project) {
     ${riskGraphCard(project, graph)}
     ${(data.tasks || []).length > 1 ? `<div class="card" style="margin-top:16px" id="task-diff-card">
       <div class="row" style="justify-content:space-between">
-        <div>
-          <h2 style="margin:0">与上次分析对比</h2>
-          <div class="small muted" style="margin-top:4px">同一项目多次分析时，看看结论发生了什么变化（输入文件、证据增减、风险等级与审核结论）。</div>
-        </div>
-        <button class="btn" id="task-diff-open">查看变化</button>
+        <h2 style="margin:0">与上次分析对比</h2>
+        <button class="btn small" id="task-diff-open">查看变化</button>
       </div>
       <div id="task-diff-body" style="margin-top:12px"></div>
     </div>` : ""}
@@ -2400,8 +2371,7 @@ function projectLevelCard(project, evidences) {
     </div>`).join("");
   return `
     <div class="card">
-      <div class="row" style="justify-content:space-between"><h2 style="margin:0">项目级证据</h2><span class="small muted">${num(items.length)} 条 · 无企业组合，只能在此审核</span></div>
-      <div class="small muted" style="margin-top:4px">价格异常与报价质量项针对单家企业或整批报价，不属于任何企业组合，因此单独列出。</div>
+      <div class="row" style="justify-content:space-between"><h2 style="margin:0">项目级证据</h2><span class="small muted">${num(items.length)} 条</span></div>
       <div class="evidence-list" style="margin-top:10px">${rows}</div>
     </div>`;
 }
@@ -2560,27 +2530,18 @@ async function renderPriceMatrix(container, project) {
 
   container.innerHTML = `
     <div class="card">
-      <div class="row" style="justify-content:space-between;align-items:flex-start">
-        <div>
-          <h2 style="margin:0">报价总览</h2>
-          <div class="small muted" style="margin-top:4px">
-            总价口径与「文件管理」中的价格资料一致（价格 Excel > 手工录入 > 正文自动识别）。
-          </div>
-        </div>
-        <div class="small muted">分析任务 #${num(data.task.task_no)} · ${TASK_STATUS[data.task.status] || data.task.status}</div>
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">报价总览</h2>
+        <div class="small muted">任务 #${num(data.task.task_no)} · ${TASK_STATUS[data.task.status] || data.task.status}</div>
       </div>
       <div class="total-list" style="margin-top:12px">${totalRows}</div>
     </div>
 
     <div class="card" style="margin-top:16px">
-      <div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:10px">
-        <div>
+      <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+        <div class="row" style="gap:10px">
           <h2 style="margin:0">逐项单价矩阵</h2>
-          <div class="small muted" style="margin-top:4px">
-            ${num(summary.row_count)} 个分项 · ${num(summary.cell_count)} 个报价 ·
-            其中 <b>${num(summary.identical_cell_count)}</b> 个与其他企业相同或接近。
-            把鼠标移到单元格上可查看同项其他企业报价与原文位置。
-          </div>
+          <span class="small muted">${num(summary.row_count)} 项 · ${num(summary.cell_count)} 个报价 · <b>${num(summary.identical_cell_count)}</b> 个相同/接近</span>
         </div>
         <div class="pm-legend">
           ${Object.entries(PRICE_STATUS).filter(([key]) => key !== "missing").map(([key, item]) =>
@@ -2592,10 +2553,6 @@ async function renderPriceMatrix(container, project) {
           <thead><tr><th class="pm-item">清单项</th>${header}</tr></thead>
           <tbody>${body}</tbody>
         </table>
-      </div>
-      <div class="small muted" style="margin-top:10px">
-        单价来自最新分析任务对正文表格的自动识别，只覆盖「项目名称 + 单价」的行式清单。
-        「相同」只说明数字一致，可能源于同一套市场定额，需结合清单来源与工程量核实；系统输出为线索，不构成违规认定。
       </div>
     </div>`;
 }
@@ -2639,47 +2596,38 @@ async function renderReport(container, project) {
   const priceMissing = priceCoverage.expected > 0 ? Math.max(0, num(priceCoverage.expected) - num(priceCoverage.recognized)) : 0;
   container.innerHTML = `
     <div class="card">
-      <h2>分析报告</h2>
-      ${task ? `<div class="info-box">当前报告基于任务 #${task.task_no}（${TASK_STATUS[task.status] || task.status}）生成，算法版本 ${esc(task.algorithm_version)}。报告包含多张工作表，并为每个企业组合生成独立的文本比对明细表。</div>` : `<div class="warn-box">项目还没有可导出的分析结果。</div>`}
-      ${data.is_stale ? `<div class="warn-box" style="margin-top:12px" role="alert">
-        <strong>结果已过期，导出已禁用：</strong>${staleReasons.map(esc).join("；")}。
-        请重新比对后再生成正式报告。
-        <a class="btn small primary" style="margin-left:8px" href="#/projects/${project.id}?tab=task">重新比对</a>
+      <div class="row" style="justify-content:space-between;margin-bottom:14px">
+        <div class="row">
+          <h2 style="margin:0">分析报告</h2>
+          ${task ? `<span class="small muted">任务 #${task.task_no} · ${TASK_STATUS[task.status] || task.status} · ${esc(task.algorithm_version)}</span>` : ""}
+        </div>
+        <div class="row">
+          <button class="btn primary" id="download-report" ${task && !data.is_stale ? "" : "disabled"}>${icon("download")}下载 Excel 报告</button>
+          <button class="btn" id="download-docx" ${task && !data.is_stale ? "" : "disabled"} title="${data.is_stale ? "结果已过期" : ""}">${icon("file")}下载 Word 核查报告</button>
+        </div>
+      </div>
+      ${!task ? `<div class="warn-box small">暂无可导出的分析结果</div>` : ""}
+      ${data.is_stale ? `<div class="warn-box small" style="margin-bottom:14px" role="alert">
+        <div class="row">
+          <span><strong>结果已过期：</strong>${staleReasons.map(esc).join("；")}</span>
+          <span class="spacer"></span>
+          <a class="btn tiny primary" href="#/projects/${project.id}?tab=task">重新比对</a>
+        </div>
       </div>` : ""}
-      ${priceMissing ? `<div class="warn-box" style="margin-top:12px" role="alert"><strong>价格维度未完全覆盖：</strong>${priceMissing} 家企业未识别到投标总报价，报告中价格异常表不包含这些企业。</div>` : ""}
+      ${priceMissing ? `<div class="warn-box small" style="margin-bottom:14px" role="alert"><strong>价格未全覆盖：</strong>${priceMissing} 家未识别总报价</div>` : ""}
       <div class="grid cols-4">
         ${statCard("参与企业", num(stats.participant_count), "users")}
         ${statCard("比对组合", num(stats.pair_count), "layers")}
         ${statCard("文本相似证据", num(stats.text_evidence_count), "file", "medium", textCountNote(stats))}
         ${statCard("待审核", num(stats.pending_review_count), "clock", num(stats.pending_review_count) ? "high" : "")}
       </div>
-      <div class="grid cols-2" style="margin-top:16px">
-        <div>
-          <h3>Excel 工作表</h3>
-          <ul class="small muted">
-            <li>投标人比对概览：企业组合、各维度统计和风险提示</li>
-            <li>文本雷同汇总表：匹配文本、双方文件页码、相似字数、排除状态</li>
-            <li>人员姓名重复表：重复姓名、企业、岗位、文件、页码、出现次数</li>
-            <li>报价汇总表：全部参与企业的报价、来源页码、识别原文与待确认标记（无论是否触发异常）</li>
-            <li>价格异常分析表：总报价、大写金额、偏差率、异常类型、风险提示</li>
-            <li>文件取证表：文件指纹（同一份文件被两家提交）与文档元数据同源字段</li>
-            <li>审核记录表：每条证据的审核人、环节、结论与说明（有审核数据时生成）</li>
-          </ul>
-        </div>
-        <div>
-          <h3>导出</h3>
-          <div class="row" style="flex-wrap:wrap">
-            <button class="btn primary" id="download-report" ${task && !data.is_stale ? "" : "disabled"}>${icon("download")}下载 Excel 报告</button>
-            <button class="btn" id="download-docx" ${task && !data.is_stale ? "" : "disabled"} title="${data.is_stale ? "结果已过期，需重新比对后才能导出" : ""}">${icon("file")}下载正式核查报告（Word）</button>
-          </div>
-          <p class="small muted" style="margin-top:10px">报告内容为疑似异常线索，不构成围标串标认定结论；所有证据均保留原始文件、页码和文本位置。</p>
-        </div>
-      </div>
     </div>
     <div class="card">
       <h2>历史分析任务</h2>
-      <table><thead><tr><th>任务</th><th>状态</th><th>企业数</th><th>创建时间</th><th>完成时间</th><th class="col-secondary">算法版本</th></tr></thead>
-        <tbody>${(data.tasks || []).map((t) => `<tr><td>#${t.task_no}</td><td>${taskPill(t.status)}${t.is_stale ? ` <span class="pill warn" title="${esc((t.stale_reasons || []).join("；"))}">过期</span>` : ""}</td><td>${t.company_count}</td><td>${fmtDate(t.created_at)}</td><td>${fmtDate(t.finished_at)}</td><td class="mono col-secondary">${esc(t.algorithm_version)}</td></tr>`).join("") || `<tr><td colspan="6"><div class="empty">暂无任务</div></td></tr>`}</tbody></table>
+      <div class="table-scroll">
+        <table><thead><tr><th>任务</th><th>状态</th><th>企业数</th><th>创建时间</th><th>完成时间</th><th class="col-secondary">算法版本</th></tr></thead>
+          <tbody>${(data.tasks || []).map((t) => `<tr><td>#${t.task_no}</td><td>${taskPill(t.status)}${t.is_stale ? ` <span class="pill warn" title="${esc((t.stale_reasons || []).join("；"))}">过期</span>` : ""}</td><td>${t.company_count}</td><td>${fmtDate(t.created_at)}</td><td>${fmtDate(t.finished_at)}</td><td class="mono col-secondary">${esc(t.algorithm_version)}</td></tr>`).join("") || `<tr><td colspan="6"><div class="empty">暂无任务</div></td></tr>`}</tbody></table>
+      </div>
     </div>`;
   const downloadBtn = $("#download-report", container);
   downloadBtn?.addEventListener("click", () => withBusy(downloadBtn, async () => {
@@ -2780,19 +2728,15 @@ function evidenceCardHtml(item, side, index, fallbackName, activeId) {
   // 这里换一句说明，避免右侧明明是「完全相同」，左中两列却写「没有提供原文位置」。
   const fileLevel = item.evidence_type === "file" || item.evidence_type === "metadata";
   const bodyHtml = fileLevel
-    ? `<div class="muted small">${item.evidence_type === "file"
-        ? "该类证据比对的是整份文件的字节内容，无需逐段定位。"
-        : item.subtype === "structure_similarity"
-          ? "该类证据比对的是章节树、表格与图片顺序，没有对应的正文片段。"
-          : "该类证据比对的是文档属性，没有对应的正文片段。"}</div>`
+    ? `<div class="muted small">文件级证据</div>`
     : sideSegmentsHtml(payload);
   /* 仅 PDF 原件支持同源内嵌预览；页码取证据定位到的页。 */
   const pdfPage = payload?.file_type === "pdf"
     ? (num(payload.page_index) || num(payload.page_start) || 1)
     : 0;
   const previewAction = pdfPage
-    ? `<button type="button" class="btn tiny" data-pdf-preview="${pdfPage}" data-label="预览原件第 ${pdfPage} 页" aria-expanded="false">${icon("file")}预览原件第 ${pdfPage} 页</button>`
-    : (payload?.file_type ? `<span class="small muted ev-preview-hint">仅 PDF 支持原件在线预览，可点击「查看完整原文」</span>` : "");
+    ? `<button type="button" class="btn tiny" data-pdf-preview="${pdfPage}" data-label="原件第 ${pdfPage} 页" aria-expanded="false">${icon("file")}原件第 ${pdfPage} 页</button>`
+    : "";
   return `
     <article class="ev-card${item.id === activeId ? " active" : ""}" data-evidence-id="${esc(item.id)}" data-side="${side}">
       <header class="ev-card-head">
@@ -2885,14 +2829,6 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
       </div>
       <div class="viewer-meta-line">
         <div class="small muted" id="count-note" aria-live="polite"></div>
-        <details class="viewer-help">
-          <summary>${icon("info")}口径说明</summary>
-          <div class="viewer-help-body small muted">
-            左列与中列只展示命中片段及其前后必要上下文，完整原文可按需打开；<span class="flag-inline tender">命中招标说明</span>
-            表示内容命中招标文件公共内容，<span class="flag-inline tender">批次共同模板</span> 表示多家企业共有的行业范本套话——
-            两者均已从风险计数中排除，但仍保留识别记录。筛选条件仅影响清单展示，不影响原始识别结果。
-          </div>
-        </details>
       </div>
       ${standaloneStale}
     </div>
@@ -2901,11 +2837,11 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
     </div>
     <div class="viewer-grid">
       <div class="viewer-col" id="viewer-a">
-        <div class="col-head"><div class="title">${esc(pair.company_a)} · 证据片段</div><div class="file" id="side-a-count"></div></div>
+        <div class="col-head"><div class="title">${esc(pair.company_a)}</div><div class="file" id="side-a-count"></div></div>
         <div class="viewer-body" id="side-a-body"></div>
       </div>
       <div class="viewer-col" id="viewer-b">
-        <div class="col-head"><div class="title">${esc(pair.company_b)} · 证据片段</div><div class="file" id="side-b-count"></div></div>
+        <div class="col-head"><div class="title">${esc(pair.company_b)}</div><div class="file" id="side-b-count"></div></div>
         <div class="viewer-body" id="side-b-body"></div>
       </div>
       <div class="viewer-col evidence-col">
@@ -2913,7 +2849,7 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
         <div class="viewer-body">
           <div class="evidence-list" id="evidence-list"></div>
           <div id="ev-more" class="ev-more"></div>
-          <div id="evidence-detail" class="detail-block"><div class="muted small">选择一条证据查看相似度、差异说明并完成审核。</div></div>
+          <div id="evidence-detail" class="detail-block"><div class="muted small">请选择一条证据</div></div>
         </div>
       </div>
     </div>`;
@@ -3335,7 +3271,7 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
     view.type = tab.dataset.type;
     view.page = 1;
     view.currentId = null;
-    detailEl.innerHTML = `<div class="muted small">选择一条证据查看相似度、差异说明并完成审核。</div>`;
+    detailEl.innerHTML = `<div class="muted small">请选择一条证据</div>`;
     renderTabs();
     await loadItems(true);
   }));
@@ -3540,12 +3476,11 @@ function clusterMembersHtml(evidence) {
   return `<details class="detail-block">
     <summary class="small" style="font-weight:600;cursor:pointer">线索成员 ${members.length} 处（同一段落的多处命中）</summary>
     <div style="margin-top:6px">${rows}</div>
-    <div class="row small" style="margin-top:8px">
-      <span class="muted">按线索审核会一次性覆盖全部成员，各自留一条审核记录。</span>
-      <span class="spacer"></span>
-      <button type="button" class="btn small primary" data-cluster-review="confirmed">整条线索确认</button>
-      <button type="button" class="btn small" data-cluster-review="excluded">整条线索排除</button>
-    </div>
+      <div class="row small" style="margin-top:8px">
+        <span class="spacer"></span>
+        <button type="button" class="btn small primary" data-cluster-review="confirmed">整条线索确认</button>
+        <button type="button" class="btn small" data-cluster-review="excluded">整条线索排除</button>
+      </div>
   </details>`;
 }
 
@@ -3605,8 +3540,8 @@ function reviewFormHtml(evidence) {
   return `<div class="detail-block">
     <div class="small" style="font-weight:600">人工审核</div>
     <div class="small muted" style="margin:4px 0 8px">${esc(label)}${last ? ` · 最近一位审核人 ${esc(last.reviewer_name)} · ${fmtDate(last.created_at)}` : ""}</div>
-    <label class="small">审核说明<span class="muted">（确认异常线索时必填，将写入导出报告）</span>
-      <textarea id="review-comment" placeholder="写清判断依据，例如：已核对纸质原件，两份技术标第 4.2 节为同一底稿"></textarea>
+    <label class="small">审核说明<span class="muted">（确认时必填）</span>
+      <textarea id="review-comment" placeholder="填写审核依据"></textarea>
     </label>
     <p id="review-error" class="form-error" role="alert" hidden></p>
     <div class="review-actions">
@@ -3617,12 +3552,11 @@ function reviewFormHtml(evidence) {
     </div>
     <label class="small" style="display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer">
       <input type="checkbox" id="review-learn-template" />
-      同时把命中片段记为行业模板（下次同类雷同自动标记为「经验模板」，不抬高风险）
+      同时加入行业模板库
     </label>
     <div class="review-actions">
       <button class="btn small" id="review-next" type="button" disabled>${nextLabel}</button>
     </div>
-    <div class="small muted" style="margin-top:6px">审核记录只追加保存，不覆盖历史；原始识别结果始终保留。</div>
   </div>`;
 }
 
@@ -3771,10 +3705,7 @@ async function renderWorkbench() {
 
   main.innerHTML = `
     <div class="page-head">
-      <div>
-        <h1>工作台</h1>
-        <div class="sub">待办优先：先处理需要你决策的事项，再看全局统计</div>
-      </div>
+      <h1>工作台</h1>
       <button class="btn" id="refresh-workbench">${icon("refresh")}刷新</button>
     </div>
 
@@ -3782,12 +3713,11 @@ async function renderWorkbench() {
       <button type="button" class="kpi" data-stat="evidence_pending_review">
         <span class="kpi-label">待审核证据</span>
         <span class="kpi-value tone-high">${num(stats.evidence_pending_review)}</span>
-        <span class="kpi-foot">需要人工给出结论</span>
       </button>
       <button type="button" class="kpi" data-stat="project_active">
         <span class="kpi-label">进行中项目</span>
         <span class="kpi-value">${num(stats.project_active)}</span>
-        <span class="kpi-foot">共 ${num(stats.project_total)} 个项目</span>
+        <span class="kpi-foot">共 ${num(stats.project_total)} 个</span>
       </button>
       <button type="button" class="kpi" data-stat="evidence_total">
         <span class="kpi-label">异常证据总数</span>
@@ -3795,20 +3725,19 @@ async function renderWorkbench() {
         <span class="kpi-foot">已审 ${reviewedPercent}%</span>
       </button>
       <button type="button" class="kpi" data-stat="task_completed">
-        <span class="kpi-label">已完成分析任务</span>
+        <span class="kpi-label">已完成任务</span>
         <span class="kpi-value">${num(stats.task_completed)}</span>
-        <span class="kpi-foot">累计比对次数</span>
       </button>
     </div>
 
     <div class="card">
       <div class="card-head">
         <h2>待办事项</h2>
-        <span class="small muted">${allTodos.length} 项待处理</span>
+        <span class="small muted">${allTodos.length} 项</span>
       </div>
       ${todoRows ? `<div class="table-scroll"><table><thead><tr><th>类型</th><th>所属项目</th><th>事项</th><th class="col-secondary">创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody>${todoRows}</tbody></table></div>
-        ${allTodos.length > TODO_PREVIEW_LIMIT ? `<div class="todo-toggle-bar"><button type="button" class="btn small ghost" id="todo-toggle-btn" aria-expanded="false">展开其余 ${allTodos.length - TODO_PREVIEW_LIMIT} 项待办</button></div>` : ""}`
-        : `<div class="empty">暂无待办事项。项目资料齐备后，系统会自动开始比对。</div>`}
+        ${allTodos.length > TODO_PREVIEW_LIMIT ? `<div class="todo-toggle-bar"><button type="button" class="btn small ghost" id="todo-toggle-btn" aria-expanded="false">展开其余 ${allTodos.length - TODO_PREVIEW_LIMIT} 项</button></div>` : ""}`
+        : `<div class="empty">暂无待办</div>`}
     </div>
 
     <div class="grid cols-2">
@@ -3820,10 +3749,10 @@ async function renderWorkbench() {
         ${typeRows || `<div class="muted small">暂无数据</div>`}
       </div>
       <div class="card review-progress-card">
-        <div class="card-head" id="review-progress"><h2>审核进度</h2><span class="small muted">已审 ${reviewedCount} / ${reviewTotal}</span></div>
+        <div class="card-head" id="review-progress"><h2>审核进度</h2><span class="small muted">${reviewedCount} / ${reviewTotal}</span></div>
         <div class="review-progress-hero">
           <span class="review-progress-pct">${reviewedPercent}<small>%</small></span>
-          <span class="small muted">${reviewTotal ? `剩余 ${num(byReview.pending)} 条待人工复核` : "暂无待审证据"}</span>
+          <span class="small muted">${reviewTotal ? `待审核 ${num(byReview.pending)} 条` : "暂无数据"}</span>
         </div>
         ${reviewTotal
           ? `<div class="dist-bar" role="progressbar" aria-valuemin="0" aria-valuemax="${reviewTotal}" aria-valuenow="${reviewedCount}" aria-label="证据审核进度">
@@ -3839,11 +3768,10 @@ async function renderWorkbench() {
         </div>
         <div class="review-progress-cta">
           ${num(byReview.pending)
-            ? `<div><strong>下一步审核建议</strong><div class="small muted" style="margin-top:2px">还有 ${num(byReview.pending)} 条证据等待给出人工结论。</div></div>
-              ${firstPendingProject
+            ? `${firstPendingProject
                 ? `<a class="btn small primary" href="#/projects/${esc(firstPendingProject.id)}?tab=results">去「${esc(firstPendingProject.project_name)}」审核 →</a>`
                 : `<a class="btn small primary" href="#/projects">进入项目审核 →</a>`}`
-            : `<div class="small muted">所有异常证据均已完成人工复核。</div>`}
+            : `<span class="small muted">已全部审核</span>`}
         </div>
       </div>
     </div>
@@ -3951,12 +3879,12 @@ async function openRiskDetail(evidenceId, onReviewed = null) {
    整页内容，不再有共享的外壳与标签栏。 */
 
 /* 一级页面共用的标题区：标题 + 说明，返回页面内容容器 */
-function pageShell(main, { title, sub }) {
+function pageShell(main, { title, sub = "" }) {
   main.innerHTML = `
     <div class="page-head">
       <div>
         <h1>${esc(title)}</h1>
-        <div class="sub">${esc(sub)}</div>
+        ${sub ? `<div class="sub">${esc(sub)}</div>` : ""}
       </div>
     </div>
     <div id="page-content">${skeletonBlock(6)}</div>`;
@@ -3964,30 +3892,21 @@ function pageShell(main, { title, sub }) {
 }
 
 async function renderSettingsPage() {
-  const container = pageShell($("#main"), {
-    title: "系统配置",
-    sub: "检测规则与参数版本、OCR 识别配置；修改规则需要填写原因并确认生效",
-  });
+  const container = pageShell($("#main"), { title: "系统配置" });
   await renderSystemRules(container);
 }
 
 async function renderAuditPage() {
   const main = $("#main");
   const isAdmin = Boolean(state.user && state.user.role === "admin");
-  const container = pageShell(main, {
-    title: "审计日志",
-    sub: "登录退出、项目与文件变更、分析任务、规则修改与审核结论的操作留痕",
-  });
+  const container = pageShell(main, { title: "审计日志" });
   await renderSystemLogs(container, isAdmin);
 }
 
 async function renderUsersPage() {
   const main = $("#main");
   const isAdmin = Boolean(state.user && state.user.role === "admin");
-  const container = pageShell(main, {
-    title: "用户管理",
-    sub: "账号、角色与启用状态；禁用或重置密码会立即吊销该账号的登录令牌",
-  });
+  const container = pageShell(main, { title: "用户管理" });
   await renderSystemUsers(container, isAdmin);
 }
 
@@ -4223,7 +4142,7 @@ async function renderSystemRules(container) {
     const rows = group.keys
       .filter((key) => key in params)
       .map((key) => `
-        <dt>${esc(ruleParamLabel(key))}<span class="hint">${esc(RULE_PARAM_HINTS[key] || "")}</span></dt>
+        <dt title="${esc(RULE_PARAM_HINTS[key] || "")}">${esc(ruleParamLabel(key))}</dt>
         <dd>${esc(ruleParamDisplay(key, params[key]))}</dd>`).join("");
     return rows ? `<section class="rule-group"><h3>${esc(group.title)}</h3><dl class="kv">${rows}</dl></section>` : "";
   }).join("");
@@ -4235,7 +4154,6 @@ async function renderSystemRules(container) {
         <span class="switch-track" aria-hidden="true"></span>
         <span class="switch-text">启用 OCR 识别</span>
       </label>
-      <div class="small muted">启用后，PDF 中没有文本层的扫描页会交给 OCR 服务识别，识别结果与原生文本一样参与雷同比对。</div>
     </div>
     <div class="rule-ocr-bar">
       <span class="small">调用方式 <strong>百度智能云 OCR</strong></span>
@@ -4284,7 +4202,7 @@ async function renderSystemRules(container) {
           <div class="row" style="margin-bottom:10px">
             <h2 style="margin:0">版本历史</h2>
             <span class="spacer"></span>
-            <span class="small muted">共 ${history.length} 个版本 · 修改需填写原因并确认生效</span>
+            <span class="small muted">共 ${history.length} 个版本</span>
           </div>
           ${historyRows ? `<table><thead><tr><th>版本</th><th>状态</th><th>修改人</th><th>修改时间</th><th>修改原因</th><th>变更前后</th></tr></thead><tbody>${historyRows}</tbody></table>` : `<div class="small muted">暂无历史版本</div>`}
         </div>
