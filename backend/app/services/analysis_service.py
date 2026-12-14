@@ -32,6 +32,7 @@ from app.analysis.price import (
     Quote,
     analyze_prices,
     analyze_quote_quality,
+    analyze_total_sum_mismatch,
     build_price_evidences,
     extract_quote,
     quote_from_snapshot,
@@ -46,8 +47,11 @@ from app.analysis import image_hash
 from app.analysis.facts import build_fact_conflict_evidences, extract_facts
 from app.analysis.line_items import (
     build_line_item_evidence,
+    build_proportional_evidence,
     compare_line_items,
+    compare_proportional,
     extract_line_items,
+    price_rows_to_line_items,
 )
 from app.analysis.risk import max_risk, personnel_risk, price_risk, text_risk
 from app.analysis.sources import BlockRef, load_company_blocks
@@ -98,6 +102,7 @@ from app.services import (
     document_metadata,
     logical_document_service,
     project_service,
+    quote_service,
     rule_service,
     staleness,
     template_service,
@@ -1564,31 +1569,71 @@ def _run_line_item_stage(
     blocks_by_company: dict[str, list[BlockRef]],
     thresholds: dict,
 ) -> None:
-    """逐项单价比对（清单明细）。"""
-    items_a = extract_line_items(blocks_by_company.get(pair.company_a_id, []))
-    items_b = extract_line_items(blocks_by_company.get(pair.company_b_id, []))
+    """逐项单价比对（清单明细）。
+
+    数据源优先取导入的价格 Excel（``PriceItem``），没有导入时再回落到正文
+    文本块；两者都统一成 ``LineItem``，逐项单价雷同与等比例系数浮动共用同一
+    份对齐结果，不重复实现抽取逻辑。
+    """
+    project = db.get(Project, task.project_id)
+    imported = quote_service.list_price_items(db, project) if project else {}
+
+    def items_for(company_id: str):
+        rows = imported.get(company_id)
+        if rows:
+            company_name = (
+                company_a.get("company_name", "")
+                if company_id == pair.company_a_id
+                else company_b.get("company_name", "")
+            )
+            return price_rows_to_line_items(company_id, company_name, rows)
+        return extract_line_items(blocks_by_company.get(company_id, []))
+
+    items_a = items_for(pair.company_a_id)
+    items_b = items_for(pair.company_b_id)
     if not items_a or not items_b:
         return
-    report = compare_line_items(items_a, items_b)
     rules = price_thresholds(thresholds)
-    draft = build_line_item_evidence(
+    drafts: list[EvidenceDraft] = []
+    report = compare_line_items(
+        items_a, items_b, tolerance=float(rules["price_line_item_identical_tolerance"])
+    )
+    duplicate = build_line_item_evidence(
         report,
         min_shared=int(rules["price_line_item_min_shared"]),
         min_identical=int(rules["price_line_item_min_identical"]),
         min_ratio=float(rules["price_line_item_min_ratio"]),
     )
-    if draft is None:
-        return
-    _draft_to_evidence(
-        db,
-        task,
-        pair,
-        draft,
-        [
-            (pair.company_a_id, company_a.get("company_name", ""), "a", draft.source_a),
-            (pair.company_b_id, company_b.get("company_name", ""), "b", draft.source_b),
-        ],
+    if duplicate is not None:
+        drafts.append(duplicate)
+
+    proportional_report = compare_proportional(
+        items_a,
+        items_b,
+        tolerance=float(rules["price_proportional_tolerance"]),
     )
+    proportional = build_proportional_evidence(
+        proportional_report,
+        min_shared=int(rules["price_proportional_min_shared"]),
+        min_ratio_diff=float(rules["price_proportional_min_ratio_diff"]),
+        min_count=int(rules["price_proportional_min_count"]),
+        min_ratio=float(rules["price_proportional_min_ratio"]),
+    )
+    if proportional is not None:
+        drafts.append(proportional)
+    if not drafts:
+        return
+    for draft in drafts:
+        _draft_to_evidence(
+            db,
+            task,
+            pair,
+            draft,
+            [
+                (pair.company_a_id, company_a.get("company_name", ""), "a", draft.source_a),
+                (pair.company_b_id, company_b.get("company_name", ""), "b", draft.source_b),
+            ],
+        )
 
 
 def _run_structure_stage(
@@ -2022,6 +2067,42 @@ def _stale_price_quotes(db: Session, task: AnalysisTask) -> list[dict]:
     return stale
 
 
+def _total_sum_summaries(db: Session, task: AnalysisTask) -> dict[str, dict]:
+    """按企业汇总价格 Excel 的分项金额，供「申报总价 vs 分项汇总」校验。
+
+    只有所有分项都能用 ``quantity * unit_price`` 计算时才返回汇总；覆盖不完整
+    的清单不参与比较，避免把未纳入的分项误判成总价偏差。
+    """
+    project = db.get(Project, task.project_id)
+    if project is None:
+        return {}
+    summaries: dict[str, dict] = {}
+    for company_id, rows in quote_service.list_price_items(db, project).items():
+        if len(rows) < 2:
+            continue
+        amounts: list[float] = []
+        for row in rows:
+            try:
+                quantity = float(row.get("quantity"))
+                unit_price = float(row.get("unit_price"))
+            except (TypeError, ValueError):
+                amounts = []
+                break
+            if quantity <= 0 or unit_price <= 0:
+                amounts = []
+                break
+            amounts.append(quantity * unit_price)
+        if not amounts:
+            continue
+        summaries[company_id] = {
+            "item_sum": round(sum(amounts), 2),
+            "item_count": len(rows),
+            "covered_count": len(amounts),
+            "covered": True,
+        }
+    return summaries
+
+
 def _run_price_stage(
     db: Session,
     task: AnalysisTask,
@@ -2065,8 +2146,16 @@ def _run_price_stage(
 
     thresholds = task.analysis_config.get("thresholds") or {}
     findings = analyze_prices(quotes, thresholds=thresholds)
-    # 单家质量项（大小写不一致）与「多家串通」规则分开统计，也不参与组合风险
+    # 单家质量项（大小写不一致、总价与分项汇总不符）与「多家串通」规则分开
+    # 统计，也不参与组合风险
     quality_findings = analyze_quote_quality(quotes, thresholds=thresholds)
+    quality_findings.extend(
+        analyze_total_sum_mismatch(
+            quotes,
+            _total_sum_summaries(db, task),
+            thresholds=thresholds,
+        )
+    )
     if not findings and not quality_findings:
         _log(db, task, f"识别到 {len(quotes)} 家总报价，未触发价格异常规则")
         coverage["finding_count"] = 0

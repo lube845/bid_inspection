@@ -162,10 +162,15 @@ RULE_LABELS = {
     "tail_concentration": "尾数集中",
     "amount_case_mismatch": "大小写金额不一致",
     "quote_needs_confirmation": "自动识别金额待确认",
+    "total_sum_mismatch": "申报总价与分项汇总不一致",
 }
 
 # 单家企业自身的质量项，不属于「多家串通」线索，不计入组合价格风险
-QUALITY_RULES = {"amount_case_mismatch", "quote_needs_confirmation"}
+QUALITY_RULES = {
+    "amount_case_mismatch",
+    "quote_needs_confirmation",
+    "total_sum_mismatch",
+}
 
 
 @dataclass
@@ -714,6 +719,62 @@ def analyze_quote_quality(
                 metrics={
                     "amount": round(quote.amount, 2),
                     "alternatives": alternatives,
+                },
+            )
+        )
+    return findings
+
+
+def analyze_total_sum_mismatch(
+    quotes: list[Quote],
+    summaries: dict[str, dict],
+    *,
+    thresholds: dict | None = None,
+) -> list[PriceFinding]:
+    """单家「申报总价 vs 分项汇总」一致性检查。
+
+    ``summaries`` 由调用方按企业给出结构化分项汇总（优先 ``PriceItem`` 的
+    ``quantity * unit_price``），并保证分项覆盖足够完整——部分覆盖的汇总不参与
+    比较，否则会把「没算进来的分项」误报成总价偏差。
+
+    该规则是**单家质量项**：说明报价文件本身自相矛盾，需要人工核对，但不属于
+    多家串通线索，因此归入 ``QUALITY_RULES``，不计入组合价格风险。
+    """
+    rules = price_thresholds(thresholds)
+    tolerance = float(rules.get("price_total_sum_tolerance") or 0.02)
+    findings: list[PriceFinding] = []
+    for quote in quotes:
+        summary = summaries.get(quote.company_id)
+        if not summary or not summary.get("covered"):
+            continue
+        try:
+            item_sum = float(summary.get("item_sum") or 0)
+        except (TypeError, ValueError):
+            continue
+        if item_sum <= 0 or quote.amount <= 0:
+            continue
+        difference = quote.amount - item_sum
+        deviation = abs(difference) / max(abs(quote.amount), 1e-9)
+        if deviation <= tolerance:
+            continue
+        findings.append(
+            PriceFinding(
+                rule="total_sum_mismatch",
+                severity=RiskLevel.LOW.value,
+                summary=(
+                    f"{quote.company_name} 申报总报价 {quote.amount:,.2f} 元，"
+                    f"分项汇总 {item_sum:,.2f} 元，相差 {abs(difference):,.2f} 元"
+                    f"（{deviation:.1%}，容差 {tolerance:.1%}）"
+                ),
+                quotes=[quote],
+                metrics={
+                    "declared_total": round(quote.amount, 2),
+                    "item_sum": round(item_sum, 2),
+                    "difference": round(difference, 2),
+                    "deviation_ratio": round(deviation, 5),
+                    "tolerance": tolerance,
+                    "item_count": int(summary.get("item_count") or 0),
+                    "covered_count": int(summary.get("covered_count") or 0),
                 },
             )
         )

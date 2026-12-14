@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import re
+import statistics
 from dataclasses import dataclass, field
 
 from app.analysis.base import EvidenceDraft
@@ -74,6 +75,103 @@ class LineItemReport:
     @property
     def identical_ratio(self) -> float:
         return self.identical_count / self.shared_count if self.shared_count else 0.0
+
+
+@dataclass
+class ProportionalComparison:
+    """两家企业在同一分项上的单价比值。"""
+
+    key: str
+    name: str
+    item_a: LineItem
+    item_b: LineItem
+    ratio: float
+    matched: bool
+
+
+@dataclass
+class ProportionalReport:
+    """逐项单价「等比例系数浮动」的比对结果。
+
+    ``ratio_median`` 是两家共同分项单价比值（乙 / 甲）的中位数；``matched``
+    是比值落在中位数相对容差内的分项。占比与条数在证据构建时再设门槛。
+    """
+
+    comparisons: list[ProportionalComparison] = field(default_factory=list)
+    ratio_median: float = 0.0
+    tolerance: float = 0.01
+
+    @property
+    def shared_count(self) -> int:
+        return len(self.comparisons)
+
+    @property
+    def matched_count(self) -> int:
+        return sum(1 for item in self.comparisons if item.matched)
+
+    @property
+    def matched_ratio(self) -> float:
+        return self.matched_count / self.shared_count if self.shared_count else 0.0
+
+
+def _as_int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def price_rows_to_line_items(
+    company_id: str, company_name: str, rows: list[dict]
+) -> dict[str, LineItem]:
+    """把导入的价格 Excel 分项（``PriceItem``）转成统一的清单行。
+
+    逐项单价雷同 / 等比例浮动与正文提取共用同一份 ``LineItem`` 结构，避免两套
+    对齐与证据逻辑。价格 Excel 没有文本块，这里合成一个最小 ``BlockRef``，
+    并尽量沿用 ``source_ref`` 里的文件与页码，让证据仍可回溯到原件。
+    """
+    items: dict[str, LineItem] = {}
+    for row in rows:
+        name = str(row.get("name") or "").strip()
+        try:
+            unit_price = float(row.get("unit_price"))
+        except (TypeError, ValueError):
+            continue
+        if not name or unit_price <= 0:
+            continue
+        key = str(row.get("key") or normalize_item_name(name))
+        if len(key) < 2 or key in items:
+            continue
+        ref = row.get("source_ref") or {}
+        file_name = str(ref.get("filename") or ref.get("file_name") or "价格清单.xlsx")
+        suffix = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else "xlsx"
+        block = BlockRef(
+            company_id=company_id,
+            company_name=company_name,
+            file_id=str(ref.get("file_id") or ""),
+            file_name=file_name,
+            file_type=str(ref.get("file_type") or suffix),
+            file_version=_as_int(ref.get("file_version"), 1),
+            page_index=_as_int(ref.get("page_index"), 1),
+            printed_page_number=ref.get("printed_page_number"),
+            block_id=str(row.get("id") or f"price-item-{key}"),
+            block_index=0,
+            content=name,
+            normalized=name,
+            block_type="table",
+            sheet_name=ref.get("sheet_name"),
+        )
+        items[key] = LineItem(
+            company_id=company_id,
+            company_name=company_name,
+            key=key,
+            raw_name=name,
+            unit_price=unit_price,
+            block=block,
+            start=0,
+            end=len(name),
+        )
+    return items
 
 
 def _strip_header_noise(cells: list[str]) -> list[str]:
@@ -286,4 +384,120 @@ def build_line_item_evidence(
     )
 
 
+def compare_proportional(
+    items_a: dict[str, LineItem],
+    items_b: dict[str, LineItem],
+    *,
+    tolerance: float = 0.01,
+) -> ProportionalReport:
+    """按项目名称对齐后，统计两家单价比值的中位数与围绕中位数的命中情况。
+
+    比值 ``r_i = price_b / price_a``。只有双方单价均大于 0 的分项参与，
+    避免「未报价 / 0 元」把中位数带偏。
+    """
+    ratios: list[tuple[str, LineItem, LineItem, float]] = []
+    for key in items_a.keys() & items_b.keys():
+        item_a, item_b = items_a[key], items_b[key]
+        if item_a.unit_price <= 0 or item_b.unit_price <= 0:
+            continue
+        ratios.append((key, item_a, item_b, item_b.unit_price / item_a.unit_price))
+
+    report = ProportionalReport(tolerance=tolerance)
+    if not ratios:
+        return report
+
+    median = statistics.median(ratio for _, _, _, ratio in ratios)
+    report.ratio_median = round(median, 6)
+    for key, item_a, item_b, ratio in ratios:
+        # 中位数必然 > 0（所有单价 > 0），无需额外兜底
+        matched = abs(ratio - median) / median <= tolerance
+        report.comparisons.append(
+            ProportionalComparison(
+                key=key,
+                name=item_a.raw_name,
+                item_a=item_a,
+                item_b=item_b,
+                ratio=round(ratio, 6),
+                matched=matched,
+            )
+        )
+    report.comparisons.sort(key=lambda item: (not item.matched, item.name))
+    return report
+
+
+def build_proportional_evidence(
+    report: ProportionalReport,
+    *,
+    min_shared: int,
+    min_ratio_diff: float,
+    min_count: int,
+    min_ratio: float,
+) -> EvidenceDraft | None:
+    """逐项单价「等比例系数浮动」达到门槛时生成一条高风险证据。
+
+    命中条件（全部满足）：
+    - 共同分项数 >= ``min_shared``；
+    - 比值中位数偏离 1.0 至少 ``min_ratio_diff``（排除单纯「价格相近」）；
+    - 围绕中位数的命中条数 >= ``min_count`` 且占比 >= ``min_ratio``。
+
+    这表示两家在不同分项上并非逐项相同，而是整份单价表被同一个系数缩放，
+    常见于套用同一份底稿后统一调价。
+    """
+    if report.shared_count < min_shared:
+        return None
+    median = report.ratio_median
+    if median <= 0 or abs(median - 1.0) < min_ratio_diff:
+        return None
+    if report.matched_count < min_count or report.matched_ratio < min_ratio:
+        return None
+
+    matched = [item for item in report.comparisons if item.matched]
+    # 代表性对照样本：命中项优先，按名称取前 20 条；未命中项最多补 5 条，
+    # 方便复核人看到「哪些没有跟随同一系数」。
+    samples = matched[:20]
+    if len(samples) < 20:
+        samples += [item for item in report.comparisons if not item.matched][: 20 - len(samples)]
+    first = matched[0]
+    return EvidenceDraft(
+        evidence_type=EvidenceType.PRICE.value,
+        subtype="line_item_proportional",
+        severity=RiskLevel.HIGH.value,
+        summary=(
+            f"{first.item_a.company_name} 与 {first.item_b.company_name} 的 "
+            f"{report.shared_count} 个共同分项中，{report.matched_count} 项单价"
+            f"围绕 {median:.4f} 倍系数浮动（占 {report.matched_ratio:.0%}）："
+            f"例如 {first.name} 由 {first.item_a.unit_price:,.4f} 元变为 "
+            f"{first.item_b.unit_price:,.4f} 元"
+        ),
+        evidence_data={
+            "rule": "line_item_proportional",
+            "rule_label": PROPORTIONAL_RULE_LABEL,
+            "ratio_median": median,
+            "matched_count": report.matched_count,
+            "shared_count": report.shared_count,
+            "matched_ratio": round(report.matched_ratio, 4),
+            "tolerance": report.tolerance,
+            "items": [
+                {
+                    "name": item.name,
+                    "ratio": item.ratio,
+                    "matched": item.matched,
+                    "unit_price_a": item.item_a.unit_price,
+                    "unit_price_b": item.item_b.unit_price,
+                    "source_a": item.item_a.source,
+                    "source_b": item.item_b.source,
+                }
+                for item in samples
+            ],
+            "note": (
+                "比值 = 乙企业单价 / 甲企业单价。整表单价呈同一系数缩放可能源于"
+                "套用同一份报价底稿；也可能来自统一调价，需结合清单来源与工程量核实。"
+            ),
+        },
+        source_a=first.item_a.source,
+        source_b=first.item_b.source,
+    )
+
+
 RULE_LABEL = "逐项单价雷同"
+PROPORTIONAL_RULE_LABEL = "逐项单价等比例浮动"

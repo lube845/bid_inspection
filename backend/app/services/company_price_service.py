@@ -31,10 +31,17 @@ _PRICE_KEYS = ("单价", "综合单价", "unitprice", "unit price")
 _UNIT_KEYS = ("单位", "unit")
 _QTY_KEYS = ("数量", "工程量", "quantity", "qty")
 _TOTAL_KEYS = ("投标总报价", "总报价", "投标报价", "总价", "合计金额", "total")
+# 行级合价列：用于「申报总价 vs 分项汇总」校验。刻意不含「金额」「合计」，
+# 避免和大写金额列、汇总行混淆。
+_LINE_TOTAL_KEYS = ("合价", "分项合价", "小计", "linetotal", "line total")
 _UPPER_KEYS = ("大写金额", "大写")
 
 _HEADER_SCAN_ROWS = 10
 _MAX_ITEMS = 2000
+# 申报总价与分项汇总的相对偏差超过该比例时提示（预览阶段与规则默认值一致）
+_TOTAL_SUM_TOLERANCE = 0.01
+# 量级差异（元 vs 万元等）即使比例判据不极端也单独提示
+_TOTAL_SUM_MAGNITUDE = 10
 
 
 def _norm_header(cell) -> str:
@@ -100,6 +107,8 @@ def parse_company_price_file(filename: str, data: bytes) -> dict:
         )
 
     total_amount: float | None = None
+    # 只有「合计 / 总报价」这类显式行才算申报总价；推算值不参与一致性校验
+    declared_total: float | None = None
     amount_upper: str | None = None
     items: list[dict] = []
     errors: list[dict] = []
@@ -125,6 +134,7 @@ def parse_company_price_file(filename: str, data: bytes) -> dict:
             candidate = _clean_amount(total_text)
             if candidate and candidate > 0:
                 total_amount = candidate
+                declared_total = candidate
                 if columns.get("upper"):
                     amount_upper = cell(columns.get("upper")) or None
                 continue
@@ -134,6 +144,7 @@ def parse_company_price_file(filename: str, data: bytes) -> dict:
                 candidate = _clean_amount(value)
                 if candidate and candidate > 0:
                     total_amount = candidate
+                    declared_total = candidate
                     break
             continue
 
@@ -160,6 +171,9 @@ def parse_company_price_file(filename: str, data: bytes) -> dict:
             )
             break
         quantity = _clean_amount(cell(columns.get("quantity")))
+        line_total = _clean_amount(cell(columns.get("line_total")))
+        if line_total is not None and line_total <= 0:
+            line_total = None
         items.append(
             {
                 "row": offset,
@@ -168,8 +182,35 @@ def parse_company_price_file(filename: str, data: bytes) -> dict:
                 "unit": cell(columns.get("unit")) or None,
                 "quantity": quantity if quantity and quantity > 0 else None,
                 "unit_price": round(price, 4),
+                # 仅用于导入预览的一致性校验与展示；落库时该字段会被忽略
+                "line_total": round(line_total, 2) if line_total is not None else None,
             }
         )
+
+    if declared_total is not None and items:
+        item_sum = _item_sum(items)
+        if item_sum is not None:
+            difference = abs(declared_total - item_sum)
+            deviation = difference / max(abs(declared_total), 1e-9)
+            smaller = min(declared_total, item_sum)
+            larger = max(declared_total, item_sum)
+            magnitude_mismatch = (
+                smaller > 0 and larger / smaller >= _TOTAL_SUM_MAGNITUDE
+            )
+            if deviation > _TOTAL_SUM_TOLERANCE or magnitude_mismatch:
+                hint = "，疑似单位或量级填写错误" if magnitude_mismatch else ""
+                warnings.append(
+                    {
+                        "row": 0,
+                        "field": "total",
+                        "message": (
+                            f"申报总报价 {declared_total:,.2f} 元与分项汇总 "
+                            f"{item_sum:,.2f} 元不一致：相差 {difference:,.2f} 元，"
+                            f"偏差 {deviation:.1%}（容差 {_TOTAL_SUM_TOLERANCE:.0%}）"
+                            f"{hint}，请核对单价、数量或合计公式"
+                        ),
+                    }
+                )
 
     if total_amount is None and items:
         # 没有合计行时，用「数量 × 单价」求和作为提示值，但明确标注是推算的
@@ -199,6 +240,25 @@ def parse_company_price_file(filename: str, data: bytes) -> dict:
     }
 
 
+def _item_sum(items: list[dict]) -> float | None:
+    """按行合价（优先）或数量 × 单价求分项汇总。
+
+    任一分项无法计算时返回 None：覆盖不完整的汇总不能与申报总价比较，
+    否则未纳入的分项会被误报成总价偏差。
+    """
+    total = 0.0
+    for item in items:
+        if item.get("line_total") is not None:
+            total += float(item["line_total"])
+            continue
+        quantity = item.get("quantity")
+        price = item.get("unit_price")
+        if not quantity or not price:
+            return None
+        total += float(quantity) * float(price)
+    return round(total, 2)
+
+
 def _locate_header(rows: list[list]) -> tuple[int, dict[str, int]]:
     """在前若干行里找表头，返回（行下标, 列映射）。"""
     for index, row in enumerate(rows[:_HEADER_SCAN_ROWS]):
@@ -211,6 +271,7 @@ def _locate_header(rows: list[list]) -> tuple[int, dict[str, int]]:
             "unit": _match_column(header, _UNIT_KEYS),
             "quantity": _match_column(header, _QTY_KEYS),
             "total": _match_column(header, _TOTAL_KEYS),
+            "line_total": _match_column(header, _LINE_TOTAL_KEYS),
             "upper": _match_column(header, _UPPER_KEYS),
         }
         has_items = columns["name"] is not None and columns["price"] is not None

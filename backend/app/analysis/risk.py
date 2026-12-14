@@ -86,6 +86,12 @@ def personnel_risk(
 
 
 def price_risk(severities: list[str]) -> tuple[str, list[str]]:
+    """组合价格风险等级。
+
+    所有非质量类的价格证据都按严重度计入，包括总报价规则以及清单明细的
+    ``line_item_duplicate`` / ``line_item_proportional``。调用方在汇总前已排除
+    ``QUALITY_RULES``（大小写不一致、总价与分项汇总不符等单家质量项）。
+    """
     level = max_risk(*severities) if severities else RiskLevel.NONE.value
     reasons = [] if level == RiskLevel.NONE.value else [f"涉及 {len(severities)} 条价格异常规则"]
     return level, reasons
