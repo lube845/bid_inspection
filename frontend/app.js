@@ -4089,6 +4089,10 @@ const RULE_PARAM_GROUPS = {
     { title: "百度 OCR 凭据", keys: ["baidu_api_key", "baidu_secret_key"] },
     { title: "识别参数", keys: ["baidu_language_type", "baidu_detect_direction", "baidu_probability", "ocr_timeout_seconds", "ocr_max_file_mb"] },
   ],
+  semantic: [
+    { title: "外部 Embedding 接口", keys: ["semantic_provider", "semantic_endpoint", "semantic_model", "semantic_api_key"] },
+    { title: "召回参数", keys: ["semantic_min_score", "semantic_top_k", "semantic_timeout_seconds"] },
+  ],
 };
 
 /* 参数说明：规则页只解释「这个参数管什么」，具体口径见各维度文档 */
@@ -4143,7 +4147,19 @@ const RULE_PARAM_KINDS = {
   baidu_probability: "switch",
   ocr_timeout_seconds: "number",
   ocr_max_file_mb: "size",
+  semantic_enabled: "switch",
+  semantic_provider: "semantic_provider",
+  semantic_api_key: "secret",
+  semantic_min_score: "number",
+  semantic_top_k: "number",
+  semantic_timeout_seconds: "number",
 };
+
+const SEMANTIC_PROVIDER_OPTIONS = [
+  ["none", "未启用"],
+  ["http", "OpenAI 兼容接口（HTTP）"],
+  ["openai_compatible", "OpenAI 兼容接口（别名）"],
+];
 
 const OCR_LANGUAGE_OPTIONS = [
   ["CHN_ENG", "中英文混合"],
@@ -4207,6 +4223,14 @@ function ruleParamLabel(key) {
     baidu_probability: "返回识别置信度",
     ocr_timeout_seconds: "单页识别超时（秒）",
     ocr_max_file_mb: "单次 OCR 文件大小上限（MB）",
+    semantic_enabled: "启用语义查重",
+    semantic_provider: "调用方式",
+    semantic_endpoint: "Embedding 接口地址",
+    semantic_model: "模型名称",
+    semantic_api_key: "API Key（可选）",
+    semantic_min_score: "最低余弦相似度",
+    semantic_top_k: "每组合最大召回数",
+    semantic_timeout_seconds: "请求超时（秒）",
   }[key] || key;
 }
 
@@ -4219,8 +4243,12 @@ function ruleParamValue(value) {
 
 /* 敏感参数在清单里只显示「已配置 / 未配置」，不显示真实值 */
 function ruleParamDisplay(key, value) {
-  if (key === "baidu_api_key" || key === "baidu_secret_key") {
+  if (key === "baidu_api_key" || key === "baidu_secret_key" || key === "semantic_api_key" || key === "ocr_api_token") {
     return String(value || "").trim() ? "已配置" : "未配置";
+  }
+  if (key === "semantic_provider") {
+    const found = SEMANTIC_PROVIDER_OPTIONS.find(([code]) => code === value);
+    return found ? found[1] : ruleParamValue(value);
   }
   return ruleParamValue(value);
 }
@@ -4256,6 +4284,9 @@ const RULE_PARAM_BOUND = {
   structure_min_titles: { min: 1, max: 50, step: 1 },
   structure_title_ratio: { min: 0, max: 1, step: 0.01 },
   structure_table_min: { min: 1, max: 50, step: 1 },
+  semantic_min_score: { min: 0, max: 1, step: 0.01 },
+  semantic_top_k: { min: 1, max: 200, step: 1 },
+  semantic_timeout_seconds: { min: 1, max: 600, step: 1 },
 };
 
 function ruleParamBound(key, value) {
@@ -4317,6 +4348,22 @@ async function renderSystemRules(container) {
       ${isAdmin ? `<button type="button" class="btn small" id="ocr-test">${icon("refresh")}测试连接</button>` : ""}
     </div>` : "";
 
+  const semanticPanel = systemRuleDim === "semantic" ? `
+    <div class="rule-switch-row">
+      <label class="switch">
+        <input type="checkbox" id="semantic-enabled" ${params.semantic_enabled ? "checked" : ""} ${isAdmin ? "" : "disabled"}>
+        <span class="switch-track" aria-hidden="true"></span>
+        <span class="switch-text">启用语义查重（Embedding）</span>
+      </label>
+    </div>
+    <div class="rule-ocr-bar">
+      <span class="small">接口 <strong>${esc(params.semantic_endpoint || "未配置")}</strong></span>
+      <span class="spacer"></span>
+      <span class="small muted">模型 ${esc(params.semantic_model || "—")}</span>
+      <span class="small muted">阈值 ${num(params.semantic_min_score, 0.85)}</span>
+      ${isAdmin ? `<button type="button" class="btn small" id="semantic-test">${icon("refresh")}测试连接</button>` : ""}
+    </div>` : "";
+
   const historyRows = history.map((version) => {
     const changed = (version.changed || []).map((item) => `
       <tr><td>${esc(ruleParamLabel(item.key))}</td>
@@ -4348,6 +4395,7 @@ async function renderSystemRules(container) {
             ${isAdmin ? `<button class="btn small primary" data-new-rule="${esc(dimension.dimension)}">${icon("plus")}新建版本</button>` : ""}
           </div>
           ${ocrPanel}
+          ${semanticPanel}
           ${groups ? `<div class="rule-groups">${groups}</div>` : `<div class="muted small" style="margin-top:12px">该维度暂无参数。</div>`}
           ${(active && (active.not_enforced_params || []).length) ? `<div class="warn-box small">以下参数在 V1.0 仅记录与展示，尚未接入检测引擎：${esc((active.not_enforced_params || []).map(ruleParamLabel).join("、"))}</div>` : ""}
         </div>
@@ -4401,6 +4449,41 @@ async function renderSystemRules(container) {
       toast(result.message, "success");
     } catch (error) { toast(error.message, "error"); }
   }, "测试中…"));
+
+  const semanticToggle = $("#semantic-enabled", container);
+  semanticToggle?.addEventListener("change", async () => {
+    const enabled = semanticToggle.checked;
+    semanticToggle.disabled = true;
+    try {
+      await api("/system/rules/versions", {
+        method: "POST",
+        body: {
+          dimension: "semantic",
+          params: {
+            ...params,
+            semantic_enabled: enabled,
+            semantic_provider: enabled && (!params.semantic_provider || params.semantic_provider === "none") ? "http" : params.semantic_provider,
+          },
+          change_reason: enabled ? "启用语义查重" : "停用语义查重",
+          activate: true,
+          confirmed: true,
+        },
+      });
+      toast(enabled ? "已启用语义查重" : "已停用语义查重", "success");
+    } catch (error) {
+      toast(error.message, "error");
+      semanticToggle.checked = !enabled;
+    }
+    await renderSystemRules(container);
+  });
+
+  const semanticTestBtn = $("#semantic-test", container);
+  semanticTestBtn?.addEventListener("click", () => withBusy(semanticTestBtn, async () => {
+    try {
+      const result = await api("/system/semantic/test", { method: "POST", body: {} });
+      toast(result.message, "success");
+    } catch (error) { toast(error.message, "error"); }
+  }, "测试中…"));
 }
 
 /* 编辑表单里的一个参数控件 */
@@ -4420,10 +4503,17 @@ function ruleParamField(key, value, providers) {
   if (kind === "secret") {
     return `<label class="small">${esc(label)}
       <input type="password" name="param" data-param="${esc(key)}" data-kind="secret" value="" autocomplete="new-password"
-        placeholder="${value ? "已配置，留空表示不修改" : "请输入百度智能云凭据"}">
+        placeholder="${value ? "已配置，留空表示不修改" : "请输入 API Key / 凭据"}">
       <span class="field-hint">${esc(hint)}${value ? " · 已配置，留空表示不修改" : ""}
         <button type="button" class="link-btn" data-clear-secret>清除</button>
       </span>
+    </label>`;
+  }
+  if (kind === "semantic_provider") {
+    const options = SEMANTIC_PROVIDER_OPTIONS.map(([code, text]) =>
+      `<option value="${esc(code)}" ${code === value ? "selected" : ""}>${esc(text)}</option>`).join("");
+    return `<label class="small">${esc(label)}
+      <select name="param" data-param="${esc(key)}" data-kind="provider">${options}</select>
     </label>`;
   }
   if (kind === "provider") {

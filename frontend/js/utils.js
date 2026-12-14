@@ -21,6 +21,7 @@
   const DIM = { text: "文本相似分析", personnel: "人员重复分析", price: "价格异常分析" };
   const SUBTYPE = {
     text_similarity: "文本相似",
+    semantic_similarity: "语义相似（Embedding）",
     exact_name: "完全同名",
     similar_name: "疑似相似姓名",
     high_concentration: "报价高度集中",
