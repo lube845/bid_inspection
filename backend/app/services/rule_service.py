@@ -78,6 +78,22 @@ PRICE_PARAMS = {
     "price_line_item_min_shared": 5,
     "price_line_item_min_identical": 4,
     "price_line_item_min_ratio": 0.6,
+    # 价格比对矩阵：同项单价被视为「完全相同」的相对容差（>= 0）；
+    # 与同项中位价的偏差达到该比例时标为「偏离」（0～1）。
+    # 矩阵与逐项单价证据共用这一套口径，不另设参数。
+    "price_line_item_identical_tolerance": 0.0001,
+    "price_matrix_outlier_ratio": 0.3,
+    # 逐项单价「等比例系数浮动」：两家共同分项的单价比值围绕某个中位数
+    # 系统性缩放。最少共同分项数、中位数偏离 1.0 的最小幅度、围绕中位数
+    # 的最大相对容差、最少命中条数与命中占比（0～1）。
+    "price_proportional_min_shared": 5,
+    "price_proportional_min_ratio_diff": 0.005,
+    "price_proportional_tolerance": 0.01,
+    "price_proportional_min_count": 4,
+    "price_proportional_min_ratio": 0.6,
+    # 单家「申报总价 vs 分项汇总」校验：相对偏差超过该比例时提示（>= 0）。
+    # 这是单家质量项，不参与组合串标价格风险。
+    "price_total_sum_tolerance": 0.02,
     # 单家大小写金额一致性（质量项）
     "price_amount_case_consistency": True,
 }
@@ -186,6 +202,17 @@ def default_params(dimension: str) -> dict:
             "price_line_item_min_shared": 5,
             "price_line_item_min_identical": 4,
             "price_line_item_min_ratio": 0.6,
+            # 价格比对矩阵共用口径
+            "price_line_item_identical_tolerance": 0.0001,
+            "price_matrix_outlier_ratio": 0.3,
+            # 逐项单价等比例系数浮动
+            "price_proportional_min_shared": 5,
+            "price_proportional_min_ratio_diff": 0.005,
+            "price_proportional_tolerance": 0.01,
+            "price_proportional_min_count": 4,
+            "price_proportional_min_ratio": 0.6,
+            # 单家申报总价 vs 分项汇总（质量项）
+            "price_total_sum_tolerance": 0.02,
             "price_amount_case_consistency": True,
         }
     if dimension == "ocr":
@@ -515,6 +542,54 @@ def _validate_ocr_params(params: dict) -> None:
             raise RuleError("OCR_ENDPOINT 必须是 http(s) 地址")
 
 
+def _validate_price_params(params: dict) -> None:
+    """价格维度参数校验：阈值配置错误在保存规则时就暴露。
+
+    校验范围：
+    - 相对容差 / 偏离比例 / 占比阈值均落在 0～1；
+    - 最少共同分项数、最少命中条数为正整数；
+    - 中位数偏离 1.0 的最小幅度 >= 0，单家总价偏差容差 >= 0。
+    """
+    ratio_keys = (
+        "price_close_deviation",
+        "price_sequence_tolerance",
+        "price_line_item_min_ratio",
+        "price_line_item_identical_tolerance",
+        "price_matrix_outlier_ratio",
+        "price_proportional_min_ratio_diff",
+        "price_proportional_tolerance",
+        "price_proportional_min_ratio",
+        "price_total_sum_tolerance",
+    )
+    count_keys = (
+        "price_line_item_min_shared",
+        "price_line_item_min_identical",
+        "price_proportional_min_shared",
+        "price_proportional_min_count",
+        "tail_concentration_min_count",
+    )
+    for key in ratio_keys:
+        try:
+            value = float(params.get(key, PRICE_PARAMS[key]))
+        except (TypeError, ValueError) as exc:
+            raise RuleError(f"价格参数 {key} 必须是数值") from exc
+        if not 0 <= value <= 1:
+            raise RuleError(f"价格参数 {key} 必须在 0～1 之间")
+    try:
+        cv = float(params.get("price_cv", PRICE_PARAMS["price_cv"]))
+    except (TypeError, ValueError) as exc:
+        raise RuleError("价格参数 price_cv 必须是数值") from exc
+    if not 0 <= cv <= 1:
+        raise RuleError("报价变异系数阈值必须在 0～1 之间")
+    for key in count_keys:
+        try:
+            value = int(params.get(key, PRICE_PARAMS[key]))
+        except (TypeError, ValueError) as exc:
+            raise RuleError(f"价格参数 {key} 必须是整数") from exc
+        if value < 1:
+            raise RuleError(f"价格参数 {key} 必须为正整数")
+
+
 def _validate_semantic_params(params: dict) -> None:
     """语义查重参数校验：配置错误应在保存规则时暴露，而不是分析任务里。"""
     provider = str(params.get("semantic_provider") or "none").strip().lower()
@@ -572,6 +647,8 @@ def create_version(
             )
     if dimension == "text":
         _validate_text_params(merged)
+    if dimension == "price":
+        _validate_price_params(merged)
     if dimension == "ocr":
         _normalize_ocr_params(merged)
         _validate_ocr_params(merged)
@@ -694,6 +771,14 @@ def resolve_thresholds(snapshot: dict[str, dict]) -> dict:
         "price_line_item_min_shared": 5,
         "price_line_item_min_identical": 4,
         "price_line_item_min_ratio": 0.6,
+        "price_line_item_identical_tolerance": 0.0001,
+        "price_matrix_outlier_ratio": 0.3,
+        "price_proportional_min_shared": 5,
+        "price_proportional_min_ratio_diff": 0.005,
+        "price_proportional_tolerance": 0.01,
+        "price_proportional_min_count": 4,
+        "price_proportional_min_ratio": 0.6,
+        "price_total_sum_tolerance": 0.02,
         "special_tail": ["888", "999", "998"],
         "tail_concentration_min_count": 3,
         "common_tail_values": ["000", "500"],

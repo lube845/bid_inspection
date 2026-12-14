@@ -122,6 +122,27 @@ def price_thresholds(thresholds: dict | None) -> dict:
         "price_matrix_outlier_ratio": threshold(
             thresholds, "price_matrix_outlier_ratio", 0.3
         ),
+        # 逐项单价「等比例系数浮动」：共同分项的最少数量、中位数偏离 1.0 的
+        # 最小幅度、围绕中位数的相对容差、命中条数与命中占比门槛
+        "price_proportional_min_shared": threshold(
+            thresholds, "price_proportional_min_shared", 5
+        ),
+        "price_proportional_min_ratio_diff": threshold(
+            thresholds, "price_proportional_min_ratio_diff", 0.005
+        ),
+        "price_proportional_tolerance": threshold(
+            thresholds, "price_proportional_tolerance", 0.01
+        ),
+        "price_proportional_min_count": threshold(
+            thresholds, "price_proportional_min_count", 4
+        ),
+        "price_proportional_min_ratio": threshold(
+            thresholds, "price_proportional_min_ratio", 0.6
+        ),
+        # 单家「申报总价 vs 分项汇总」质量项：相对偏差容差（>= 0）
+        "price_total_sum_tolerance": threshold(
+            thresholds, "price_total_sum_tolerance", 0.02
+        ),
         # 尾数特征：特殊尾数取值与尾数集中的最少家数
         "special_tail": threshold(
             thresholds, "special_tail", ["888", "999", "998"]
