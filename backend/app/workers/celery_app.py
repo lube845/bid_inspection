@@ -2,6 +2,11 @@ from celery import Celery
 
 from app.core.config import settings
 
+# 两类任务的资源画像差异很大：解析 / OCR 偏 I/O 且易受外部服务拖慢，
+# 两两比对分析偏 CPU 与内存。拆成独立队列后可以各自扩容、互不阻塞。
+PARSE_QUEUE = "parse"
+ANALYSIS_QUEUE = "analysis"
+
 celery_app = Celery(
     "bid_inspection",
     broker=settings.redis_url,
@@ -24,4 +29,12 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_track_started=True,
     result_expires=86400,
+    # 显式路由两类任务；未单独声明的新任务默认进入分析队列。
+    # 单测 / SYNC_TASKS=true 时任务在进程内直接执行，不经过队列，行为不变。
+    task_default_queue=ANALYSIS_QUEUE,
+    task_routes={
+        "app.workers.tasks.parse_file_task": {"queue": PARSE_QUEUE},
+        "app.workers.tasks.run_analysis_task": {"queue": ANALYSIS_QUEUE},
+        "app.workers.tasks.retry_pair_task": {"queue": ANALYSIS_QUEUE},
+    },
 )

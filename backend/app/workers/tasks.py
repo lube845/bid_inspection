@@ -5,7 +5,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.services import analysis_service, file_service
-from app.workers.celery_app import celery_app
+from app.workers.celery_app import ANALYSIS_QUEUE, PARSE_QUEUE, celery_app
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,7 @@ def _analysis_timeout_message() -> str:
 @celery_app.task(
     name="app.workers.tasks.parse_file_task",
     bind=True,
+    queue=PARSE_QUEUE,
     max_retries=2,
     soft_time_limit=settings.celery_parse_soft_time_limit,
     time_limit=settings.celery_parse_time_limit,
@@ -57,6 +58,7 @@ def parse_file_task(self, file_id: str) -> None:
 @celery_app.task(
     name="app.workers.tasks.run_analysis_task",
     bind=True,
+    queue=ANALYSIS_QUEUE,
     max_retries=1,
     soft_time_limit=settings.celery_analysis_soft_time_limit,
     time_limit=settings.celery_analysis_time_limit,
@@ -82,7 +84,9 @@ def run_analysis_task(self, task_id: str) -> None:
         db.close()
 
 
-@celery_app.task(name="app.workers.tasks.retry_pair_task")
+@celery_app.task(
+    name="app.workers.tasks.retry_pair_task", queue=ANALYSIS_QUEUE
+)
 def retry_pair_task(task_id: str, pair_id: str) -> None:
     from app.models import AnalysisTask, ComparisonPair
 

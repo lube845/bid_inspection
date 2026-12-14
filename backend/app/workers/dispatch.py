@@ -1,5 +1,6 @@
 from app.core.config import settings
 from app.db.session import SessionLocal
+from app.workers.celery_app import ANALYSIS_QUEUE, PARSE_QUEUE
 
 
 def enqueue_parse(file_id: str) -> None:
@@ -14,7 +15,7 @@ def enqueue_parse(file_id: str) -> None:
         return
     from app.workers.tasks import parse_file_task
 
-    parse_file_task.delay(file_id)
+    parse_file_task.apply_async(args=[file_id], queue=PARSE_QUEUE)
 
 
 def enqueue_analysis(task_id: str) -> None:
@@ -31,7 +32,7 @@ def enqueue_analysis(task_id: str) -> None:
 
     # 固定 Celery 任务 id = 分析任务 id：取消接口无需额外字段就能精确定位
     # 尚未开始或正在排队的任务并撤销它。
-    run_analysis_task.apply_async(args=[task_id], task_id=task_id)
+    run_analysis_task.apply_async(args=[task_id], task_id=task_id, queue=ANALYSIS_QUEUE)
 
 
 def enqueue_retry_pair(task_id: str, pair_id: str) -> None:
@@ -50,4 +51,4 @@ def enqueue_retry_pair(task_id: str, pair_id: str) -> None:
         return
     from app.workers.tasks import retry_pair_task
 
-    retry_pair_task.delay(task_id, pair_id)
+    retry_pair_task.apply_async(args=[task_id, pair_id], queue=ANALYSIS_QUEUE)
