@@ -1166,8 +1166,8 @@ summary:focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; 
   font-size: 12px; font-weight: 650; color: var(--muted);
   margin: 0 0 10px; letter-spacing: 0.02em;
 }
-.rule-group .kv { grid-template-columns: minmax(120px, 42%) 1fr; gap: 8px 12px; }
-.rule-group .kv dt { color: var(--text-2); font-size: 12px; }
+.rule-group .kv { grid-template-columns: minmax(120px, 52%) 1fr; gap: 8px 12px; }
+.rule-group .kv dt { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
 .rule-group .kv dt .hint { display: block; font-size: 11px; color: var(--muted); font-weight: 400; margin-top: 1px; }
 .rule-group .kv dd { font-size: 13px; }
 

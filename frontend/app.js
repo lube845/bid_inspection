@@ -4025,6 +4025,12 @@ function ruleParamLabel(key) {
     merge_gap_chars: "相邻证据融合间隔",
     text_cross_type_guard_chars: "跨章节命中长度门槛",
     tender_exclusion_ratio: "招标公共内容豁免阈值",
+    template_min_companies: "共同模板最少企业数",
+    template_max_informativeness: "模板最大信息量阈值",
+    template_max_chars_guard: "模板字数保护上限",
+    structure_min_titles: "结构比对最少标题数",
+    structure_title_ratio: "结构标题相似阈值",
+    structure_table_min: "结构比对最少表格数",
     risk_text_high_similarity: "文本高风险加权相似度阈值",
     risk_text_medium_similarity: "文本中风险加权相似度阈值",
     similar_name_ratio: "近名相似度阈值",
@@ -4204,7 +4210,7 @@ async function renderSystemRules(container) {
             <span class="spacer"></span>
             <span class="small muted">共 ${history.length} 个版本</span>
           </div>
-          ${historyRows ? `<table><thead><tr><th>版本</th><th>状态</th><th>修改人</th><th>修改时间</th><th>修改原因</th><th>变更前后</th></tr></thead><tbody>${historyRows}</tbody></table>` : `<div class="small muted">暂无历史版本</div>`}
+          ${historyRows ? `<div class="table-scroll"><table><thead><tr><th>版本</th><th>状态</th><th>修改人</th><th>修改时间</th><th>修改原因</th><th>变更前后</th></tr></thead><tbody>${historyRows}</tbody></table></div>` : `<div class="small muted">暂无历史版本</div>`}
         </div>
       </div>
     </div>`;
