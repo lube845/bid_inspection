@@ -28,12 +28,14 @@ import base64
 import io
 import json
 import logging
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable
 
@@ -265,6 +267,298 @@ def extract_page_images(path: Path, page_index: int) -> list[bytes]:
     return images
 
 
+# ---------------------------------------------------------------- 表格重建
+# OCR 各家返回的坐标格式不同（bbox / 多边形 / location），但都可以归一到
+# 「(text, x0, y0, x1, y1)」的统一矩形。这里用与 ``pdfgeom`` 相同的几何思路：
+# 先按 y 聚成行，再按 x 排序，列间距超过阈值时插 ``\t``。
+
+_ROW_Y_TOLERANCE = 3.0
+_MIN_COLUMN_GAP = 8.0
+
+
+def _num(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _box_from_value(value) -> tuple[float, float, float, float] | None:
+    """从 bbox / box 多边形 / location / 显式 x0,y0,x1,y1 提取统一矩形。"""
+    if isinstance(value, (list, tuple)):
+        if len(value) >= 5:
+            # 已经是 (text, x0, y0, x1, y1) 无标签元组：由调用方处理
+            return None
+        if len(value) == 4:
+            numbers = [_num(item, float("nan")) for item in value]
+            if all(item == item for item in numbers):
+                return numbers[0], numbers[1], numbers[2], numbers[3]
+        if len(value) >= 4 and all(
+            isinstance(item, (list, tuple)) and len(item) >= 2 for item in value[:4]
+        ):
+            xs = [_num(item[0], float("nan")) for item in value]
+            ys = [_num(item[1], float("nan")) for item in value]
+            if all(item == item for item in xs + ys):
+                return min(xs), min(ys), max(xs), max(ys)
+        return None
+    if isinstance(value, dict):
+        box = value.get("bbox") or value.get("bounding_box") or value.get("box")
+        if box is not None:
+            parsed = _box_from_value(box)
+            if parsed is not None:
+                return parsed
+        location = value.get("location") or value.get("rect")
+        if isinstance(location, dict):
+            left = _num(location.get("left"), float("nan"))
+            top = _num(location.get("top"), float("nan"))
+            width = _num(location.get("width"), 0.0)
+            height = _num(location.get("height"), 0.0)
+            if left == left and top == top:
+                return left, top, left + width, top + height
+        if all(key in value for key in ("x0", "y0", "x1", "y1")):
+            return (
+                _num(value.get("x0")),
+                _num(value.get("y0")),
+                _num(value.get("x1")),
+                _num(value.get("y1")),
+            )
+    return None
+
+
+def _coerce_block(block) -> tuple[str, float, float, float, float] | None:
+    """把任意一条 OCR 文本块归一为 (text, x0, y0, x1, y1)。"""
+    if isinstance(block, (list, tuple)) and len(block) >= 5:
+        text = str(block[0] or "").strip()
+        box = _box_from_value(list(block[1:5]))
+        if text and box is not None:
+            return text, *box
+        return None
+    if isinstance(block, dict):
+        text = block.get("text") or block.get("words") or block.get("content")
+        if not isinstance(text, str) or not text.strip():
+            return None
+        box = _box_from_value(block)
+        if box is None:
+            return None
+        return text.strip(), *box
+    return None
+
+
+def reconstruct_ocr_tables(blocks) -> str:
+    """把带坐标的 OCR 文本块重建为「制表符分隔」的表格文本。
+
+    ``blocks`` 中每一项可以是 ``(text, x0, y0, x1, y1)``，或含
+    ``text/words`` 与 ``bbox`` / ``box`` / ``location`` 的字典，与具体 OCR
+    厂商无关。该函数的行为约定：
+
+    - 至少两行存在多列结构：按行按列用 ``\t`` 拼接；
+    - 否则视为普通正文：按阅读顺序（先上后下、先左后右）用换行拼接；
+    - 空输入返回空字符串。
+    """
+    parsed = [item for item in (_coerce_block(block) for block in blocks or []) if item]
+    if not parsed:
+        return ""
+
+    ordered = sorted(parsed, key=lambda item: (item[2], item[1]))
+    rows: list[dict] = []
+    for text, x0, y0, x1, y1 in ordered:
+        height = y1 - y0
+        tolerance = max(_ROW_Y_TOLERANCE, height * 0.5)
+        if rows and abs(rows[-1]["y"] - y0) <= tolerance:
+            rows[-1]["items"].append((text, x0, y0, x1, y1))
+        else:
+            rows.append({"y": y0, "items": [(text, x0, y0, x1, y1)]})
+
+    rebuilt: list[str] = []
+    table_like_rows = 0
+    for row in rows:
+        items = sorted(row["items"], key=lambda item: item[1])
+        cells: list[list[str]] = [[]]
+        previous_end: float | None = None
+        previous_height = max(1.0, items[0][4] - items[0][2]) if items else 10.0
+        for text, x0, y0, x1, y1 in items:
+            height = max(1.0, y1 - y0)
+            threshold = max(_MIN_COLUMN_GAP, min(previous_height, height) * 1.2)
+            gap = x0 - previous_end if previous_end is not None else 0.0
+            if previous_end is not None and gap > threshold:
+                cells.append([])
+            cells[-1].append(text)
+            previous_end = x1
+            previous_height = height
+        cells = [cell for cell in cells if cell]
+        if len(cells) >= 2:
+            table_like_rows += 1
+        rebuilt.append("\t".join("".join(cell) for cell in cells))
+
+    # 少于两行具备多列结构：按普通正文处理，不插入制表符
+    if table_like_rows < 2:
+        return "\n".join(text for text, *_ in ordered)
+    return "\n".join(rebuilt)
+
+
+def _item_text(item: dict) -> str | None:
+    for key in ("text", "words", "content", "word"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    words = item.get("words")
+    if isinstance(words, list):
+        parts = [
+            str(word.get("words") if isinstance(word, dict) else word or "").strip()
+            for word in words
+        ]
+        joined = "".join(part for part in parts if part)
+        return joined or None
+    return None
+
+
+def _collect_text_and_blocks(value, texts: list[str], blocks: list[tuple]) -> None:
+    """递归收集结构化响应里的文本与带坐标块。"""
+    if isinstance(value, str):
+        if value.strip():
+            texts.append(value.strip())
+        return
+    if isinstance(value, dict):
+        # 行对象里嵌套 word 列表时，word 的坐标比整行更细，优先使用
+        nested = value.get("words")
+        if (
+            isinstance(nested, list)
+            and nested
+            and all(isinstance(word, dict) for word in nested)
+            and all(_item_text(word) for word in nested)
+        ):
+            for word in nested:
+                _collect_text_and_blocks(word, texts, blocks)
+            return
+        text = _item_text(value)
+        if text:
+            texts.append(text)
+            box = _box_from_value(value)
+            if box is not None:
+                blocks.append((text, *box))
+            return
+        for key in ("blocks", "lines", "words_result", "items", "result", "pages"):
+            if key in value:
+                _collect_text_and_blocks(value[key], texts, blocks)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_text_and_blocks(item, texts, blocks)
+
+
+def _structured_text(value) -> str | None:
+    """把结构化 OCR 响应片段统一成文本。
+
+    所有文本块都有坐标时走表格重建；否则退化为按阅读顺序的换行文本。
+    """
+    texts: list[str] = []
+    blocks: list[tuple] = []
+    _collect_text_and_blocks(value, texts, blocks)
+    if not texts:
+        return None
+    if len(blocks) == len(texts):
+        text = reconstruct_ocr_tables(blocks)
+    else:
+        text = "\n".join(texts)
+    return _normalize_structured_text(text).strip() or None
+
+
+class _HTMLTableParser(HTMLParser):
+    """把 HTML ``<table>`` 解析成制表符分隔的文本行。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows: list[list[str]] = []
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+        self._in_cell = False
+
+    def handle_starttag(self, tag, attrs):  # noqa: ANN001 - HTMLParser 回调
+        if tag == "tr":
+            self._row = []
+        elif tag in {"td", "th"}:
+            if self._row is None:
+                self._row = []
+            self._cell = []
+            self._in_cell = True
+        elif tag == "br" and self._in_cell and self._cell is not None:
+            self._cell.append(" ")
+
+    def handle_endtag(self, tag):  # noqa: ANN001 - HTMLParser 回调
+        if tag in {"td", "th"} and self._row is not None:
+            text = "".join(self._cell or []).strip()
+            self._row.append(text)
+            self._cell = None
+            self._in_cell = False
+        elif tag == "tr" and self._row is not None:
+            if any(cell for cell in self._row):
+                self.rows.append(self._row)
+            self._row = None
+
+    def handle_data(self, data):  # noqa: ANN001 - HTMLParser 回调
+        if self._in_cell and self._cell is not None:
+            self._cell.append(data)
+
+    def text(self) -> str:
+        return "\n".join("\t".join(row) for row in self.rows)
+
+
+_MARKDOWN_SEPARATOR = re.compile(r"^:?-{3,}:?$")
+_MARKDOWN_CELL_SPLIT = re.compile(r"(?<!\\)\|")
+
+
+def _split_markdown_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in _MARKDOWN_CELL_SPLIT.split(stripped)]
+
+
+def _is_markdown_separator(cells: list[str]) -> bool:
+    return bool(cells) and all(
+        _MARKDOWN_SEPARATOR.match(cell.replace(" ", "")) for cell in cells if cell
+    )
+
+
+def _normalize_markdown_table(text: str) -> str | None:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 2 or not all("|" in line for line in lines):
+        return None
+    # 只有「每行都以 | 开头」或存在 |---| 分隔行时才当作 Markdown 表格，
+    # 避免把正文里偶然出现的竖线拆成表格。
+    separated = any(_is_markdown_separator(_split_markdown_row(line)) for line in lines)
+    if not separated and not all(line.startswith("|") for line in lines):
+        return None
+    rows: list[str] = []
+    for line in lines:
+        cells = _split_markdown_row(line)
+        if _is_markdown_separator(cells):
+            continue
+        rows.append("\t".join(cells))
+    return "\n".join(rows) if rows else None
+
+
+def _normalize_structured_text(text) -> str:
+    """HTML 表格 / Markdown 表格归一为 ``\t`` 行；普通文本原样返回。"""
+    value = str(text or "")
+    if "<table" in value.lower():
+        parser = _HTMLTableParser()
+        try:
+            parser.feed(value)
+            parser.close()
+        except Exception:  # pragma: no cover - HTMLParser 极少抛错
+            return value
+        table = parser.text()
+        if table:
+            return table
+    markdown = _normalize_markdown_table(value)
+    if markdown is not None:
+        return markdown
+    return value
+
+
 class BaiduOCRProvider(OCRProvider):
     """百度智能云 OCR 提供方。"""
 
@@ -399,12 +693,29 @@ class BaiduOCRProvider(OCRProvider):
 
     @staticmethod
     def _words_to_text(payload: dict) -> str | None:
-        words = [
-            str(item.get("words") or "")
+        items = [
+            item
             for item in (payload.get("words_result") or [])
-            if item.get("words")
+            if isinstance(item, dict) and item.get("words")
         ]
-        text = "\n".join(words).strip()
+        # 标准含位置版会返回 location；有坐标时按行/列重建表格，否则维持
+        # 原来的逐行拼接，兼容只返回文字的接口变体。
+        blocks = []
+        located = 0
+        for item in items:
+            text = str(item.get("words") or "").strip()
+            location = item.get("location")
+            if isinstance(location, dict):
+                box = _box_from_value({"location": location})
+                if box is not None:
+                    located += 1
+                    blocks.append((text, *box))
+                    continue
+            blocks.append((text, 0.0, 0.0, 0.0, 0.0))
+        if items and located == len(items):
+            text = reconstruct_ocr_tables(blocks).strip()
+        else:
+            text = "\n".join(str(item.get("words") or "").strip() for item in items).strip()
         return text or None
 
     def _request(self, extra: dict) -> dict:
@@ -548,7 +859,7 @@ class HttpOCRProvider(OCRProvider):
                 except (TypeError, ValueError):
                     continue
                 if index in results:
-                    results[index] = _clean_text(value)
+                    results[index] = _structured_text(value)
             return results
         if isinstance(pages, list):
             for position, item in enumerate(pages, start=1):
@@ -559,23 +870,13 @@ class HttpOCRProvider(OCRProvider):
                     index = int(raw_index)
                 except (TypeError, ValueError):
                     continue
-                text = item.get("text") or item.get("content") or item.get("words")
                 if index in results:
-                    results[index] = _clean_text(text)
+                    results[index] = _structured_text(item)
             return results
 
-        words = payload.get("words_result")
-        if isinstance(words, list):
-            text = _clean_text(
-                "\n".join(str(item.get("words") or "") for item in words if isinstance(item, dict))
-            )
-        else:
-            result = payload.get("result")
-            text = _clean_text(
-                payload.get("text")
-                or payload.get("content")
-                or (result.get("text") if isinstance(result, dict) else None)
-            )
+        # 顶层形态：words_result / blocks / lines / text / content / result.text。
+        # 带坐标的块会重建为制表符表格；Markdown/HTML 表格归一；普通文本原样。
+        text = _structured_text(payload)
         if text:
             # 单次请求包含多页时，统一把同一份文本回填到每一页由上层按需使用；
             # 外部服务若需要按页区分，应返回上面的 pages 结构。
