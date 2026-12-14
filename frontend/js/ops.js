@@ -90,15 +90,20 @@
           <div class="card">
             <div class="card-head">
               <h2>存储占用与孤儿清理</h2>
-              <span class="pill ${num(storage.orphan_file_count) ? "warn" : "ok"}">${num(storage.orphan_file_count) ? `孤儿 ${num(storage.orphan_file_count)} 个` : "无孤儿文件"}</span>
+              <div class="row" style="gap:6px">
+                <span class="pill ${storage.backend === "s3" ? "low" : ""}">${storage.backend === "s3" ? "S3 / COS / MinIO" : "本地存储"}</span>
+                <span class="pill ${num(storage.orphan_file_count) ? "warn" : "ok"}">${num(storage.orphan_file_count) ? `孤儿 ${num(storage.orphan_file_count)} 个` : "无孤儿文件"}</span>
+              </div>
             </div>
             <dl class="kv">
-              <dt>存储路径</dt><dd class="mono">${esc(storage.storage_root || "—")}</dd>
+              <dt>${storage.backend === "s3" ? "对象存储" : "存储路径"}</dt>
+              <dd class="mono">${esc(storage.backend === "s3" ? `${storage.s3?.bucket || "—"}${storage.s3?.endpoint ? ` (${storage.s3.endpoint})` : ""}` : (storage.storage_root || "—"))}</dd>
               <dt>物理文件</dt><dd>${num(storage.file_count)} 个 · <strong>${esc(storage.total_size || "0 B")}</strong></dd>
               <dt>数据库引用</dt><dd>${num(storage.referenced_file_count)} 个（有效记录 ${num(storage.active_file_count)} 条）</dd>
               <dt>孤儿文件</dt><dd>${num(storage.orphan_file_count)} 个 · <strong>${esc(storage.orphan_size || "0 B")}</strong></dd>
             </dl>
             <div class="row" style="margin-top:14px">
+              <button type="button" class="btn small" id="ops-storage-test">${icon("check")}测试连通性</button>
               <button type="button" class="btn small" id="ops-cleanup-preview">${icon("search")}预览清理</button>
               <button type="button" class="btn small danger" id="ops-cleanup-run" ${num(storage.orphan_file_count) ? "" : "disabled"}>${icon("trash")}执行清理</button>
             </div>
@@ -135,6 +140,20 @@
           ${keys.length ? `<div class="mono ops-key-list">${keys.slice(0, 20).map(esc).join("\n")}${keys.length > 20 ? `\n… 其余 ${keys.length - 20} 个` : ""}</div>` : ""}
         </div>`;
       };
+
+      const testStorageBtn = $("#ops-storage-test", container);
+      testStorageBtn?.addEventListener("click", () => withBusy(testStorageBtn, async () => {
+        try {
+          const res = await api("/system/storage/test", { method: "POST" });
+          toast(res.message || "存储连通性正常", "success");
+          const box = $("#ops-cleanup-result", container);
+          if (box) {
+            box.innerHTML = `<div class="info-box small" style="margin:0">
+              <strong>连通性正常（${esc(res.backend)}）：</strong>${esc(res.message || res.target || "")}
+            </div>`;
+          }
+        } catch (error) { toast(error.message, "error"); }
+      }, "检测中…"));
 
       const previewBtn = $("#ops-cleanup-preview", container);
       previewBtn?.addEventListener("click", () => withBusy(previewBtn, async () => {

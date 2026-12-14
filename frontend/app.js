@@ -149,6 +149,17 @@ async function downloadDocxReport(projectId, { pairId = null, taskId = null, fil
   triggerBlobDownload(blob, filename);
 }
 
+/* 离线 PDF 核查报告（防篡改、带页码与水印） */
+async function downloadPdfReport(projectId, { pairId = null, taskId = null, watermark = "", filename = "正式核查报告.pdf" } = {}) {
+  const params = new URLSearchParams();
+  if (taskId) params.set("task_id", taskId);
+  if (pairId) params.set("pair_id", pairId);
+  if (watermark && watermark.trim()) params.set("watermark", watermark.trim());
+  const query = params.toString();
+  const blob = await api(`/projects/${projectId}/export-pdf${query ? `?${query}` : ""}`, { blob: true });
+  triggerBlobDownload(blob, filename);
+}
+
 /* 带上传进度的请求：fetch 不支持上传进度，这里用 XHR */
 function uploadWithProgress(path, files, onProgress) {
   return new Promise((resolve, reject) => {
@@ -477,6 +488,7 @@ async function route() {
   closeActiveModal();
   setDrawer(false);
   document.body.classList.remove("viewer-focus-mode");
+  window.BidUI.detachViewerKeys?.();
   const raw = (location.hash || "#/workbench").slice(1);
   const [path, queryString] = raw.split("?");
   const params = new URLSearchParams(queryString || "");
@@ -1108,7 +1120,7 @@ async function renderOverview(container, project) {
     </tr>`).join("");
 
   container.innerHTML = `
-    <div class="grid cols-auto">
+    <div class="grid cols-3">
       ${statCard("投标企业", `${num(stats.company_count)} <small>/ ${num(stats.company_limit, 20)}</small>`, "users")}
       ${statCard("投标文件", num(stats.file_count), "file")}
       ${statCard("已解析文件", `${num(stats.parsed_file_count)} <small>/ ${num(stats.file_count)}</small>`, "scan")}
@@ -1386,7 +1398,10 @@ async function renderFiles(container, project) {
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <h2 style="margin:0">投标企业 <span class="muted" style="font-weight:400">${companyData.total} / ${companyData.limit}</span></h2>
-        ${canEditProject() ? `<button class="btn primary" id="add-company" ${companyData.total >= companyData.limit ? "disabled" : ""}>${icon("plus")}添加企业</button>` : ""}
+        <div class="row">
+          ${canEditProject() ? `<button class="btn small" id="bulk-import-btn" ${companyData.total >= companyData.limit ? "disabled" : ""}>${icon("upload")}压缩包批量导入</button>` : ""}
+          ${canEditProject() ? `<button class="btn primary small" id="add-company" ${companyData.total >= companyData.limit ? "disabled" : ""}>${icon("plus")}添加企业</button>` : ""}
+        </div>
       </div>
       <div style="margin-top:12px">${companyRows || `<div class="empty">暂无投标企业</div>`}</div>
       ${companyData.total >= companyData.limit ? `<div class="warn-box" style="margin-top:8px">已达 20 家企业上限</div>` : ""}
@@ -1396,6 +1411,10 @@ async function renderFiles(container, project) {
   $("#tender-upload")?.addEventListener("click", () => openUploadModal({
     title: "上传招标文件",
     endpoint: `/projects/${project.id}/tender-files`,
+    onDone: () => renderFiles(container, project),
+  }));
+  $("#bulk-import-btn")?.addEventListener("click", () => window.BidUI.openBulkImportModal({
+    project, api, openModal, toast, withBusy,
     onDone: () => renderFiles(container, project),
   }));
   $("#add-company")?.addEventListener("click", () => openAddCompany(project, container));
@@ -1871,14 +1890,17 @@ async function renderCompare(container, project, options = {}) {
         <span class="spacer"></span>
         <span class="small muted">共 ${pairs.length} 组</span>
       </div>
-      <div class="row" style="margin-top:12px">
+      <div class="row cmp-select-row" style="margin-top:12px">
         <select id="cmp-company-a" aria-label="选择企业A" ${companies.length ? "" : "disabled"}></select>
         <span class="muted" aria-hidden="true">${icon("arrow-left-right")}</span>
         <select id="cmp-company-b" aria-label="选择企业B" ${companies.length ? "" : "disabled"}></select>
         <span id="cmp-risk"></span>
         <span class="spacer"></span>
-        <button class="btn small" id="cmp-export" ${pairs.length && !overview.is_stale ? "" : "disabled"} title="${overview.is_stale ? "结果已过期，需重新比对后才能导出" : ""}">${icon("download")}导出本组合 Excel</button>
-        <button class="btn small primary" id="cmp-export-docx" ${pairs.length && !overview.is_stale ? "" : "disabled"} title="${overview.is_stale ? "结果已过期，需重新比对后才能导出" : ""}">${icon("file")}导出正式核查报告（Word）</button>
+        <div class="row" style="gap:6px">
+          <button class="btn small" id="cmp-export" ${pairs.length && !overview.is_stale ? "" : "disabled"} title="${overview.is_stale ? "结果已过期" : "导出本组合 Excel"}">${icon("download")}Excel</button>
+          <button class="btn small" id="cmp-export-docx" ${pairs.length && !overview.is_stale ? "" : "disabled"} title="${overview.is_stale ? "结果已过期" : "导出 Word 核查报告"}">${icon("file")}Word</button>
+          <button class="btn small primary" id="cmp-export-pdf" ${pairs.length && !overview.is_stale ? "" : "disabled"} title="${overview.is_stale ? "结果已过期" : "导出 PDF 核查报告"}">${icon("file")}PDF</button>
+        </div>
       </div>
       <div class="small muted" style="margin-top:8px" id="cmp-hint"></div>
       ${overview.is_stale ? `<div class="warn-box" style="margin-top:12px" role="alert">
@@ -1974,7 +1996,21 @@ async function renderCompare(container, project, options = {}) {
         taskId: overview.task?.id,
         filename: `${pair ? `${pair.company_a} vs ${pair.company_b}` : "比对证据"}-正式核查报告.docx`,
       });
-      toast("正式核查报告已导出", "success");
+      toast("Word 核查报告已导出", "success");
+    } catch (error) { toast(error.message, "error"); }
+  }, "生成中…"));
+
+  const pdfBtn = $("#cmp-export-pdf", container);
+  pdfBtn?.addEventListener("click", () => withBusy(pdfBtn, async () => {
+    if (!currentPairId) return toast("请先选择企业组合", "error");
+    const pair = pairs.find((item) => item.pair_id === currentPairId);
+    try {
+      await downloadPdfReport(project.id, {
+        pairId: currentPairId,
+        taskId: overview.task?.id,
+        filename: `${pair ? `${pair.company_a} vs ${pair.company_b}` : "比对证据"}-核查报告.pdf`,
+      });
+      toast("PDF 核查报告已导出", "success");
     } catch (error) { toast(error.message, "error"); }
   }, "生成中…"));
 
@@ -2565,7 +2601,10 @@ async function renderPriceMatrix(container, project) {
       if (cell.amount == null) {
         return `<td class="pm-cell pm-missing" title="${esc(priceCellTitle(cell, row, name))}"><span class="pm-dash">—</span></td>`;
       }
-      return `<td class="pm-cell pm-${info.cls}" title="${esc(priceCellTitle(cell, row, name))}">
+      const fileId = cell.source?.file_id || "";
+      const pageIdx = num(cell.source?.page_index) || 1;
+      const openAttrs = fileId ? ` data-open-file="${esc(fileId)}" data-page="${pageIdx}" role="button" tabindex="0"` : "";
+      return `<td class="pm-cell pm-${info.cls}${fileId ? " pm-cell--clickable" : ""}"${openAttrs} title="${esc(priceCellTitle(cell, row, name))}${fileId ? "\n点击打开原件定位" : ""}">
         <span class="pm-amount">${money(cell.amount)}</span>
         <span class="pm-dot" aria-hidden="true"></span>
       </td>`;
@@ -2652,9 +2691,11 @@ async function renderReport(container, project) {
           <h2 style="margin:0">分析报告</h2>
           ${task ? `<span class="small muted">任务 #${task.task_no} · ${TASK_STATUS[task.status] || task.status} · ${esc(task.algorithm_version)}</span>` : ""}
         </div>
-        <div class="row">
-          <button class="btn primary" id="download-report" ${task && !data.is_stale ? "" : "disabled"}>${icon("download")}下载 Excel 报告</button>
-          <button class="btn" id="download-docx" ${task && !data.is_stale ? "" : "disabled"} title="${data.is_stale ? "结果已过期" : ""}">${icon("file")}下载 Word 核查报告</button>
+        <div class="row" style="gap:8px">
+          <input type="text" id="pdf-watermark-input" class="pdf-watermark-input" maxlength="60" placeholder="PDF 水印（可选）" aria-label="PDF 水印文字" />
+          <button class="btn small" id="download-report" ${task && !data.is_stale ? "" : "disabled"}>${icon("download")}Excel</button>
+          <button class="btn small" id="download-docx" ${task && !data.is_stale ? "" : "disabled"} title="${data.is_stale ? "结果已过期" : ""}">${icon("file")}Word</button>
+          <button class="btn small primary" id="download-pdf" ${task && !data.is_stale ? "" : "disabled"} title="${data.is_stale ? "结果已过期" : ""}">${icon("file")}PDF 核查报告</button>
         </div>
       </div>
       ${!task ? `<div class="warn-box small">暂无可导出的分析结果</div>` : ""}
@@ -2702,7 +2743,21 @@ async function renderReport(container, project) {
         taskId: task?.id,
         filename: `${project.project_name}-正式核查报告.docx`,
       });
-      toast("正式核查报告已导出", "success");
+      toast("Word 核查报告已导出", "success");
+    } catch (error) { toast(error.message, "error"); }
+  }, "生成中…"));
+
+  const pdfDownloadBtn = $("#download-pdf", container);
+  pdfDownloadBtn?.addEventListener("click", () => withBusy(pdfDownloadBtn, async () => {
+    if (data.is_stale) { toast("结果已过期，请重新比对后再导出", "error"); return; }
+    const watermark = $("#pdf-watermark-input", container)?.value || "";
+    try {
+      await downloadPdfReport(project.id, {
+        taskId: task?.id,
+        watermark,
+        filename: `${project.project_name}-正式核查报告.pdf`,
+      });
+      toast("PDF 核查报告已导出", "success");
     } catch (error) { toast(error.message, "error"); }
   }, "生成中…"));
 }
@@ -2896,8 +2951,25 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
         <div class="viewer-body" id="side-b-body"></div>
       </div>
       <div class="viewer-col evidence-col">
-        <div class="col-head"><div class="title">证据清单与分析</div><div class="file" id="evidence-count"></div></div>
+        <div class="col-head">
+          <div class="row" style="justify-content:space-between">
+            <div class="title">证据清单与分析</div>
+            <span class="small muted mono" title="键盘快捷键">J/K · E · F</span>
+          </div>
+          <div class="file" id="evidence-count"></div>
+        </div>
         <div class="viewer-body">
+          <div class="ev-batch-bar" id="ev-batch-bar">
+            <label class="small" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" id="ev-batch-all" aria-label="全选当前列表证据" />
+              <span id="ev-batch-count">批量审核</span>
+            </label>
+            <span class="spacer"></span>
+            <button type="button" class="btn tiny primary" data-batch-status="confirmed" disabled>确认</button>
+            <button type="button" class="btn tiny" data-batch-status="excluded" disabled>排除</button>
+            <button type="button" class="btn tiny" data-batch-status="undecided" disabled>待定</button>
+            <button type="button" class="btn tiny ghost" id="ev-batch-clear" hidden>清空</button>
+          </div>
           <div class="evidence-list" id="evidence-list"></div>
           <div id="ev-more" class="ev-more"></div>
           <div id="evidence-detail" class="detail-block"><div class="muted small">请选择一条证据</div></div>
@@ -2909,6 +2981,7 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
   const detailEl = $("#evidence-detail", container);
   const bodyA = $("#side-a-body", container);
   const bodyB = $("#side-b-body", container);
+  let batchCtrl = null;
 
   const renderTabs = () => {
     $$("#evidence-tabs [data-type]", container).forEach((tab) => {
@@ -2926,7 +2999,9 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
     listEl.innerHTML = view.items.map((item) => `
       <div class="evidence-item review-${esc(item.review_status)} ${item.excluded_by_tender ? "tender-hit" : ""} ${item.id === view.currentId ? "active" : ""}"
         data-evidence-id="${esc(item.id)}" role="button" tabindex="0" aria-pressed="${item.id === view.currentId}" aria-label="查看证据：${esc(item.summary)}">
-        <div class="row">${item.evidence_type === "text"
+        <div class="row">
+          <input type="checkbox" class="ev-select-box" data-select-id="${esc(item.id)}" aria-label="勾选证据" />
+          ${item.evidence_type === "text"
           ? `<span class="small muted">${textEvidenceMetric(item)}</span>`
           : `<span class="pill ${esc(item.severity)}">${RISK[item.severity] || "无"}</span>`}
           <span class="small muted">${esc(subtypeLabel(item.subtype))}</span><span class="spacer"></span>
@@ -2935,6 +3010,7 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
         <div class="summary">${esc(item.summary)}</div>
         ${item.cluster_size > 1 ? `<div class="meta"><span class="flag">线索 · ${num(item.cluster_size)} 处命中</span>${item.cluster_index ? ` 第 ${num(item.cluster_index)}/${num(item.cluster_size)}` : ""}</div>` : ""}
       </div>`).join("") || `<div class="empty" style="padding:18px">没有符合筛选条件的证据</div>`;
+    batchCtrl?.bindListCheckboxes();
     if (view.items.length < view.total) {
       const more = document.createElement("button");
       more.type = "button";
@@ -3309,13 +3385,34 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
 
   /* 专注阅读：同时隐藏侧边栏与右栏，把整屏宽度让给两侧原文对照 */
   const focusBtn = $("#viewer-focus", container);
-  focusBtn?.addEventListener("click", () => {
+  const toggleFocusMode = () => {
     const grid = $(".viewer-grid", container);
+    if (!grid || !focusBtn) return;
     const active = grid.classList.toggle("focus");
     document.body.classList.toggle("viewer-focus-mode", active);
     focusBtn.classList.toggle("primary", active);
     focusBtn.setAttribute("aria-pressed", String(active));
     focusBtn.innerHTML = active ? `${icon("eye-off")}退出专注` : `${icon("eye")}专注阅读`;
+  };
+  focusBtn?.addEventListener("click", toggleFocusMode);
+
+  batchCtrl = window.BidUI.attachViewerBatchAndKeys?.({
+    container,
+    getItems: () => view.items,
+    getCurrentId: () => view.currentId,
+    selectEvidence: (id) => selectEvidence(id),
+    toggleFocus: toggleFocusMode,
+    api,
+    openModal,
+    toast,
+    withBusy,
+    onBatchDone: async () => {
+      await loadItems(true);
+      if (view.currentId) {
+        const refreshed = await api(`/evidences/${view.currentId}`).catch(() => null);
+        if (refreshed) renderDetail(refreshed);
+      }
+    },
   });
 
   $$("#evidence-tabs [data-type]", container).forEach((tab) => tab.addEventListener("click", async () => {

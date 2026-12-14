@@ -395,6 +395,7 @@ button { cursor: pointer; }
 .card h3 { font-size: 14px; margin: 0 0 10px; font-weight: 600; }
 .grid { display: grid; gap: 14px; }
 .grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .grid.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .grid.cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .grid.cols-auto { grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); }
@@ -1361,7 +1362,7 @@ summary:focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; 
   select, textarea { font-size: 16px; }
   .page-head { flex-direction: column; align-items: stretch; gap: 12px; }
   .page-head > .row, .page-head > .btn { align-self: flex-start; }
-  .grid.cols-2, .grid.cols-4, .grid.cols-5 { grid-template-columns: 1fr; }
+  .grid.cols-2, .grid.cols-3, .grid.cols-4, .grid.cols-5 { grid-template-columns: 1fr; }
   .stat .value { font-size: 24px; }
   .viewer-grid { grid-template-columns: 1fr; }
   .viewer-col { min-height: 0; }
@@ -1754,3 +1755,29 @@ html { caret-color: var(--primary); scrollbar-color: #cbd5e1 transparent; scroll
   white-space: pre-wrap; max-height: 160px; overflow: auto;
 }
 .ops-recover-form label { max-width: 280px; }
+
+/* ============================================================
+   批量审核条、价格矩阵可点击定位、PDF 水印输入与批量建企导入
+   ============================================================ */
+.ev-batch-bar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 7px 10px; margin-bottom: 8px;
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+}
+.ev-select-box { flex: 0 0 auto; margin: 0 2px 0 0; }
+.pm-cell--clickable { cursor: pointer; }
+.pm-cell--clickable:hover {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+  filter: none;
+}
+.pdf-watermark-input {
+  width: 150px; min-height: 30px !important; padding: 4px 8px !important;
+  font-size: 12px;
+}
+.bulk-name-input {
+  width: 100%; min-width: 160px; min-height: 32px !important;
+  padding: 4px 8px !important; font-size: 13px;
+}
+.cmp-select-row select { max-width: 240px; }
