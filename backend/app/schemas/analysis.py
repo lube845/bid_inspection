@@ -41,3 +41,11 @@ class ClusterReviewRequest(BaseModel):
     status: str = Field(pattern="^(confirmed|excluded|undecided)$")
     comment: str | None = Field(default=None, max_length=1000)
     skip_reviewed: bool = Field(default=True)
+
+
+class BatchReviewRequest(BaseModel):
+    """三栏证据的批量审核：对一组证据套用同一个结论。"""
+
+    evidence_ids: list[str] = Field(min_length=1)
+    status: str = Field(pattern="^(confirmed|excluded|undecided|pending)$")
+    comment: str | None = Field(default=None, max_length=1000)

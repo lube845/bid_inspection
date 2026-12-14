@@ -12,11 +12,16 @@ from app.core.config import settings
 from app.core.security import create_scoped_ticket
 from app.db.session import get_db
 from app.models import AnalysisTask, ComparisonEvidence, ComparisonPair, Project, User
-from app.schemas.analysis import ClusterReviewRequest, ReviewRequest
+from app.schemas.analysis import (
+    BatchReviewRequest,
+    ClusterReviewRequest,
+    ReviewRequest,
+)
 from app.services import (
     access_service,
     audit,
     docx_report,
+    pdf_report,
     results_service,
     risk_graph,
     template_service,
@@ -242,6 +247,48 @@ def cluster_review(
     return result
 
 
+@router.post("/evidences/batch-review")
+def batch_review(
+    payload: BatchReviewRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """三栏证据批量审核：逐条写审核记录，权限按所属项目逐项校验。
+
+    与单条审核共用 :func:`results_service.apply_review`，因此审核记录、
+    状态变更与审计日志的口径完全一致；不提供任何跨项目模板学习入口。
+    """
+    if payload.status == "confirmed" and not (payload.comment or "").strip():
+        raise HTTPException(400, "确认异常线索时审核说明不能为空")
+    evidence_ids = list(dict.fromkeys(payload.evidence_ids))
+    # 不存在或任一越权都整体拒绝，避免「部分成功」让用户误以为全部生效。
+    _guard_batch(db, evidence_ids, user)
+
+    rows = {
+        item.id: item
+        for item in db.scalars(
+            select(ComparisonEvidence).where(ComparisonEvidence.id.in_(evidence_ids))
+        )
+    }
+    updated_ids: list[str] = []
+    skipped = 0
+    for evidence_id in evidence_ids:
+        evidence = rows.get(evidence_id)
+        # 历史版本证据不再接受新的审核结论，跳过并如实计数。
+        if evidence is None or not evidence.is_current:
+            skipped += 1
+            continue
+        results_service.apply_review(
+            db, evidence, payload.status, payload.comment, user
+        )
+        updated_ids.append(evidence_id)
+    return {
+        "updated": len(updated_ids),
+        "skipped": skipped,
+        "evidence_ids": updated_ids,
+    }
+
+
 @router.get("/pairs/{pair_id}/reports/excel")
 def export_pair_excel(
     pair_id: str,
@@ -353,6 +400,57 @@ def export_docx(
         media_type=(
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         ),
+        headers=headers,
+    )
+
+
+@router.get("/projects/{project_id}/export-pdf")
+def export_pdf(
+    project_id: str,
+    task_id: str | None = None,
+    pair_id: str | None = None,
+    watermark: str | None = Query(default=None, max_length=100),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_export_user),
+) -> StreamingResponse:
+    """导出离线 PDF 核查报告：带页码与水印，结果过期时返回 409。"""
+    project = get_project(db, project_id, user)
+    try:
+        content, filename = pdf_report.build_report(
+            db,
+            project,
+            task_id=task_id,
+            pair_id=pair_id,
+            watermark=watermark,
+        )
+    except pdf_report.ReportStaleError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    headers = {
+        "Content-Disposition": (
+            "attachment; filename=report.pdf; "
+            f"filename*=UTF-8''{quote(filename)}"
+        )
+    }
+    audit.log_audit(
+        db,
+        "report.export",
+        "project",
+        project.id,
+        user,
+        {
+            "task_id": task_id,
+            "scope": "pair" if pair_id else "project",
+            "pair_id": pair_id,
+            "format": "pdf",
+        },
+        entity_name=project.project_name,
+    )
+    db.commit()
+    return StreamingResponse(
+        BytesIO(content),
+        media_type="application/pdf",
         headers=headers,
     )
 
