@@ -1,3 +1,4 @@
+import logging
 from io import BytesIO
 from urllib.parse import quote
 
@@ -22,6 +23,7 @@ from app.services import (
 )
 
 router = APIRouter(tags=["results"])
+logger = logging.getLogger(__name__)
 
 
 def _get_evidence(
@@ -189,18 +191,23 @@ def review_evidence(
     if payload.learn_as_template:
         if payload.status != "excluded":
             raise HTTPException(400, "只有「正常 / 排除」的结论才能同时记为模板")
-        if payload.template_scope == "global" and user.role != "admin":
-            raise HTTPException(403, "全局模板只能由系统管理员维护")
-        try:
-            fragment = template_service.learn_from_evidence(
-                db,
-                evidence,
-                user,
-                scope=payload.template_scope,
+        if payload.template_scope == "global":
+            # 不同部门 / 招标项目的数据严禁互通：保留参数以兼容旧客户端，
+            # 但不再把本项目命中片段写入跨项目共享模板库。
+            logger.warning(
+                "拒绝跨项目模板学习：evidence=%s user=%s", evidence.id, user.id
             )
-        except template_service.TemplateError as exc:
-            raise HTTPException(400, detail=str(exc)) from exc
-        template_fragment_id = fragment.id
+        else:
+            try:
+                fragment = template_service.learn_from_evidence(
+                    db,
+                    evidence,
+                    user,
+                    scope="project",
+                )
+            except template_service.TemplateError as exc:
+                raise HTTPException(400, detail=str(exc)) from exc
+            template_fragment_id = fragment.id
     results_service.apply_review(
         db,
         evidence,

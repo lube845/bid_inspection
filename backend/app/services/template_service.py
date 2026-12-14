@@ -110,6 +110,12 @@ def learn_from_evidence(
     """
     if scope not in {"project", "global"}:
         raise TemplateError("模板作用域只能是 project 或 global")
+    if scope == "global":
+        # 项目级数据隔离：不同部门 / 招标项目的命中片段严禁互通。
+        # 审核接口会静默跳过该作用域；服务层再兜底拒绝任何跨项目写入。
+        raise TemplateError(
+            "跨项目共享模板学习已禁用：模板只能沉淀在所属项目内"
+        )
     data = evidence.evidence_data or {}
     # 优先用规范化全文；旧证据只有 snippet 时退回它（长度校验会挡住过短的）
     text = data.get("matched_normalized") or data.get("matched_text") or data.get("matched_text_b") or ""
