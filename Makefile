@@ -32,8 +32,8 @@ up: dev ## 同 dev
 down: ## 停止所有服务（保留数据）
 	$(DEV_COMPOSE) down
 
-restart: ## 重启后端两个服务（改到容器外的配置时使用）
-	$(DEV_COMPOSE) restart api worker
+restart: ## 重启后端服务（改到容器外的配置时使用）
+	$(DEV_COMPOSE) restart api worker-parse worker-analysis
 
 logs: ## 跟踪全部服务日志
 	$(DEV_COMPOSE) logs -f
@@ -45,7 +45,7 @@ watch: ## 监听依赖文件与 Dockerfile 变化并自动重建（另开终端�
 	$(DEV_COMPOSE) watch
 
 rebuild: ## 强制重建镜像并重启（改了 requirements.txt 后使用）
-	$(DEV_COMPOSE) build --no-cache api worker
+	$(DEV_COMPOSE) build --no-cache api worker-parse worker-analysis
 	$(DEV_COMPOSE) up -d
 
 reset: ## 清空数据库与上传文件并重新初始化（会删除所有数据）

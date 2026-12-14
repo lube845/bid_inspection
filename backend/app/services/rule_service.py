@@ -103,11 +103,25 @@ OCR_PARAMS = {
     "ocr_api_token": "",
 }
 
+# 语义查重同样属于二阶段增强能力：默认关闭，不加载任何本地模型；启用后把
+# 文本分块 POST 给部署方的外部 Embedding 服务（OpenAI 兼容协议）。
+SEMANTIC_PARAMS = {
+    "semantic_enabled": False,
+    "semantic_provider": "none",
+    "semantic_endpoint": "",
+    "semantic_model": "",
+    "semantic_api_key": "",
+    "semantic_min_score": 0.85,
+    "semantic_top_k": 20,
+    "semantic_timeout_seconds": 30,
+}
+
 DIMENSION_PARAMS: dict[str, dict] = {
     "text": TEXT_PARAMS,
     "personnel": PERSONNEL_PARAMS,
     "price": PRICE_PARAMS,
     "ocr": OCR_PARAMS,
+    "semantic": SEMANTIC_PARAMS,
 }
 
 DIMENSION_LABELS = {
@@ -115,18 +129,24 @@ DIMENSION_LABELS = {
     "personnel": "人员重复",
     "price": "价格异常",
     "ocr": "OCR 识别",
+    "semantic": "语义查重",
 }
 
 # 这些参数在 V1.0 只存储与展示，尚未接入检测引擎。
 NOT_ENFORCED_PARAMS: dict[str, set[str]] = {}
 
 # 敏感参数：对外只返回脱敏占位符，只有管理员能读写真实值
-SENSITIVE_PARAMS = {"baidu_api_key", "baidu_secret_key", "ocr_api_token"}
+SENSITIVE_PARAMS = {
+    "baidu_api_key",
+    "baidu_secret_key",
+    "ocr_api_token",
+    "semantic_api_key",
+}
 SECRET_MASK = "********"
 
-# OCR 属于解析期设置：不进入分析任务的规则快照，
-# 既避免把解析参数混进分析配置，也避免密钥被写进任务记录。
-SNAPSHOT_EXCLUDED_DIMENSIONS = {"ocr"}
+# OCR / 语义查重属于阶段增强设置：不进入分析任务的规则快照，
+# 既避免把调用参数混进分析配置，也避免密钥被写进任务记录。
+SNAPSHOT_EXCLUDED_DIMENSIONS = {"ocr", "semantic"}
 
 
 def default_params(dimension: str) -> dict:
@@ -181,6 +201,17 @@ def default_params(dimension: str) -> dict:
             "ocr_max_file_mb": settings.ocr_max_file_mb,
             "ocr_endpoint": settings.ocr_endpoint,
             "ocr_api_token": settings.ocr_api_token,
+        }
+    if dimension == "semantic":
+        return {
+            "semantic_enabled": settings.semantic_enabled,
+            "semantic_provider": settings.semantic_provider,
+            "semantic_endpoint": settings.semantic_endpoint,
+            "semantic_model": settings.semantic_model,
+            "semantic_api_key": settings.semantic_api_key,
+            "semantic_min_score": settings.semantic_min_score,
+            "semantic_top_k": settings.semantic_top_k,
+            "semantic_timeout_seconds": settings.semantic_timeout_seconds,
         }
     return dict(PERSONNEL_PARAMS)
 
@@ -484,6 +515,34 @@ def _validate_ocr_params(params: dict) -> None:
             raise RuleError("OCR_ENDPOINT 必须是 http(s) 地址")
 
 
+def _validate_semantic_params(params: dict) -> None:
+    """语义查重参数校验：配置错误应在保存规则时暴露，而不是分析任务里。"""
+    provider = str(params.get("semantic_provider") or "none").strip().lower()
+    if provider not in {"none", "http", "openai_compatible"}:
+        raise RuleError("语义查重调用方式必须是 none、http 或 openai_compatible")
+    try:
+        min_score = float(params.get("semantic_min_score", 0.85))
+        top_k = int(params.get("semantic_top_k", 20))
+        timeout = int(params.get("semantic_timeout_seconds", 30))
+    except (TypeError, ValueError) as exc:
+        raise RuleError("语义查重阈值、召回数量与超时时间必须是数值") from exc
+    if not 0 <= min_score <= 1:
+        raise RuleError("语义查重最低相似度必须在 0～1 之间")
+    if not 1 <= top_k <= 200:
+        raise RuleError("语义查重召回数量必须在 1～200 之间")
+    if not 1 <= timeout <= 600:
+        raise RuleError("语义查重超时时间必须在 1～600 秒之间")
+    params["semantic_min_score"] = min_score
+    params["semantic_top_k"] = top_k
+    params["semantic_timeout_seconds"] = timeout
+    if params.get("semantic_enabled") and provider != "none":
+        endpoint = str(params.get("semantic_endpoint") or "").strip()
+        if not endpoint:
+            raise RuleError("启用语义查重前必须填写 SEMANTIC_ENDPOINT")
+        if not endpoint.lower().startswith(("http://", "https://")):
+            raise RuleError("SEMANTIC_ENDPOINT 必须是 http(s) 地址")
+
+
 def create_version(
     db: Session,
     dimension: str,
@@ -516,6 +575,8 @@ def create_version(
     if dimension == "ocr":
         _normalize_ocr_params(merged)
         _validate_ocr_params(merged)
+    if dimension == "semantic":
+        _validate_semantic_params(merged)
     record = DetectionRuleVersion(
         dimension=dimension,
         version_no=_next_version_no(db, dimension),
@@ -584,6 +645,24 @@ def active_ocr_config(db: Session) -> dict:
     config = default_params("ocr")
     if record:
         config.update(record.params or {})
+    return config
+
+
+def active_semantic_config(db: Session) -> dict:
+    """当前生效的语义查重配置（含真实凭据，仅供分析流程内部使用）。
+
+    规则参数优先；规则里留空的字符串（例如尚未填写 API Key）回落部署级
+    环境变量默认值，避免系统配置页与 .env 两处都要维护。
+    """
+    config = default_params("semantic")
+    record = active_version(db, "semantic")
+    if record:
+        for key, value in (record.params or {}).items():
+            if value is None:
+                continue
+            if isinstance(value, str) and not value.strip():
+                continue
+            config[key] = value
     return config
 
 
@@ -656,6 +735,11 @@ def _mask_params(params: dict) -> dict:
         else:
             masked[key] = value
     return masked
+
+
+def mask_params(params: dict) -> dict:
+    """对外返回前的敏感参数脱敏（供规则列表的 default_params 等复用）。"""
+    return _mask_params(params)
 
 
 def version_payload(record: DetectionRuleVersion, include_secrets: bool = False) -> dict:

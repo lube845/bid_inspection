@@ -15,12 +15,21 @@ from app.schemas.system import (
     PasswordReset,
     RuleVersionActivate,
     RuleVersionCreate,
+    SemanticConnectionTest,
     StaleTaskRecoveryRequest,
     StorageCleanupRequest,
     UserCreate,
     UserUpdate,
 )
-from app.services import audit, ocr, rule_service, storage_maintenance, system_service, task_recovery
+from app.services import (
+    audit,
+    ocr,
+    rule_service,
+    semantic,
+    storage_maintenance,
+    system_service,
+    task_recovery,
+)
 from app.storage import get_storage
 
 router = APIRouter(prefix="/system", tags=["system"])
@@ -60,7 +69,11 @@ def list_rules(
                 "dimension": dimension,
                 "label": rule_service.DIMENSION_LABELS.get(dimension, dimension),
                 "active": active.get(dimension),
-                "default_params": rule_service.default_params(dimension),
+                "default_params": (
+                    rule_service.default_params(dimension)
+                    if include_secrets
+                    else rule_service.mask_params(rule_service.default_params(dimension))
+                ),
             }
             for dimension in rule_service.DIMENSION_PARAMS
         ],
@@ -110,6 +123,75 @@ def test_ocr_connection(
         "ok": True,
         "message": "百度 OCR 凭据校验通过，已成功获取 access_token。",
         "token_preview": f"{token[:6]}…{token[-4:]}" if len(token) > 12 else "已获取",
+    }
+
+
+@router.post("/semantic/test")
+def test_semantic_connection(
+    payload: SemanticConnectionTest | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict:
+    """测试外部 OpenAI 兼容 Embedding 服务连通性（管理员）。
+
+    用请求体覆盖当前生效配置；发一条短文本，验证协议、鉴权与向量返回。
+    失败只影响本次检测，不改动规则版本。
+    """
+    options = payload or SemanticConnectionTest()
+    config = rule_service.active_semantic_config(db)
+    endpoint = options.endpoint.strip() or str(config.get("semantic_endpoint") or "").strip()
+    model = options.model.strip() or str(config.get("semantic_model") or "").strip()
+    api_key = options.api_key.strip() or str(config.get("semantic_api_key") or "").strip()
+    timeout = int(
+        options.timeout_seconds
+        or config.get("semantic_timeout_seconds")
+        or settings.semantic_timeout_seconds
+    )
+
+    def _audit(result: str, detail: str) -> None:
+        audit.log_audit(
+            db,
+            "rule.update",
+            "detection_rule_version",
+            "semantic",
+            user,
+            {
+                "action": "semantic_connection_test",
+                "endpoint": _safe_endpoint(endpoint),
+                "model": model,
+                "detail": detail,
+            },
+            result=result,
+            entity_name="语义查重连通性测试",
+        )
+        db.commit()
+
+    if not endpoint:
+        _audit("failed", "未配置 SEMANTIC_ENDPOINT")
+        raise HTTPException(400, "语义查重未配置 SEMANTIC_ENDPOINT")
+    try:
+        provider = semantic.HttpEmbeddingProvider(
+            endpoint,
+            model=model,
+            api_key=api_key,
+            timeout=timeout,
+        )
+        vectors = provider.embed(["标书语义连通性测试"])
+        if not vectors or not vectors[0]:
+            raise semantic.EmbeddingError("Embedding 接口未返回向量")
+    except Exception as exc:  # noqa: BLE001 - 连通性检测需要把原因原样返回给管理员
+        reason = str(exc).strip() or exc.__class__.__name__
+        _audit("failed", reason)
+        raise HTTPException(400, f"语义 Embedding 接口连通性检测失败：{reason}") from exc
+
+    dimensions = len(vectors[0])
+    message = f"Embedding 接口连通正常（向量维度 {dimensions}）"
+    _audit("success", message)
+    return {
+        "ok": True,
+        "model": model,
+        "dimensions": dimensions,
+        "message": message,
     }
 
 

@@ -140,8 +140,8 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 
-echo "停止 api / worker ..."
-${COMPOSE} stop api worker >/dev/null 2>&1 || true
+echo "停止 api / worker-parse / worker-analysis ..."
+${COMPOSE} stop api worker-parse worker-analysis >/dev/null 2>&1 || true
 
 echo "恢复数据库 ..."
 ${COMPOSE} exec -T db psql \

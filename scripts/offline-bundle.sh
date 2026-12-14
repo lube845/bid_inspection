@@ -123,7 +123,7 @@ curl -fsS "http://127.0.0.1:\${API_PORT:-8002}/api/v1/health"
 
 - 备份：\`COMPOSE="docker compose -f docker-compose.offline.yml" ./scripts/backup.sh\`
 - 恢复：\`COMPOSE="docker compose -f docker-compose.offline.yml" ./scripts/restore.sh --confirm\`
-- 日志：\`docker compose -f docker-compose.offline.yml logs -f api worker\`
+- 日志：\`docker compose -f docker-compose.offline.yml logs -f api worker-parse worker-analysis\`
 - 停止：\`docker compose -f docker-compose.offline.yml down\`（保留数据卷）
 
 > 公网访问必须在反向代理上启用 HTTPS，参考 \`nginx.https.conf.example\`。

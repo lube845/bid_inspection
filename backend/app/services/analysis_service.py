@@ -55,6 +55,7 @@ from app.analysis.template import TemplateProfile, build_template_profile
 from app.analysis.text_similarity import (
     TextIndex,
     summarize_drafts,
+    build_semantic_evidences,
     build_tender_baseline,
     build_text_evidences,
     match_chunks,
@@ -102,6 +103,7 @@ from app.services import (
     template_service,
 )
 from app.services.project_service import FINISHED_TASK_STATUSES
+from app.services.semantic import NullSemanticProvider, build_semantic_provider
 from app.storage import get_storage
 from app.workers import dispatch
 
@@ -812,6 +814,36 @@ def _prepare_text_engine(
     return rules, chunks_by_company, index, tender_baseline, template
 
 
+def _prepare_semantic_engine(
+    db: Session, task: AnalysisTask, dimensions: list[str]
+) -> tuple[dict, object | None]:
+    """读取当前生效的「语义查重」配置并按需构造提供方。
+
+    默认关闭时只做一次规则读取，随后完全不遍历文本块、不发起网络请求。
+    构造失败或未注册提供方时退回空实现，分析主流程不受影响。
+    """
+    if Dimension.TEXT.value not in dimensions:
+        return {"semantic_enabled": False}, None
+    config = rule_service.active_semantic_config(db)
+    enabled = config.get("semantic_enabled", False)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled:
+        return config, None
+    provider = build_semantic_provider(config)
+    if isinstance(provider, NullSemanticProvider):
+        _log(db, task, "语义查重已启用但提供方不可用，本次分析跳过语义召回", "warning")
+        return config, None
+    _log(
+        db,
+        task,
+        f"语义查重已启用：{provider.describe()}，最低相似度 "
+        f"{config.get('semantic_min_score', 0.85)}，最多召回 "
+        f"{config.get('semantic_top_k', 20)} 条",
+    )
+    return config, provider
+
+
 def _load_template_library(db: Session, task: AnalysisTask, thresholds: dict):
     """按任务快照加载经验模板库（快照之后新增的片段不参与本次任务）。"""
     fragment_ids = (task.template_snapshot or {}).get("fragment_ids") or []
@@ -934,6 +966,12 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
         if _cancelled(db, task):
             return task
 
+        # 语义查重配置在准备阶段解析一次，所有企业组合复用同一提供方。
+        # 默认关闭时不构造实现、不遍历文本块、不发网络请求。
+        semantic_config, semantic_provider = _prepare_semantic_engine(
+            db, task, dimensions
+        )
+
         # 批次级取证上下文（招标标题基准、批次共性错字、结构指纹）只算一次
         forensic_context = _prepare_forensic_context(
             db, task, blocks_by_company, {c["company_id"]: c for c in companies}
@@ -1022,6 +1060,8 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
                     forensic_context=forensic_context,
                     template_library=template_library,
                     template_hits=template_hits,
+                    semantic_provider=semantic_provider,
+                    semantic_config=semantic_config,
                 )
                 db.commit()
             except Exception as exc:  # 单个企业组合失败不影响其他组合
@@ -1240,6 +1280,9 @@ def _run_pair(
     # 必须显式传入：此前这里直接引用外层局部变量，只在「恰好有模板命中」时抛
     # NameError，异常又被 per-pair 的兜底捕获，表现为整组静默失败。
     template_hits: dict[str, int] | None = None,
+    # 语义查重：由 run_task / retry_pair 在准备阶段构造，逐组复用。
+    semantic_provider=None,
+    semantic_config: dict | None = None,
 ) -> None:
     dimensions = task.analysis_config.get("dimensions", ALL_DIMENSIONS)
     # 本次分析使用的阈值快照（来自启动时生效的检测规则版本）
@@ -1269,11 +1312,28 @@ def _run_pair(
         matches, match_stats = match_chunks(
             candidates, tender_baseline, thresholds=thresholds
         )
-        # 二阶段语义召回扩展点：默认关闭时立即返回，不改变主链路任何行为。
-        semantic_matches = supplement_semantic_matches(
-            blocks_by_company.get(pair.company_a_id, []),
-            blocks_by_company.get(pair.company_b_id, []),
-        )
+        # 二阶段语义召回：默认关闭时立即返回，不改变主链路任何行为。
+        # 外部 Embedding 服务异常 / 超时只记录任务日志告警，绝不让整次分析失败。
+        semantic_matches = []
+        if semantic_config and semantic_config.get("semantic_enabled"):
+            try:
+                semantic_matches = supplement_semantic_matches(
+                    blocks_by_company.get(pair.company_a_id, []),
+                    blocks_by_company.get(pair.company_b_id, []),
+                    provider=semantic_provider,
+                    enabled=True,
+                    top_k=int(semantic_config.get("semantic_top_k") or 20),
+                    config=semantic_config,
+                )
+            except Exception as exc:  # noqa: BLE001 - 语义增强失败必须安全降级
+                _log(
+                    db,
+                    task,
+                    f"{company_a['company_name']} ↔ {company_b['company_name']} "
+                    f"语义召回失败，已跳过：{exc}",
+                    "warning",
+                )
+                semantic_matches = []
         if match_stats["candidate_count"] >= 5000:
             _log(
                 db,
@@ -1320,6 +1380,43 @@ def _run_pair(
                     (pair.company_b_id, company_b["company_name"], "b", draft.source_b),
                 ],
             )
+        # 语义命中转成 text / semantic_similarity 证据：与字符级命中同块对时跳过。
+        semantic_evidence_count = 0
+        if semantic_matches:
+            try:
+                semantic_drafts = build_semantic_evidences(
+                    semantic_matches, matches, thresholds=thresholds
+                )
+                for draft in semantic_drafts:
+                    _draft_to_evidence(
+                        db,
+                        task,
+                        pair,
+                        draft,
+                        [
+                            (
+                                pair.company_a_id,
+                                company_a["company_name"],
+                                "a",
+                                draft.source_a,
+                            ),
+                            (
+                                pair.company_b_id,
+                                company_b["company_name"],
+                                "b",
+                                draft.source_b,
+                            ),
+                        ],
+                    )
+                semantic_evidence_count = len(semantic_drafts)
+            except Exception as exc:  # noqa: BLE001 - 证据生成失败同样只告警
+                _log(
+                    db,
+                    task,
+                    f"{company_a['company_name']} ↔ {company_b['company_name']} "
+                    f"语义证据生成失败，已跳过：{exc}",
+                    "warning",
+                )
         text_level, text_reasons = text_risk(
             weighted_similarity, effective_count, thresholds
         )
@@ -1345,6 +1442,7 @@ def _run_pair(
                     "max_similarity": max_similarity,
                     "matched_chars": matched_chars,
                     "semantic_match_count": len(semantic_matches),
+                    "semantic_evidence_count": semantic_evidence_count,
                     "chunk_count_a": len(chunks_a),
                     "chunk_count_b": len(chunks_b),
                     "shingle_size": int(text_rules["text_shingle_size"]),
@@ -2078,6 +2176,10 @@ def retry_pair(db: Session, task: AnalysisTask, pair: ComparisonPair) -> Compari
         else None
     )
     template_hits: dict[str, int] = {}
+    # 单组重试同样按当前生效配置启用语义召回；默认关闭时零额外开销。
+    semantic_config, semantic_provider = _prepare_semantic_engine(
+        db, task, task.analysis_config.get("dimensions", ALL_DIMENSIONS)
+    )
 
     # 结构/错字取证依赖批次上下文（招标标题、批次共性错字），重试单条也要重建
     forensic_context = _prepare_forensic_context(db, task, blocks_by_company, snapshot)
@@ -2114,6 +2216,8 @@ def retry_pair(db: Session, task: AnalysisTask, pair: ComparisonPair) -> Compari
         template_library=template_library,
         # 单组重试同样累加模板命中，否则重试过的组合不会计入片段使用次数
         template_hits=template_hits,
+        semantic_provider=semantic_provider,
+        semantic_config=semantic_config,
     )
     # 只重算本组合的聚类，其他组合不受影响
     assign_clusters(db, task.id, pair_ids=[pair.id])

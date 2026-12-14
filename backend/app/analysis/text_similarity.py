@@ -1116,7 +1116,8 @@ def supplement_semantic_matches(
     *,
     provider=None,
     enabled: bool | None = None,
-    top_k: int = 20,
+    top_k: int | None = None,
+    config: dict | None = None,
 ) -> list:
     """二阶段语义召回扩展点。
 
@@ -1125,8 +1126,8 @@ def supplement_semantic_matches(
     :mod:`app.services.semantic` 的注册表构造实现，返回的 ``SemanticMatch``
     带有与文本证据同构的 ``source_a`` / ``source_b``，可直接并入证据展示链路。
 
-    这里刻意只做“召回”，不生成 ``EvidenceDraft``：语义证据的定级阈值需要业务
-    确认，先保留接口与可解释字段，避免改变现有文本风险口径。
+    只负责“召回”；是否转为证据由 :func:`build_semantic_evidences` 决定，避免
+    语义命中直接改变既有文本风险口径。
     """
     from app.core.config import settings
     from app.services.semantic import (
@@ -1135,12 +1136,18 @@ def supplement_semantic_matches(
         build_semantic_provider,
     )
 
+    config = config or {}
     if enabled is None:
-        enabled = settings.semantic_enabled
+        enabled = config.get("semantic_enabled", settings.semantic_enabled)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
     if not enabled:
         return []
 
-    semantic_provider = provider or build_semantic_provider()
+    limit = top_k
+    if limit is None:
+        limit = int(config.get("semantic_top_k") or settings.semantic_top_k or 20)
+    semantic_provider = provider or build_semantic_provider(config)
     if isinstance(semantic_provider, NullSemanticProvider):
         return []
 
@@ -1166,4 +1173,110 @@ def supplement_semantic_matches(
     ]
     if not fragments_a or not fragments_b:
         return []
-    return semantic_provider.match(fragments_a, fragments_b, top_k=top_k)
+    return semantic_provider.match(fragments_a, fragments_b, top_k=limit)
+
+
+def build_semantic_evidences(
+    semantic_matches: list,
+    text_matches: list[TextMatch],
+    *,
+    thresholds: dict | None = None,
+) -> list[EvidenceDraft]:
+    """把语义命中转成与文本证据同构的 ``EvidenceDraft``。
+
+    - 同一对文本块已被字符级 ``text_similarity`` 命中时跳过，避免同一段文字
+      在结果里出现两次；
+    - 字段沿用三栏查看器 / Excel / Word / PDF 报告读取的 ``matched_text``、
+      ``source_a`` / ``source_b``、``local_similarity_percent`` 等标准字段，
+      并额外带上可解释的 ``semantic_score`` / ``semantic_reason``。
+    """
+    rules = text_thresholds(thresholds)
+    limit = int(rules.get("max_matches_per_pair", _MAX_MATCHES_PER_PAIR))
+
+    covered: set[tuple[str, str]] = set()
+    for text_match in text_matches:
+        for block_a in text_match.chunk_a.block_ids:
+            for block_b in text_match.chunk_b.block_ids:
+                covered.add((block_a, block_b))
+
+    drafts: list[EvidenceDraft] = []
+    seen: set[tuple[str, str]] = set()
+    for match in semantic_matches[:limit]:
+        fragment_a = getattr(match, "fragment_a", None)
+        fragment_b = getattr(match, "fragment_b", None)
+        if fragment_a is None or fragment_b is None:
+            continue
+        block_a = fragment_a.fragment_id or str(fragment_a.source.get("block_id") or "")
+        block_b = fragment_b.fragment_id or str(fragment_b.source.get("block_id") or "")
+        if not block_a or not block_b:
+            continue
+        key = (block_a, block_b)
+        if key in covered or key in seen:
+            continue
+        seen.add(key)
+
+        source_a = dict(fragment_a.source or {})
+        source_b = dict(fragment_b.source or {})
+        text_a = match.text_a or fragment_a.text or ""
+        text_b = match.text_b or fragment_b.text or ""
+        if not text_a.strip() or not text_b.strip():
+            continue
+
+        score = max(0.0, min(1.0, float(match.score)))
+        percent = round(score * 100, 1)
+        matched_chars = min(len(text_a.strip()), len(text_b.strip()))
+        evidence_data = {
+            **match.as_evidence_data(),
+            # 语义分数同时写入通用相似度字段，报告无需感知来源即可展示
+            "similarity": round(score, 4),
+            "similarity_percent": percent,
+            "local_ratio": round(score, 4),
+            "local_similarity_percent": percent,
+            "chunk_similarity": round(score, 4),
+            "matched_chars": matched_chars,
+            "effective_chars": matched_chars,
+            "evidence_length": max(len(text_a), len(text_b)),
+            "matched_text": compact_snippet(text_a, 2000),
+            "matched_text_b": compact_snippet(text_b, 2000),
+            "matched_normalized": text_a,
+            "matched_normalized_b": text_b,
+            "localization_status": "block",
+            "match_intervals_a": [],
+            "match_intervals_b": [],
+            "match_interval_count": 0,
+            "baseline_match": False,
+            "baseline_ratio": 0.0,
+            "public_ratio": 0.0,
+            "excluded_by_tender": False,
+            "excluded_by_template": False,
+            "low_information": False,
+            "repetition": 0.0,
+            "cover_only": False,
+            "block_a_id": block_a,
+            "block_b_id": block_b,
+            "file_a_id": source_a.get("file_id"),
+            "file_b_id": source_b.get("file_id"),
+            "page_a_index": source_a.get("page_index"),
+            "page_b_index": source_b.get("page_index"),
+            "algorithm": "external_embedding_cosine",
+            "algorithm_version": settings.algorithm_version,
+        }
+        summary = (
+            f"{source_a.get('company_name', '')}《{source_a.get('file_name', '')}》"
+            f"第 {source_a.get('page_index', '')} 页与 "
+            f"{source_b.get('company_name', '')}《{source_b.get('file_name', '')}》"
+            f"第 {source_b.get('page_index', '')} 页存在语义相似内容"
+            f"（余弦相似度 {percent}%）"
+        )
+        drafts.append(
+            EvidenceDraft(
+                evidence_type=EvidenceType.TEXT.value,
+                subtype="semantic_similarity",
+                severity=_severity_placeholder(),
+                summary=summary,
+                evidence_data=evidence_data,
+                source_a=source_a,
+                source_b=source_b,
+            )
+        )
+    return drafts

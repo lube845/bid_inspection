@@ -186,8 +186,15 @@ class Settings(BaseSettings):
     # 语义相似二阶段扩展接口（A1/A2）。默认关闭：不加载任何向量模型、
     # 不产生额外计算；启用后由注册表按 SEMANTIC_PROVIDER 构造实现。
     semantic_enabled: bool = False
+    # none / http / openai_compatible；http 与 openai_compatible 指向同一个
+    # 标准 OpenAI /v1/embeddings 兼容实现（见 app/services/semantic.py）。
     semantic_provider: str = "none"
     semantic_endpoint: str = ""
+    # 外部 Embedding 服务参数：本服务只发 HTTP 请求，不加载本地模型。
+    semantic_model: str = ""
+    semantic_api_key: str = ""
+    semantic_min_score: float = 0.85
+    semantic_top_k: int = 20
     semantic_timeout_seconds: int = 30
 
     # DOCX 没有 Word 分页标记时，按版面字数估算页码（约 A4 正文一页的容量）
