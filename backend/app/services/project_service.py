@@ -567,13 +567,27 @@ def purge_project(db: Session, project: Project) -> dict:
 
     「删除项目」默认是软删除（``deleted_at``），原始资料与历史证据仍留在库里——
     这对客户注销、测试数据清理、合规删除是不够的（QA 首轮第 8 条）。
-    这里按外键顺序显式删除：存储文件 → 证据审核记录 → 证据 / 分析任务 /
-    文件 / 企业 / 报价 / 项目级模板片段 → 项目本身。
 
-    审计日志不删：``audit_log`` 没有外键，保留删除动作本身的记录，便于事后追溯
-    「谁在什么时候彻底删除了哪个项目」。
+    删除顺序按外键依赖从叶子到根，**显式**覆盖模型与迁移里的全部外键
+    （PostgreSQL 会严格校验，不能指望 SQLite 默认的宽松行为）：
+
+    审核记录 / 参与企业 / 模板片段 → 证据 → 文本相似结果 / 维度结果 / 企业快照
+    → 企业组合 → 分析任务日志 / 分析任务 → 逻辑标书条目 / 版本 / 标书
+    → 文本块 / 页面 / 原始文件 → 报价分项 / 报价 → 项目成员 → 企业 → 项目。
+
+    自引用与无外键的引用（``cluster_lead_id``、``superseded_by_id``、
+    ``current_version_id``、``tender_file_version_id``）先置空，避免悬空。
+
+    磁盘文件在全部数据库操作 ``flush()`` 通过后才删除；单个文件删除失败不阻断
+    数据库清理。审计日志不删：``audit_log`` 没有外键，保留删除动作本身的记录，
+    便于事后追溯「谁在什么时候彻底删除了哪个项目」。
     """
+    from sqlalchemy import delete, or_, update
+
     from app.models import (
+        AnalysisCompanySnapshot,
+        AnalysisPairResult,
+        AnalysisTaskLog,
         ComparisonPair,
         DocumentBlock,
         DocumentPage,
@@ -581,160 +595,231 @@ def purge_project(db: Session, project: Project) -> dict:
         LogicalDocument,
         LogicalDocumentItem,
         LogicalDocumentVersion,
+        PriceItem,
         PriceQuote,
+        ProjectMember,
         ReviewRecord,
         TemplateFragment,
+        TextSimilarityResult,
     )
     from app.storage import get_storage
 
     project_id = project.id
-    stats = {"files": 0, "evidence": 0, "tasks": 0, "companies": 0, "quotes": 0}
+    stats = {
+        "files": 0,
+        "evidence": 0,
+        "tasks": 0,
+        "companies": 0,
+        "quotes": 0,
+        "price_items": 0,
+        "members": 0,
+    }
 
-    # 1. 原始文件：先删磁盘上的实体，再删页 / 块记录
-    files = list(db.scalars(select(OriginalFile).where(OriginalFile.project_id == project_id)))
-    storage = get_storage()
-    for file in files:
-        try:
-            storage.delete(file.storage_key)
-        except Exception:  # 存储不可用时仍继续清理数据库记录
-            pass
-    page_ids = [
-        page_id
-        for page_id in db.scalars(
-            select(DocumentPage.id)
-            .join(OriginalFile, DocumentPage.original_file_id == OriginalFile.id)
-            .where(OriginalFile.project_id == project_id)
-        ).all()
-    ]
-    if page_ids:
-        for block in db.scalars(
-            select(DocumentBlock).where(DocumentBlock.document_page_id.in_(page_ids))
-        ).all():
-            db.delete(block)
+    def _discard(model, condition) -> None:
+        db.execute(delete(model).where(condition))
         db.flush()
-        for page in db.scalars(select(DocumentPage).where(DocumentPage.id.in_(page_ids))).all():
-            db.delete(page)
-        db.flush()
-    stats["files"] = len(files)
-    for file in files:
-        db.delete(file)
-    db.flush()
 
-    # 2. 证据与审核记录
-    evidence_ids = [
-        row_id
-        for row_id in db.scalars(
-            select(ComparisonEvidence.id).where(
-                ComparisonEvidence.project_id == project_id
+    # ---- 先收集 ID 与存储键，后续按依赖顺序删除 ----
+    files = list(
+        db.scalars(select(OriginalFile).where(OriginalFile.project_id == project_id))
+    )
+    file_ids = [file.id for file in files]
+    storage_keys = [file.storage_key for file in files]
+    page_ids = (
+        list(
+            db.scalars(
+                select(DocumentPage.id).where(DocumentPage.original_file_id.in_(file_ids))
             )
-        ).all()
-    ]
-    if evidence_ids:
-        for record in db.scalars(
-            select(ReviewRecord).where(ReviewRecord.evidence_id.in_(evidence_ids))
-        ).all():
-            db.delete(record)
-        for participant in db.scalars(
-            select(EvidenceParticipant).where(
-                EvidenceParticipant.evidence_id.in_(evidence_ids)
-            )
-        ).all():
-            db.delete(participant)
-        db.flush()
-        for evidence in db.scalars(
-            select(ComparisonEvidence).where(ComparisonEvidence.id.in_(evidence_ids))
-        ).all():
-            db.delete(evidence)
-        db.flush()
-    stats["evidence"] = len(evidence_ids)
+        )
+        if file_ids
+        else []
+    )
 
-    # 3. 分析任务与企业组合
-    pair_ids = [
-        pair_id
-        for pair_id in db.scalars(
-            select(ComparisonPair.id)
-            .join(AnalysisTask, ComparisonPair.analysis_task_id == AnalysisTask.id)
-            .where(AnalysisTask.project_id == project_id)
-        ).all()
-    ]
-    if pair_ids:
-        for pair in db.scalars(
-            select(ComparisonPair).where(ComparisonPair.id.in_(pair_ids))
-        ).all():
-            db.delete(pair)
-        db.flush()
-    task_ids = [
-        task_id
-        for task_id in db.scalars(
-            select(AnalysisTask.id).where(AnalysisTask.project_id == project_id)
-        ).all()
-    ]
+    task_ids = list(
+        db.scalars(select(AnalysisTask.id).where(AnalysisTask.project_id == project_id))
+    )
+    pair_ids = (
+        list(
+            db.scalars(
+                select(ComparisonPair.id).where(
+                    ComparisonPair.analysis_task_id.in_(task_ids)
+                )
+            )
+        )
+        if task_ids
+        else []
+    )
+
+    evidence_clause = ComparisonEvidence.project_id == project_id
     if task_ids:
-        # 任务快照等附属表由外键 CASCADE 处理；这里显式删任务本身
-        for task in db.scalars(
-            select(AnalysisTask).where(AnalysisTask.id.in_(task_ids))
-        ).all():
-            db.delete(task)
-        db.flush()
-    stats["tasks"] = len(task_ids)
+        evidence_clause = or_(
+            evidence_clause, ComparisonEvidence.analysis_task_id.in_(task_ids)
+        )
+    if pair_ids:
+        evidence_clause = or_(
+            evidence_clause, ComparisonEvidence.comparison_pair_id.in_(pair_ids)
+        )
+    evidence_ids = list(
+        db.scalars(select(ComparisonEvidence.id).where(evidence_clause))
+    )
 
-    # 4. 逻辑文档、报价、项目级模板片段
-    doc_ids = [
-        doc_id
-        for doc_id in db.scalars(
-            select(LogicalDocument.id).where(LogicalDocument.project_id == project_id)
-        ).all()
-    ]
-    if doc_ids:
-        version_ids = [
-            version_id
-            for version_id in db.scalars(
+    doc_ids = list(
+        db.scalars(select(LogicalDocument.id).where(LogicalDocument.project_id == project_id))
+    )
+    version_ids = (
+        list(
+            db.scalars(
                 select(LogicalDocumentVersion.id).where(
                     LogicalDocumentVersion.logical_document_id.in_(doc_ids)
                 )
-            ).all()
-        ]
-        if version_ids:
-            for item in db.scalars(
-                select(LogicalDocumentItem).where(
-                    LogicalDocumentItem.logical_document_version_id.in_(version_ids)
-                )
-            ).all():
-                db.delete(item)
-            db.flush()
-            for version in db.scalars(
-                select(LogicalDocumentVersion).where(
-                    LogicalDocumentVersion.id.in_(version_ids)
-                )
-            ).all():
-                db.delete(version)
-            db.flush()
-    for doc in db.scalars(
-        select(LogicalDocument).where(LogicalDocument.id.in_(doc_ids))
-    ).all():
-        db.delete(doc)
+            )
+        )
+        if doc_ids
+        else []
+    )
+    company_ids = list(
+        db.scalars(select(Company.id).where(Company.project_id == project_id))
+    )
+    quote_ids = list(
+        db.scalars(select(PriceQuote.id).where(PriceQuote.project_id == project_id))
+    )
+    price_item_ids = list(
+        db.scalars(select(PriceItem.id).where(PriceItem.project_id == project_id))
+    )
+    member_ids = list(
+        db.scalars(select(ProjectMember.id).where(ProjectMember.project_id == project_id))
+    )
+
+    stats.update(
+        {
+            "files": len(file_ids),
+            "evidence": len(evidence_ids),
+            "tasks": len(task_ids),
+            "companies": len(company_ids),
+            "quotes": len(quote_ids),
+            "price_items": len(price_item_ids),
+            "members": len(member_ids),
+        }
+    )
+
+    # ---- 1. 先置空自引用 / 无外键的悬空引用 ----
+    if evidence_ids:
+        db.execute(
+            update(ComparisonEvidence)
+            .where(ComparisonEvidence.id.in_(evidence_ids))
+            .values(cluster_lead_id=None)
+        )
+    if file_ids:
+        # 替换文件链：superseded_by_id 在模型里没有外键，但置空避免悬空。
+        db.execute(
+            update(OriginalFile)
+            .where(OriginalFile.id.in_(file_ids))
+            .values(superseded_by_id=None)
+        )
+    if doc_ids:
+        db.execute(
+            update(LogicalDocument)
+            .where(LogicalDocument.id.in_(doc_ids))
+            .values(current_version_id=None)
+        )
+    if task_ids:
+        db.execute(
+            update(AnalysisTask)
+            .where(AnalysisTask.id.in_(task_ids))
+            .values(tender_file_version_id=None)
+        )
     db.flush()
 
-    quotes = list(db.scalars(select(PriceQuote).where(PriceQuote.project_id == project_id)))
-    for quote in quotes:
-        db.delete(quote)
-    stats["quotes"] = len(quotes)
-    db.flush()
+    # ---- 2. 证据的子表：审核记录、参与企业 ----
+    if evidence_ids:
+        _discard(ReviewRecord, ReviewRecord.evidence_id.in_(evidence_ids))
+        _discard(EvidenceParticipant, EvidenceParticipant.evidence_id.in_(evidence_ids))
 
-    for fragment in db.scalars(
-        select(TemplateFragment).where(TemplateFragment.project_id == project_id)
-    ).all():
-        db.delete(fragment)
-    db.flush()
+    # ---- 3. 模板片段：项目级 / 来源于本项目的一并删除；全局片段解除证据引用 ----
+    _discard(
+        TemplateFragment,
+        or_(
+            TemplateFragment.project_id == project_id,
+            TemplateFragment.source_project_id == project_id,
+        ),
+    )
+    if evidence_ids:
+        db.execute(
+            update(TemplateFragment)
+            .where(TemplateFragment.source_evidence_id.in_(evidence_ids))
+            .values(source_evidence_id=None)
+        )
+        db.flush()
 
-    # 5. 企业
-    companies = list(db.scalars(select(Company).where(Company.project_id == project_id)))
-    for company in companies:
-        db.delete(company)
-    stats["companies"] = len(companies)
-    db.flush()
+    # ---- 4. 证据 ----
+    if evidence_ids:
+        _discard(ComparisonEvidence, ComparisonEvidence.id.in_(evidence_ids))
 
-    # 6. 项目本身
+    # ---- 5. 分析任务的下级结果：文本相似 / 维度结果 / 企业快照 ----
+    similarity_clause = None
+    if task_ids:
+        similarity_clause = TextSimilarityResult.analysis_task_id.in_(task_ids)
+    if pair_ids:
+        pair_clause = TextSimilarityResult.pair_id.in_(pair_ids)
+        similarity_clause = (
+            pair_clause if similarity_clause is None else or_(similarity_clause, pair_clause)
+        )
+    if similarity_clause is not None:
+        _discard(TextSimilarityResult, similarity_clause)
+    if pair_ids:
+        _discard(AnalysisPairResult, AnalysisPairResult.pair_id.in_(pair_ids))
+    if task_ids:
+        _discard(
+            AnalysisCompanySnapshot,
+            AnalysisCompanySnapshot.task_id.in_(task_ids),
+        )
+
+    # ---- 6. 企业组合 ----
+    if pair_ids:
+        _discard(ComparisonPair, ComparisonPair.id.in_(pair_ids))
+
+    # ---- 7. 分析任务日志与任务 ----
+    if task_ids:
+        _discard(AnalysisTaskLog, AnalysisTaskLog.task_id.in_(task_ids))
+        _discard(AnalysisTask, AnalysisTask.id.in_(task_ids))
+
+    # ---- 8. 逻辑标书条目 → 版本 → 标书 ----
+    if version_ids:
+        _discard(
+            LogicalDocumentItem,
+            LogicalDocumentItem.logical_document_version_id.in_(version_ids),
+        )
+        _discard(LogicalDocumentVersion, LogicalDocumentVersion.id.in_(version_ids))
+    if doc_ids:
+        _discard(LogicalDocument, LogicalDocument.id.in_(doc_ids))
+
+    # ---- 9. 文本块 → 页面 → 原始文件 ----
+    if page_ids:
+        _discard(DocumentBlock, DocumentBlock.document_page_id.in_(page_ids))
+        _discard(DocumentPage, DocumentPage.id.in_(page_ids))
+    if file_ids:
+        _discard(OriginalFile, OriginalFile.id.in_(file_ids))
+
+    # ---- 10. 报价分项 → 报价 → 项目成员 → 企业 ----
+    if price_item_ids:
+        _discard(PriceItem, PriceItem.id.in_(price_item_ids))
+    if quote_ids:
+        _discard(PriceQuote, PriceQuote.id.in_(quote_ids))
+    if member_ids:
+        _discard(ProjectMember, ProjectMember.id.in_(member_ids))
+    if company_ids:
+        _discard(Company, Company.id.in_(company_ids))
+
+    # ---- 11. 项目本身 ----
     db.delete(project)
     db.flush()
+
+    # ---- 12. 数据库全部 flush 通过后再删磁盘文件；单文件失败不阻断清理 ----
+    storage = get_storage()
+    for key in storage_keys:
+        try:
+            storage.delete(key)
+        except Exception:  # 存储不可用时仍继续，数据库记录已清理
+            pass
+
     return stats
