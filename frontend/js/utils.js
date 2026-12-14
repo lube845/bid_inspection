@@ -4,7 +4,7 @@
   "use strict";
 
   /* 项目状态文案：优先使用服务端下发的 status_label，这里仅作兜底 */
-  const PROJECT_STATUS = { pending: "准备中", ready: "待分析", analyzing: "分析中", analyzed: "分析完成", analyzed_partial: "分析完成（部分维度未覆盖）", archived: "已归档" };
+  const PROJECT_STATUS = { pending: "准备中", ready: "待分析", analyzing: "分析中", analyzed: "分析完成", analyzed_partial: "分析完成（部分维度未覆盖）" };
   const LOGICAL_STATUS = { not_generated: "未生成", generated: "已生成", outdated: "待更新" };
   const COMPANY_STATUS = { incomplete: "待完善", pending_parse: "待解析", parsing: "解析中", pending_confirm: "待确认", analyzable: "可分析", abnormal: "资料异常" };
   const FILE_STATUS = { uploading: "上传中", pending: "待解析", parsing: "解析中", success: "解析成功", partial: "部分成功", failed: "解析失败", superseded: "已失效" };

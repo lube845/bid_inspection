@@ -32,7 +32,6 @@ from app.models.enums import (
     EvidenceType,
     FileKind,
     FileParseStatus,
-    ProjectStatus,
     ReviewStatus,
     RiskLevel,
     TaskStatus,
@@ -320,11 +319,8 @@ def summary(
     return {
         "stats": {
             "project_total": len(projects),
-            "project_active": sum(
-                1
-                for project in projects
-                if project.status != ProjectStatus.ARCHIVED.value
-            ),
+            # 未软删除的项目都算活跃项目；归档功能已移除，不再按状态排除
+            "project_active": len(projects),
             "task_completed": task_completed,
             "task_partial": task_partial,
             "evidence_total": evidence_total,

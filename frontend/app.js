@@ -69,7 +69,7 @@ const {
 
 let pollTimer = null;
 let eventSource = null;
-let projectListState = { q: "", status: "", include_archived: false };
+let projectListState = { q: "", status: "" };
 let logFilterState = { action: "", result: "", source: "", actor_id: "", date_from: "", date_to: "", page: 1, page_size: 50 };
 let selectedCompanyByProject = {};
 
@@ -637,11 +637,10 @@ function openModal({ title, body, footer = "", wide = false, onClose = null }) {
 /* ---------- project list ---------- */
 async function renderProjects() {
   const main = $("#main");
-  const hasFilters = Boolean(projectListState.q || projectListState.status || projectListState.include_archived);
+  const hasFilters = Boolean(projectListState.q || projectListState.status);
   const params = new URLSearchParams();
   if (projectListState.q) params.set("q", projectListState.q);
   if (projectListState.status) params.set("status", projectListState.status);
-  if (projectListState.include_archived) params.set("include_archived", "true");
   params.set("page_size", "100");
   const data = await api(`/projects?${params}`);
   const rows = data.items.map((project) => `
@@ -657,7 +656,6 @@ async function renderProjects() {
       <td>${fmtDate(project.last_analysis_at)}</td>
       <td>
         <a class="btn small" href="#/projects/${project.id}">进入</a>
-        ${project.my_role === "manager" && project.status !== "archived" ? `<button class="btn small" data-archive="${project.id}">归档</button>` : ""}
         ${project.my_role === "manager" ? `<button class="btn small danger" data-delete="${project.id}" data-name="${esc(project.project_name)}">删除</button>` : ""}
       </td>
     </tr>`).join("");
@@ -680,14 +678,6 @@ async function renderProjects() {
             ${Object.entries(PROJECT_STATUS).map(([value, label]) => `<option value="${value}" ${projectListState.status === value ? "selected" : ""}>${label}</option>`).join("")}
           </select>
         </div>
-        <div class="filter-field">
-          <span class="filter-field-label">归档范围</span>
-          <label class="switch filter-switch">
-            <input type="checkbox" id="filter-archived" ${projectListState.include_archived ? "checked" : ""} />
-            <span class="switch-track" aria-hidden="true"></span>
-            <span class="switch-text">显示已归档</span>
-          </label>
-        </div>
         ${hasFilters ? `<div class="filter-actions"><button type="button" class="btn small" id="filter-reset">${icon("refresh")}重置筛选</button></div>` : ""}
       </div>
       ${rows
@@ -708,41 +698,19 @@ async function renderProjects() {
   });
   $("#filter-status").addEventListener("change", (event) => {
     projectListState.status = event.target.value;
-    /* 选择「已归档」时自动勾选「显示已归档」，避免两个条件互相冲突得到空列表 */
-    if (projectListState.status === "archived") projectListState.include_archived = true;
-    renderProjects();
-  });
-  $("#filter-archived").addEventListener("change", (event) => {
-    projectListState.include_archived = event.target.checked;
-    /* 取消「显示已归档」时同步清除「已归档」状态筛选 */
-    if (!projectListState.include_archived && projectListState.status === "archived") {
-      projectListState.status = "";
-    }
     renderProjects();
   });
   $("#filter-reset")?.addEventListener("click", () => {
-    projectListState = { q: "", status: "", include_archived: false };
+    projectListState = { q: "", status: "" };
     renderProjects();
   });
   $("#create-project").addEventListener("click", openCreateProject);
   $("#empty-create-project")?.addEventListener("click", openCreateProject);
   $("#filter-reset-empty")?.addEventListener("click", () => {
-    projectListState = { q: "", status: "", include_archived: false };
+    projectListState = { q: "", status: "" };
     renderProjects();
   });
 
-  $$("[data-archive]").forEach((btn) => btn.addEventListener("click", async () => {
-    const ok = await confirmDialog({
-      title: "归档项目",
-      message: "归档后该项目默认不在项目列表中显示，历史分析记录仍会保留。",
-      confirmLabel: "归档",
-    });
-    if (!ok) return;
-    await withBusy(btn, async () => {
-      try { await api(`/projects/${btn.dataset.archive}/archive`, { method: "POST" }); toast("项目已归档", "success"); renderProjects(); }
-      catch (error) { toast(error.message, "error"); }
-    }, "归档中…");
-  }));
   $$("[data-delete]").forEach((btn) => btn.addEventListener("click", () => openDeleteProject(btn)));
 
 }
@@ -1025,7 +993,7 @@ async function renderProject(projectId, tab, options = {}) {
         ${canManage ? `<button class="btn" id="share-project-top">${icon("users")}分享项目</button>` : ""}
         ${canManage ? `<button class="btn" id="edit-project">${icon("edit")}编辑项目</button>` : ""}
         ${canManage
-          ? (project.status !== "archived" ? `<button class="btn" id="archive-project">归档</button>` : `<button class="btn" id="unarchive-project">取消归档</button>`)
+          ? ""
           : `<span class="pill ${esc(perms?.my_role || "none")}">${esc({viewer: "查看权限", reviewer: "审批权限", manager: "管理权限"}[perms?.my_role] || "只读")}</span>`}
       </div>
     </div>
@@ -1045,19 +1013,6 @@ async function renderProject(projectId, tab, options = {}) {
     const data = perms || await api(`/projects/${projectId}/permissions`);
     openShareProjectModal(project, data);
   });
-  const archiveBtn = $("#archive-project");
-  if (archiveBtn) archiveBtn.addEventListener("click", async () => {
-    const ok = await confirmDialog({ title: "归档项目", message: "归档后该项目默认不在项目列表中显示，可随时取消归档。", confirmLabel: "归档" });
-    if (!ok) return;
-    try { await api(`/projects/${projectId}/archive`, { method: "POST" }); toast("已归档", "success"); renderProject(projectId, tab); }
-    catch (error) { toast(error.message, "error"); }
-  });
-  const unarchiveBtn = $("#unarchive-project");
-  if (unarchiveBtn) unarchiveBtn.addEventListener("click", async () => {
-    try { await api(`/projects/${projectId}/unarchive`, { method: "POST" }); toast("已取消归档", "success"); renderProject(projectId, tab); }
-    catch (error) { toast(error.message, "error"); }
-  });
-
   const content = $("#tab-content");
   if (tab === "overview") await renderOverview(content, project);
   else if (tab === "files") await renderFiles(content, project);

@@ -86,7 +86,6 @@ def _project_payload(project: Project, stats: dict | None = None) -> dict:
 def list_projects(
     q: str | None = None,
     status: str | None = None,
-    include_archived: bool = False,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -95,8 +94,6 @@ def list_projects(
     query = access_service.visible_projects_query(db, user)
     if status:
         query = query.where(Project.status == status)
-    elif not include_archived:
-        query = query.where(Project.status != ProjectStatus.ARCHIVED.value)
     if q:
         query = query.where(
             Project.project_name.ilike(f"%{q}%") | Project.project_code.ilike(f"%{q}%")
@@ -240,7 +237,6 @@ def delete_project(
         raise HTTPException(400, "项目有分析任务正在执行，不能删除")
     if not purge:
         project.deleted_at = utcnow()
-        project.status = ProjectStatus.ARCHIVED.value
         audit.log_audit(
             db,
             "project.delete",
@@ -271,35 +267,6 @@ def delete_project(
         "purged": True,
         **stats,
     }
-
-
-@router.post("/{project_id}/archive")
-def archive_project(
-    project_id: str,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-) -> dict:
-    project = get_project_for(db, project_id, user, access_service.MANAGE)
-    if _has_running_task(db, project.id):
-        raise HTTPException(400, "项目有分析任务正在执行，不能归档")
-    project.status = ProjectStatus.ARCHIVED.value
-    audit.log_audit(db, "project.archive", "project", project.id, user)
-    db.commit()
-    return _project_payload(project)
-
-
-@router.post("/{project_id}/unarchive")
-def unarchive_project(
-    project_id: str,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-) -> dict:
-    project = get_project_for(db, project_id, user, access_service.MANAGE)
-    project.status = ProjectStatus.PENDING.value
-    project_service.refresh_project_status(db, project)
-    audit.log_audit(db, "project.unarchive", "project", project.id, user)
-    db.commit()
-    return _project_payload(project, project_service.project_stats(db, project))
 
 
 @router.get("/{project_id}/dashboard")

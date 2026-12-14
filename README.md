@@ -223,7 +223,7 @@ GET  /api/v1/projects/{project_id}/events?ticket=<scoped_ticket>
 | 一级菜单 | 路由 | 内容 |
 | --- | --- | --- |
 | 工作台 | `#/workbench` | 全局统计卡片（可点击跳转）、待办事项、最近项目、最近分析任务、风险统计（PRD §4.1） |
-| 项目管理 | `#/projects` | 项目列表、创建/编辑/归档，进入项目后有 9 个子页（见下），含权限管理 |
+| 项目管理 | `#/projects` | 项目列表、创建/编辑/删除，进入项目后有 9 个子页（见下），含权限管理 |
 | 系统配置 | `#/settings` | 检测规则版本与参数、OCR 识别配置（PRD §4.13.3） |
 | 审计日志 | `#/audit` | 全量操作留痕与筛选（PRD §4.13.4） |
 | 用户管理 | `#/users` | 账号（用户名/工号/邮箱）、角色、启用状态与密码重置（PRD §4.13.1） |
@@ -264,7 +264,7 @@ GET  /api/v1/projects/{project_id}/events?ticket=<scoped_ticket>
 
 - **系统配置**（`#/settings`）·**检测规则版本**：按文本相似 / 人员重复 / 价格异常 / OCR 识别四个维度管理。左侧切换维度，右侧按板块分组展示参数（每个参数附一句口径说明）与版本历史。每次修改**新建一个版本**（旧版本转 `archived` 保留），记录修改前/后内容、修改人、修改时间与修改原因；生效需要管理员权限 + 生效确认。
 - **OCR 识别**：页面顶部提供「启用 OCR 识别」开关（改动直接生成并生效一个新版本），并展示调用方式（百度智能云 OCR）、接口文档链接、凭据配置状态、单次上传体积上限与「测试连接」按钮（校验能否换取 access_token）。API Key / Secret Key 属于敏感配置，列表页只显示「已配置 / 未配置」，编辑时留空表示不修改，真实值不返回浏览器。超过单次体积上限的 PDF 会在解析时自动拆分成多个文件逐份上传。
-- **审计日志**（`#/audit`）：记录登录退出、项目增删改归档、文件上传下载替换删除、启动分析、重试任务、修改检测规则、审核证据、导出报告。操作结果 / 操作来源 / 变更前后信息写在 `audit_log.payload` JSON 中（不改表结构）。
+- **审计日志**（`#/audit`）：记录登录退出、项目增删改、文件上传下载替换删除、启动分析、重试任务、修改检测规则、审核证据、导出报告。操作结果 / 操作来源 / 变更前后信息写在 `audit_log.payload` JSON 中（不改表结构）。
 - **用户管理**（`#/users`）：新增 / 编辑 / 禁用 / 重置密码 / 分配角色。系统至少保留一个启用的管理员账号，管理员不能禁用自己，也不能把最后一个管理员降级。
 - **账号身份**：每个账号有用户名、工号、邮箱三项。**登录只认工号或邮箱**（邮箱不区分大小写）；用户名仅作展示，**允许重复**（同名同事）。工号与邮箱**至少填一项**、各自唯一且互不重复；用户管理页可以修改这三项，清空后仍需满足「至少一项」。
 - **角色只有两种**：管理员（可进入系统配置 / 审计日志 / 用户管理）与用户（只做业务）。原先「项目分析人员 / 风险审核人员」的区分已取消，审核权限不再由角色决定，而是按证据逐一审核。
@@ -430,7 +430,7 @@ Bid_Inspection/
 
 | PRD 能力 | 实现位置 |
 | --- | --- |
-| 项目管理（创建/编辑/归档/删除/进度工作台） | `api/routes/projects.py`、`services/project_service.py` |
+| 项目管理（创建/编辑/删除/进度工作台） | `api/routes/projects.py`、`services/project_service.py` |
 | 每项目最多 20 家企业、名称唯一 | `services/company_service.py` |
 | 一企业多文件、文件替换版本化、软删除 | `services/file_service.py` |
 | 人工拖动排序 → 逻辑标书版本快照 | `services/logical_document_service.py` |
@@ -543,7 +543,7 @@ project_member              # 项目授权：user × project → viewer/reviewer
 | 价格矩阵 | `GET /projects/{id}/price-matrix`（总价一览 + 逐项单价矩阵，无分析任务时只用价格 Excel） |
 | 价格文件 | `POST /companies/{id}/price-file?dry_run=`（单家企业价格 Excel：总价 + 清单分项） |
 | 系统 | `GET /system/rules`、`POST /system/rules/versions`、`POST /system/rules/versions/{id}/activate`、`POST /system/ocr/test`（校验百度 OCR 凭据）、`GET /system/metrics`（运行指标，管理员）、`GET /system/logs`、`GET /system/log-options`、`GET/POST /system/users`、`PATCH /system/users/{id}`、`POST /system/users/{id}/password` |
-| 项目 | `GET/POST /projects`、`GET/PATCH/DELETE /projects/{id}`（`?purge=true` 物理删除）、`POST /projects/{id}/archive`、`POST /projects/{id}/unarchive`、`GET /projects/{id}/dashboard` |
+| 项目 | `GET/POST /projects`、`GET/PATCH/DELETE /projects/{id}`（`?purge=true` 物理删除）、`GET /projects/{id}/dashboard` |
 | 项目权限 | `GET /projects/{id}/permissions`、`POST /projects/{id}/permissions`（按工号/邮箱分享）、`PATCH /projects/{id}/permissions/{member_id}`、`DELETE /projects/{id}/permissions/{member_id}` |
 | 企业 | `GET/POST /projects/{id}/companies`、`GET/PATCH/DELETE /companies/{id}`、`POST /companies/{id}/confirm`、`PUT /companies/{id}/file-order`、`GET /companies/{id}/logical-document` |
 | 文件 | `POST /projects/{id}/tender-files`、`POST /companies/{id}/files`、`GET /projects/{id}/files`、`GET/DELETE /files/{id}`、`POST /files/{id}/replace`、`POST /files/{id}/parse`、`POST /projects/{id}/parse`、`GET /projects/{id}/parse-center`、`GET /files/{id}/pages`、`GET /files/{id}/pages/{page}?block_offset=&block_limit=`（文本块分页）、`POST /files/{id}/ticket`、`GET /files/{id}/original`、`GET /files/{id}/content`、`GET /files/{id}/download` |

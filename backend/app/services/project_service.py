@@ -450,9 +450,6 @@ def _analysis_coverage_incomplete(task: AnalysisTask) -> bool:
 
 
 def refresh_project_status(db: Session, project: Project) -> str:
-    if project.status == ProjectStatus.ARCHIVED.value:
-        return project.status
-
     tasks = list(
         db.scalars(
             select(AnalysisTask)

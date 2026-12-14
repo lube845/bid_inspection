@@ -299,7 +299,9 @@ def log_options(
 ) -> dict:
     return {
         "actions": [
-            {"value": value, "label": label} for value, label in system_service.ACTION_LABELS.items()
+            {"value": value, "label": label}
+            for value, label in system_service.ACTION_LABELS.items()
+            if value not in system_service.LEGACY_ACTION_LABELS
         ],
         "results": [
             {"value": value, "label": label} for value, label in system_service.RESULT_LABELS.items()

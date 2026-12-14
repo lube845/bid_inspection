@@ -622,7 +622,6 @@ th.num { text-align: right; }
 .pill.warn, .pill.partial, .pill.pending_confirm, .pill.pending, .pill.queued, .pill.analyzed_partial { background: var(--medium-bg); color: var(--medium); border-color: var(--medium-line); }
 .pill.bad, .pill.failed, .pill.abnormal, .pill.error { background: var(--high-bg); color: var(--high); border-color: var(--high-line); }
 .pill.running, .pill.parsing, .pill.analyzing, .pill.ready { background: var(--low-bg); color: var(--low); border-color: var(--low-line); }
-.pill.archived { background: #e2e8f0; color: #475569; }
 .pill.confirmed { background: var(--high-bg); color: var(--high); border-color: var(--high-line); }
 .pill.excluded { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-line); }
 .pill.undecided { background: var(--medium-bg); color: var(--medium); border-color: var(--medium-line); }
