@@ -60,7 +60,7 @@ services:
           action: rebuild
           target: Dockerfile.dev
 
-  worker:
+  worker-parse:
     build:
       context: ./backend
       dockerfile: Dockerfile.dev
@@ -84,8 +84,55 @@ services:
       - "-A"
       - "app.workers.celery_app"
       - "worker"
+      - "-Q"
+      - "parse"
       - "--loglevel=info"
-      - "--concurrency=2"
+      - "--concurrency=${PARSE_WORKER_CONCURRENCY:-2}"
+    environment:
+      ENVIRONMENT: development
+      ALLOW_RERUN_RUNNING_TASKS: "true"
+    volumes:
+      - ./backend:/app
+    develop:
+      watch:
+        - path: ./backend/requirements.txt
+          action: rebuild
+          target: requirements.txt
+        - path: ./backend/requirements-dev.txt
+          action: rebuild
+          target: requirements-dev.txt
+        - path: ./backend/Dockerfile.dev
+          action: rebuild
+          target: Dockerfile.dev
+
+  worker-analysis:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.dev
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+    # watchmedo 监听 .py 变化并重启 worker；预 fork 的 Celery 任务会在重启时中断（开发期可接受）
+    command:
+      - "watchmedo"
+      - "auto-restart"
+      - "--recursive"
+      - "--pattern"
+      - "*.py"
+      - "--ignore-pattern"
+      - "tests.*"
+      - "--ignore-pattern"
+      - "\\.pytest_cache.*"
+      - "--"
+      - "python"
+      - "-m"
+      - "celery"
+      - "-A"
+      - "app.workers.celery_app"
+      - "worker"
+      - "-Q"
+      - "analysis"
+      - "--loglevel=info"
+      - "--concurrency=${ANALYSIS_WORKER_CONCURRENCY:-2}"
     environment:
       ENVIRONMENT: development
       ALLOW_RERUN_RUNNING_TASKS: "true"

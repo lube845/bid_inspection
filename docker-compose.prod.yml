@@ -16,7 +16,14 @@ services:
     volumes: !override
       - storage:/data/storage
 
-  worker:
+  worker-parse:
+    environment:
+      ENVIRONMENT: production
+      ALLOW_RERUN_RUNNING_TASKS: "false"
+    volumes: !override
+      - storage:/data/storage
+
+  worker-analysis:
     environment:
       ENVIRONMENT: production
       ALLOW_RERUN_RUNNING_TASKS: "false"
