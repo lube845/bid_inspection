@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     # 访问令牌有效期。默认 8 小时：投标文件属于敏感材料，令牌泄露后的暴露
     # 窗口越短越好；配合退出登录时的令牌版本号撤销，不必依赖超长有效期。
     access_token_expire_minutes: int = 8 * 60
+    # HttpOnly Cookie 认证。纯内网 HTTP 环境默认不要求 Secure；如果前端经
+    # HTTPS 反向代理访问，应把 AUTH_COOKIE_SECURE 设为 true。
+    auth_cookie_name: str = "bid_access_token"
+    auth_cookie_secure: bool = False
+    auth_cookie_samesite: str = "lax"
     # 文件预览 / SSE 使用的短期票据有效期（秒）
     scoped_ticket_expire_seconds: int = 300
     cors_origins: str = "http://localhost:8080,http://localhost:5173"
@@ -51,7 +56,17 @@ class Settings(BaseSettings):
     # 压缩包自身、解压后总量与条目数的上限。压缩包按整包大小校验，
     # 解压后再按「单文件 / 总量 / 条目数」三层限额兜住压缩炸弹。
     max_archive_mb: int = 500
-    max_archive_unpacked_mb: int = 2000
+    # 累计解压总字节数上限。旧变量名 MAX_ARCHIVE_UNPACKED_MB 继续兼容，
+    # 便于不加修改地升级已部署环境。
+    max_archive_uncompressed_mb: int = Field(
+        default=2048,
+        validation_alias=AliasChoices(
+            "MAX_ARCHIVE_UNCOMPRESSED_MB", "MAX_ARCHIVE_UNPACKED_MB"
+        ),
+    )
+    # 单条目解压膨胀比上限（解压后 / 压缩后）。仅对 >=1MB 的条目强制校验，
+    # 避免极小文件因压缩率波动被误杀；伪造压缩头的包仍会被实际字节计数拦住。
+    max_archive_compression_ratio: int = 100
     max_archive_entries: int = 500
     # 单次请求的批次总大小；未配置（0）时自动取单文件与压缩包上限的较大值，
     # 保证最大的单个压缩包无论如何都能传上去。前端据此拆批。
@@ -183,6 +198,25 @@ class Settings(BaseSettings):
             return 0
         return value
 
+    @field_validator(
+        "max_archive_uncompressed_mb", "max_archive_compression_ratio"
+    )
+    @classmethod
+    def _positive_archive_limits(cls, value):
+        """解压总量与膨胀比必须是正整数；配置错误在启动时暴露。"""
+        if int(value) < 1:
+            raise ValueError("压缩包解压上限必须为正整数")
+        return int(value)
+
+    @field_validator("auth_cookie_samesite", mode="before")
+    @classmethod
+    def _validate_auth_cookie_samesite(cls, value):
+        """只接受浏览器支持的 SameSite 取值（大小写与空白容错）。"""
+        normalized = str(value or "lax").strip().lower()
+        if normalized not in {"lax", "strict", "none"}:
+            raise ValueError("AUTH_COOKIE_SAMESITE 只能是 lax、strict 或 none")
+        return normalized
+
     @field_validator("expose_api_docs", mode="before")
     @classmethod
     def _empty_expose_api_docs(cls, value):
@@ -278,6 +312,11 @@ class Settings(BaseSettings):
     @property
     def archive_extension_set(self) -> set[str]:
         return {ext.strip().lower().lstrip(".") for ext in self.archive_extensions.split(",")}
+
+    @property
+    def max_archive_unpacked_mb(self) -> int:
+        """旧字段名兼容：语义等同累计解压上限。"""
+        return self.max_archive_uncompressed_mb
 
     @property
     def effective_max_batch_mb(self) -> int:
