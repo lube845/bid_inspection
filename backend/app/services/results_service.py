@@ -63,6 +63,8 @@ SUBTYPE_LABELS = {
     "unusual_duration_match": "非常规工期一致",
     "role_roster_match": "项目班子一致",
     "line_item_duplicate": "逐项单价雷同",
+    "line_item_proportional": "清单等比例系数浮动",
+    "total_sum_mismatch": "分项合价与总价不一致（质量提示）",
     "structure_similarity": "文档结构相似",
     "shared_anomaly": "同一处非规范写法",
     "amount_case_mismatch": "大小写金额不一致",

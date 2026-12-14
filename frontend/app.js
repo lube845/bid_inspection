@@ -1021,6 +1021,7 @@ async function renderProject(projectId, tab, options = {}) {
         <div class="sub">${esc(project.project_code || "无项目编号")} · 创建于 ${fmtDate(project.created_at)} · ${pill(project.status, projectStatusLabel(project))}</div>
       </div>
       <div class="row">
+        <button class="btn" id="open-template-library" title="查看本项目已学习的经验模板片段">${icon("layers")}经验模板库</button>
         ${canManage ? `<button class="btn" id="share-project-top">${icon("users")}分享项目</button>` : ""}
         ${canManage ? `<button class="btn" id="edit-project">${icon("edit")}编辑项目</button>` : ""}
         ${canManage
@@ -1034,6 +1035,11 @@ async function renderProject(projectId, tab, options = {}) {
     <div id="tab-content">${skeletonPage(3)}</div>`;
 
   $("#edit-project")?.addEventListener("click", () => openEditProject(project));
+  /* 项目级经验模板入口：列表仅限当前项目；撤销按钮按审批权限显隐 */
+  $("#open-template-library")?.addEventListener("click", () => window.BidUI.openTemplateLibraryModal({
+    project, api, openModal, toast, withBusy,
+    canReview: Boolean(perms?.can_review),
+  }));
   /* 页头直接开分享弹窗：权限页签在末尾，入口不好找 */
   $("#share-project-top")?.addEventListener("click", async () => {
     const data = perms || await api(`/projects/${projectId}/permissions`);
@@ -2560,17 +2566,29 @@ async function renderPriceMatrix(container, project) {
   const summary = data.summary || {};
   const companies = data.companies || [];
   const rows = data.rows || [];
+  const canManage = canEditProject();
+  const openImport = () => window.BidUI.openQuoteImportModal({
+    project, api, openModal, toast, withBusy,
+    onDone: () => renderPriceMatrix(container, project),
+  });
+  const importButton = (extra = "") => canManage
+    ? `<button type="button" class="btn small primary" id="import-quotes"${extra}>${icon("upload")}批量导入报价</button>`
+    : "";
 
   if (!rows.length) {
     container.innerHTML = `
       <div class="card">
-        <h2 style="margin-top:0">价格比对</h2>
+        <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+          <h2 style="margin-top:0">价格比对</h2>
+          ${importButton()}
+        </div>
         <div class="empty">${esc(data.reason || "暂无可比较的逐项单价。")}</div>
         <div class="row" style="justify-content:center;gap:8px;margin-top:8px">
           <a class="btn small" href="#/projects/${project.id}?tab=task">查看分析任务</a>
           <a class="btn small" href="#/projects/${project.id}?tab=files">去文件管理上传价格 Excel</a>
         </div>
       </div>`;
+    $("#import-quotes", container)?.addEventListener("click", openImport);
     return;
   }
 
@@ -2620,9 +2638,12 @@ async function renderPriceMatrix(container, project) {
 
   container.innerHTML = `
     <div class="card">
-      <div class="row" style="justify-content:space-between">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
         <h2 style="margin:0">报价总览</h2>
-        <div class="small muted">任务 #${num(data.task.task_no)} · ${TASK_STATUS[data.task.status] || data.task.status}</div>
+        <div class="row" style="gap:10px">
+          ${importButton()}
+          <div class="small muted">任务 #${num(data.task.task_no)} · ${TASK_STATUS[data.task.status] || data.task.status}</div>
+        </div>
       </div>
       <div class="total-list" style="margin-top:12px">${totalRows}</div>
     </div>
@@ -2645,6 +2666,8 @@ async function renderPriceMatrix(container, project) {
         </table>
       </div>
     </div>`;
+
+  $("#import-quotes", container)?.addEventListener("click", openImport);
 }
 
 function openQuoteEdit({ companyId, companyName, amount, amountUpper }, onDone) {
@@ -3484,6 +3507,78 @@ async function renderPair(projectId, pairId, evidenceId) {
   await mountPairViewer($("#pair-viewer"), pairId, evidenceId);
 }
 
+/* 金额展示：单价保留 4 位、汇总金额 2 位，避免长小数把表格撑破 */
+function priceAmountText(value, digits = 2) {
+  return Number(value || 0).toLocaleString("zh-CN", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+/* 价格证据的结构化详情：三栏详情与结果页详情弹窗共用，
+   避免同一子类型在两个入口出现不同的字段口径。 */
+function priceEvidenceFields(evidence) {
+  const data = evidence.evidence_data || {};
+  const subtype = evidence.evidence_subtype || evidence.subtype || data.rule;
+  const quality = !!data.quality_only;
+  if (subtype === "line_item_proportional") {
+    const items = data.items || [];
+    const ratioMedian = Number(data.ratio_median || 0);
+    const matchedRatio = num(data.matched_ratio) * 100;
+    const tolerance = num(data.tolerance) * 100;
+    return `
+      <dt>异常规则</dt><dd>${esc(data.rule_label || "清单等比例系数浮动")}</dd>
+      <dt>推算系数</dt><dd><strong>${ratioMedian.toFixed(4)}</strong> 倍 <span class="small muted">（乙企业单价 / 甲企业单价的中位数）</span></dd>
+      <dt>命中情况</dt><dd>共同分项 ${num(data.shared_count)} 项，其中 <strong>${num(data.matched_count)}</strong> 项围绕同一系数浮动（${matchedRatio.toFixed(1)}%）；允许相对容差 ±${tolerance.toFixed(2)}%</dd>
+      <dt>代表性明细</dt><dd>
+        <table class="small"><thead><tr><th>分项</th><th class="num">A 单价</th><th class="num">B 单价</th><th class="num">比值</th><th>是否同系数</th></tr></thead><tbody>
+        ${items.map((item) => `<tr><td>${esc(item.name)}</td><td class="num">${priceAmountText(item.unit_price_a, 4)}</td><td class="num">${priceAmountText(item.unit_price_b, 4)}</td><td class="num">${Number(item.ratio || 0).toFixed(4)}</td><td>${item.matched ? `<span class="pill high">命中</span>` : `<span class="pill">未命中</span>`}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">暂无明细</td></tr>`}
+        </tbody></table></dd>
+      <dt>说明</dt><dd class="small muted">${esc(data.note || "整表单价按同一系数缩放可能源于套用同一份报价底稿，需结合清单来源与工程量核实。")}</dd>`;
+  }
+  if (subtype === "total_sum_mismatch") {
+    const metrics = data.metrics || {};
+    const declared = num(metrics.declared_total);
+    const itemSum = num(metrics.item_sum);
+    const difference = num(metrics.difference);
+    const deviation = num(metrics.deviation_ratio) * 100;
+    const tolerance = num(metrics.tolerance) * 100;
+    const quotes = data.quotes || [];
+    return `
+      <dt>异常规则</dt><dd>${esc(data.rule_label || "申报总价与分项汇总不一致")} <span class="pill">单家质量提示 · 不计入组合风险</span></dd>
+      <dt>申报总价</dt><dd>${priceAmountText(declared)} 元</dd>
+      <dt>分项汇总</dt><dd>${priceAmountText(itemSum)} 元 <span class="small muted">（覆盖 ${num(metrics.covered_count)} / ${num(metrics.item_count)} 项）</span></dd>
+      <dt>偏差</dt><dd>${difference >= 0 ? "申报总价高于分项汇总" : "申报总价低于分项汇总"} ${priceAmountText(Math.abs(difference))} 元（<strong>${deviation.toFixed(2)}%</strong>，容差 ${tolerance.toFixed(2)}%）</dd>
+      <dt>报价明细</dt><dd>
+        <table class="small"><thead><tr><th>企业</th><th class="num">申报总价</th><th>来源</th></tr></thead><tbody>
+        ${quotes.map((quote) => `<tr><td>${esc(quote.company_name)}</td><td class="num">${priceAmountText(quote.amount)}</td><td>${quote.source?.file_id ? `<button type="button" class="link-btn" data-open-file="${esc(quote.source.file_id)}" data-page="${num(quote.source.page_index)}">${esc(quote.source.file_name)} 第${num(quote.source.page_index)}页</button>` : `<span class="small muted">${quote.origin === "auto" ? "正文识别" : "人工录入"}</span>`}</td></tr>`).join("") || `<tr><td colspan="3" class="muted">暂无报价</td></tr>`}
+        </tbody></table></dd>
+      <dt>说明</dt><dd class="small muted">${esc(data.note || "报价文件本身存在矛盾，需人工核对；不参与组合价格风险计算。")}</dd>`;
+  }
+  if (subtype === "line_item_duplicate") {
+    const items = data.items || [];
+    return `
+      <dt>异常规则</dt><dd>${esc(data.rule_label || "逐项单价雷同")}</dd>
+      <dt>共同分项</dt><dd>${num(data.shared_count)} 项，其中完全相同 <strong>${num(data.identical_count)}</strong> 项（${(num(data.identical_ratio) * 100).toFixed(1)}%）</dd>
+      <dt>分项明细</dt><dd>
+        <table class="small"><thead><tr><th>分项</th><th>A 单价</th><th>B 单价</th><th>差异</th></tr></thead><tbody>
+        ${items.map((item) => `<tr><td>${esc(item.name)}</td><td class="num">${Number(item.unit_price_a || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2 })}</td><td class="num">${Number(item.unit_price_b || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2 })}</td><td>${item.same_price ? "相同" : `${(num(item.relative_diff) * 100).toFixed(2)}%`}</td></tr>`).join("")}
+        </tbody></table></dd>
+      <dt>说明</dt><dd class="small muted">${esc(data.note || "")}</dd>`;
+  }
+  const quotes = data.quotes || [];
+  return `
+    <dt>异常规则</dt><dd>${esc(data.rule_label || subtype)}${quality ? ` <span class="pill">单家质量提示 · 不计入组合风险</span>` : ""}</dd>
+    <dt>平均报价</dt><dd>${Number(data.mean || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2 })} 元</dd>
+    <dt>参与企业</dt><dd>${quotes.length} 家</dd>
+    <dt>报价明细</dt><dd>
+      <table class="small"><thead><tr><th>企业</th><th>总报价</th><th>偏差率</th><th>来源</th></tr></thead><tbody>
+      ${quotes.map((quote) => `<tr><td>${esc(quote.company_name)}</td><td>${Number(quote.amount || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2 })}</td><td>${(num(quote.deviation_rate) * 100).toFixed(2)}%</td>
+        <td>${quote.source?.file_id ? `<button type="button" class="link-btn" data-open-file="${esc(quote.source.file_id)}" data-page="${num(quote.source.page_index)}">${esc(quote.source.file_name)} 第${num(quote.source.page_index)}页</button>` : `<span class="small muted">${quote.origin === "auto" ? "正文识别" : "人工录入"}</span>`}</td></tr>`).join("")}
+      </tbody></table></dd>
+    <dt>说明</dt><dd class="small muted">${esc(data.note || "")}</dd>`;
+}
+
 function evidenceDetailHtml(evidence) {
   const data = evidence.evidence_data || {};
   const sides = evidence.sides || {};
@@ -3523,31 +3618,9 @@ function evidenceDetailHtml(evidence) {
       <dt>出现位置</dt><dd>${occurrences.map((occ) => `<div class="small">${esc(occ.company_name || "")} · ${esc(occ.role || "")} · ${esc(occ.file_name || "")} 第${occ.page_index}页</div>`).join("") || "—"}</dd>
       <dt>说明</dt><dd class="small muted">${esc(data.note || "同名不代表同一人，需要结合证件号码、资格证书等进一步核实。")}</dd>`;
   } else if (evidence.evidence_type === "price") {
-    if (evidence.evidence_subtype === "line_item_duplicate") {
-      /* 逐项单价雷同用的是 items，而不是 quotes；两套结构必须分开渲染 */
-      const items = data.items || [];
-      fields = `
-        <dt>异常规则</dt><dd>${esc(data.rule_label || "逐项单价雷同")}</dd>
-        <dt>共同分项</dt><dd>${num(data.shared_count)} 项，其中完全相同 <strong>${num(data.identical_count)}</strong> 项（${(num(data.identical_ratio) * 100).toFixed(1)}%）</dd>
-        <dt>分项明细</dt><dd>
-          <table class="small"><thead><tr><th>分项</th><th>A 单价</th><th>B 单价</th><th>差异</th></tr></thead><tbody>
-          ${items.map((item) => `<tr><td>${esc(item.name)}</td><td class="num">${Number(item.unit_price_a || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2 })}</td><td class="num">${Number(item.unit_price_b || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2 })}</td><td>${item.same_price ? "相同" : `${(num(item.relative_diff) * 100).toFixed(2)}%`}</td></tr>`).join("")}
-          </tbody></table></dd>
-        <dt>说明</dt><dd class="small muted">${esc(data.note || "")}</dd>`;
-    } else {
-      const quotes = data.quotes || [];
-      const quality = !!data.quality_only;
-      fields = `
-        <dt>异常规则</dt><dd>${esc(data.rule_label || evidence.evidence_subtype)}${quality ? ` <span class="pill">单家质量提示 · 不计入组合风险</span>` : ""}</dd>
-        <dt>平均报价</dt><dd>${Number(data.mean || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2 })} 元</dd>
-        <dt>参与企业</dt><dd>${quotes.length} 家</dd>
-        <dt>报价明细</dt><dd>
-          <table class="small"><thead><tr><th>企业</th><th>总报价</th><th>偏差率</th><th>来源</th></tr></thead><tbody>
-          ${quotes.map((quote) => `<tr><td>${esc(quote.company_name)}</td><td>${Number(quote.amount || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2 })}</td><td>${(num(quote.deviation_rate) * 100).toFixed(2)}%</td>
-            <td>${quote.source?.file_id ? `<button type="button" class="link-btn" data-open-file="${esc(quote.source.file_id)}" data-page="${num(quote.source.page_index)}">${esc(quote.source.file_name)} 第${quote.source.page_index}页</button>` : `<span class="small muted">${quote.origin === "auto" ? "正文识别" : "人工录入"}</span>`}</td></tr>`).join("")}
-          </tbody></table></dd>
-        <dt>说明</dt><dd class="small muted">${esc(data.note || "")}</dd>`;
-    }
+    /* 逐项单价雷同 / 清单等比例浮动 / 总价与分项汇总各有独立结构，
+       统一由 priceEvidenceFields 按子类型渲染。 */
+    fields = priceEvidenceFields(evidence);
   } else if (evidence.evidence_type === "file") {
     fields = `
       <dt>文件指纹</dt><dd class="mono small">${esc(data.file_hash || "—")}</dd>
@@ -3973,7 +4046,7 @@ async function openRiskDetail(evidenceId, onReviewed = null) {
         <dt>证据编号</dt><dd class="mono">${esc(detail.evidence_code)}</dd>
         <dt>所属项目</dt><dd><a href="#/projects/${esc(detail.project_id)}">${esc(detail.project_name)}</a></dd>
         <dt>分析任务</dt><dd>#${num(detail.task_no)} · ${esc(TASK_STATUS[detail.task_status] || detail.task_status || "—")}</dd>
-        <dt>证据类型</dt><dd>${esc(detail.evidence_type_label || detail.evidence_type)} · ${esc(detail.evidence_subtype || "")}</dd>
+        <dt>证据类型</dt><dd>${esc(detail.evidence_type_label || detail.evidence_type)} · ${esc(subtypeLabel(detail.evidence_subtype) || "—")}</dd>
         <dt>涉及企业</dt><dd>${esc((detail.companies || []).join("、") || "—")}</dd>
         <dt>风险等级</dt><dd>${riskPill(detail.severity)}</dd>
         <dt>发现时间</dt><dd>${fmtDate(detail.created_at)}</dd>
@@ -3982,6 +4055,8 @@ async function openRiskDetail(evidenceId, onReviewed = null) {
         <dt>相关文件</dt><dd>${files}</dd>
         <dt>原始证据</dt><dd>${esc(detail.summary || "")}</dd>
       </dl>
+      ${detail.evidence_type === "price" ? `<div class="detail-block"><div class="small" style="font-weight:600;margin-bottom:6px">价格证据详情</div>
+        <dl class="kv">${priceEvidenceFields(detail)}</dl></div>` : ""}
       ${detail.source_a ? `<div class="detail-block"><div class="small" style="font-weight:600">原始文本</div>
         <div class="viewer-text">${esc(detail.source_a.snippet || "")}</div></div>` : ""}
       <div id="risk-detail-history">${renderHistory(detail.review_records || [])}</div>
@@ -4081,9 +4156,10 @@ const RULE_PARAM_GROUPS = {
   ],
   price: [
     { title: "报价偏差", keys: ["price_cv", "price_close_deviation", "price_sequence_tolerance"] },
-    { title: "尾数特征", keys: ["special_tail", "tail_concentration_min_count"] },
+    { title: "尾数特征", keys: ["special_tail", "common_tail_values", "tail_concentration_min_count"] },
     { title: "逐项单价", keys: ["price_line_item_min_shared", "price_line_item_min_identical", "price_line_item_min_ratio"] },
-    { title: "报价文件质量", keys: ["price_amount_case_consistency"] },
+    { title: "价格比对矩阵与等比例浮动", keys: ["price_line_item_identical_tolerance", "price_matrix_outlier_ratio", "price_proportional_min_shared", "price_proportional_min_ratio_diff", "price_proportional_tolerance", "price_proportional_min_count", "price_proportional_min_ratio"] },
+    { title: "报价文件质量", keys: ["price_total_sum_tolerance", "price_amount_case_consistency"] },
   ],
   ocr: [
     { title: "百度 OCR 凭据", keys: ["baidu_api_key", "baidu_secret_key"] },
@@ -4124,7 +4200,17 @@ const RULE_PARAM_HINTS = {
   price_close_deviation: "报价偏差率小于该值视为异常接近",
   price_sequence_tolerance: "等差数列的允许误差",
   special_tail: "纳入特殊尾数识别的取值",
+  common_tail_values: "常见的取整尾数，默认不作为「尾数集中」信号",
   tail_concentration_min_count: "同一尾数集中出现的最少家数",
+  price_line_item_identical_tolerance: "矩阵与逐项单价共用：单价相对差不超过该值视为「完全相同」（>= 0）",
+  price_matrix_outlier_ratio: "单价与同项中位价的偏差达到该比例时标为「偏离」（0～1）",
+  price_proportional_min_shared: "等比例浮动的最少共同分项数",
+  price_proportional_min_ratio_diff: "比值中位数偏离 1.0 的最小幅度，低于该值视为价格相近",
+  price_proportional_tolerance: "分项比值围绕中位数的最大相对容差",
+  price_proportional_min_count: "围绕同一系数浮动的最少命中条数",
+  price_proportional_min_ratio: "命中条数占共同分项的最低比例（0～1）",
+  price_total_sum_tolerance: "申报总价与分项汇总的相对偏差超过该比例时提示（>= 0）",
+  price_amount_case_consistency: "校验大写金额与数字金额是否一致（单家质量项）",
   ocr_enabled: "只对没有文本层的扫描页生效",
   ocr_provider: "OCR 服务的调用方式",
   baidu_api_key: "百度智能云应用的 API Key",
@@ -4206,10 +4292,19 @@ function ruleParamLabel(key) {
     price_close_deviation: "报价偏差率阈值",
     price_sequence_tolerance: "等差数列误差阈值",
     special_tail: "特殊尾数取值",
+    common_tail_values: "常见取整尾数",
     tail_concentration_min_count: "尾数集中最少家数",
     price_line_item_min_shared: "逐项单价雷同的最少共同分项数",
     price_line_item_min_identical: "逐项单价完全相同的最少条数",
     price_line_item_min_ratio: "逐项单价相同的占比阈值",
+    price_line_item_identical_tolerance: "单价「完全相同」相对容差",
+    price_matrix_outlier_ratio: "矩阵偏离中位价比例",
+    price_proportional_min_shared: "等比例浮动最少共同分项数",
+    price_proportional_min_ratio_diff: "等比例浮动最小系数偏差",
+    price_proportional_tolerance: "等比例浮动容差",
+    price_proportional_min_count: "等比例浮动最少命中条数",
+    price_proportional_min_ratio: "等比例浮动最低命中占比",
+    price_total_sum_tolerance: "总价与分项汇总偏差容差",
     price_amount_case_consistency: "大小写金额一致性检查",
     id_card_match: "身份证号匹配规则",
     certificate_match: "证书编号匹配规则",
@@ -4281,6 +4376,14 @@ const RULE_PARAM_BOUND = {
   price_line_item_min_shared: { min: 1, max: 1000, step: 1 },
   price_line_item_min_identical: { min: 1, max: 1000, step: 1 },
   price_line_item_min_ratio: { min: 0, max: 1, step: 0.01 },
+  price_line_item_identical_tolerance: { min: 0, max: 1, step: 0.0001 },
+  price_matrix_outlier_ratio: { min: 0, max: 1, step: 0.01 },
+  price_proportional_min_shared: { min: 1, max: 1000, step: 1 },
+  price_proportional_min_ratio_diff: { min: 0, max: 1, step: 0.001 },
+  price_proportional_tolerance: { min: 0, max: 1, step: 0.001 },
+  price_proportional_min_count: { min: 1, max: 1000, step: 1 },
+  price_proportional_min_ratio: { min: 0, max: 1, step: 0.01 },
+  price_total_sum_tolerance: { min: 0, max: 1, step: 0.001 },
   structure_min_titles: { min: 1, max: 50, step: 1 },
   structure_title_ratio: { min: 0, max: 1, step: 0.01 },
   structure_table_min: { min: 1, max: 50, step: 1 },
