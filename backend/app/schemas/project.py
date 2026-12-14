@@ -23,3 +23,9 @@ class ProjectShareRequest(BaseModel):
 
 class ProjectMemberUpdate(BaseModel):
     role: str = Field(pattern="^(viewer|reviewer|manager)$")
+
+
+class TemplateRevokeRequest(BaseModel):
+    """撤销项目内模板片段时可选填写的撤销原因。"""
+
+    reason: str | None = Field(default=None, max_length=500)
