@@ -68,9 +68,15 @@ ACTION_LABELS = {
     "system.storage_cleanup": "清理孤儿文件",
 }
 
-# 归档功能已移除：保留这两个标签只为让历史审计日志仍能显示中文，
+# 已下线的功能：保留标签只为让历史审计日志仍能显示中文，
 # 但不再作为日志筛选选项下发。
-LEGACY_ACTION_LABELS = {"project.archive", "project.unarchive"}
+LEGACY_ACTION_LABELS = {
+    "project.archive",
+    "project.unarchive",
+    "evidence.assign",
+    "template_fragment.create",
+    "template_fragment.revoke",
+}
 
 RESULT_LABELS = {"success": "成功", "failed": "失败"}
 SOURCE_LABELS = {"web": "网页端", "api": "接口调用", "system": "系统内部"}

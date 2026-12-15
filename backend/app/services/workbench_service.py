@@ -36,7 +36,7 @@ from app.models.enums import (
     RiskLevel,
     TaskStatus,
 )
-from app.services import project_service, results_service, task_scope
+from app.services import project_service, task_scope
 
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "none": 3}
 def summary(
@@ -211,19 +211,6 @@ def summary(
     }
 
     # ---- 待办清单 ---------------------------------------------------------
-    # 「上次已排除、本次重新出现」需要逐项目对比最近两个任务，成本较高；
-    # 这里只在最近任务已完成时计算一次，失败则按 0 处理，不影响其他待办。
-    reappeared_by_project: dict[str, int] = {}
-    for project in projects:
-        last_task = latest_task_by_project.get(project.id)
-        if last_task is None or last_task.status not in {"completed", "partial"}:
-            continue
-        try:
-            diff = results_service.task_diff(db, project, last_task.id)
-            reappeared_by_project[project.id] = len(diff["evidences"]["reappeared"])
-        except Exception:
-            reappeared_by_project[project.id] = 0
-
     todos: list[dict] = []
     for project in projects:
         last_task = latest_task_by_project.get(project.id)
@@ -234,7 +221,6 @@ def summary(
             "last_task": last_task,
             "pending_review_count": pending_by_project.get(project.id, 0),
             "pending_review_at": pending_at_by_project.get(project.id),
-            "reappeared_evidence_count": reappeared_by_project.get(project.id, 0),
             "exported": project.id in exported_projects,
         }
         todos.extend(project_service.collect_todos(db, project, ctx=ctx))

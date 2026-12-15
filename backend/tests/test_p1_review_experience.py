@@ -168,7 +168,7 @@ def test_docx_report_roundtrip_contains_overview_evidence_and_signature(db):
     assert "结论意见：" in text
 
 
-def test_docx_export_endpoint_supports_bearer_and_scoped_ticket(db):
+def test_docx_export_endpoint_supports_bearer(db):
     project, task, pair, _evidence = _seed_project(db)
     with TestClient(app) as client:
         headers = _login(client)
@@ -181,19 +181,7 @@ def test_docx_export_endpoint_supports_bearer_and_scoped_ticket(db):
         assert "wordprocessingml.document" in response.headers["content-type"]
         assert "attachment" in response.headers["content-disposition"]
 
-        ticket_response = client.post(
-            f"/api/v1/projects/{project.id}/export-docx/ticket", headers=headers
-        )
-        assert ticket_response.status_code == 200
-        ticket = ticket_response.json()["ticket"]
-        # 票据下载不依赖 Authorization，供浏览器原生下载/新窗口使用
-        ticket_download = client.get(
-            f"/api/v1/projects/{project.id}/export-docx?task_id={task.id}&ticket={ticket}"
-        )
-        assert ticket_download.status_code == 200
-        assert ticket_download.content[:2] == b"PK"
-
-        # 清掉登录 Cookie，确保这里验证的是票据本身而不是 Cookie 认证
+        # 清掉登录 Cookie，确保这里验证的是票据而不是 Cookie 认证
         client.cookies.clear()
         invalid = client.get(
             f"/api/v1/projects/{project.id}/export-docx?ticket=not-a-ticket"
@@ -291,13 +279,13 @@ def test_pdf_preview_uses_file_ticket_and_inline_headers(db):
         assert refused.status_code == 400
         assert "仅 PDF" in refused.json()["detail"]
 
-        # 票据用途绑定：导出票据不能拿来预览文件
-        export_ticket = client.post(
-            f"/api/v1/projects/{project.id}/export-docx/ticket", headers=headers
+        # 票据用途绑定：事件流票据不能拿来预览文件
+        events_ticket = client.post(
+            f"/api/v1/projects/{project.id}/events/ticket", headers=headers
         ).json()["ticket"]
         # 清掉登录 Cookie，确保验证的是票据用途而不是 Cookie 认证
         client.cookies.clear()
-        wrong_purpose = client.get(f"/api/v1/files/{pdf.id}/preview?ticket={export_ticket}")
+        wrong_purpose = client.get(f"/api/v1/files/{pdf.id}/preview?ticket={events_ticket}")
         assert wrong_purpose.status_code == 401
 
         assert client.get(f"/api/v1/files/{pdf.id}/preview").status_code == 401

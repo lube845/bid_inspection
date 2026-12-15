@@ -90,13 +90,6 @@ class EmbeddingProvider(ABC):
         return self.name
 
 
-class NullEmbeddingProvider(EmbeddingProvider):
-    name = "未启用向量化"
-
-    def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        return []
-
-
 class EmbeddingError(Exception):
     """外部 Embedding 接口的配置 / 网络 / 协议错误。"""
 

@@ -109,17 +109,6 @@ def get_task(
     return analysis_service.task_detail(db, task)
 
 
-@router.post("/tasks/{task_id}/cancel")
-def cancel_task(
-    task_id: str,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-) -> dict:
-    task = _get_task(db, task_id, user, access_service.MANAGE)
-    task = analysis_service.cancel_task(db, task, user)
-    return analysis_service.task_detail(db, task)
-
-
 @router.post("/projects/{project_id}/analysis-tasks/{task_id}/cancel")
 def cancel_project_task(
     project_id: str,
@@ -127,7 +116,7 @@ def cancel_project_task(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """按项目路径取消分析任务（与旧的 /tasks/{id}/cancel 等价）。
+    """取消项目下的分析任务。
 
     先校验项目权限，再确认任务确实属于该项目，避免通过其他项目 id 越权操作。
     """

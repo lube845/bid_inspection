@@ -22,11 +22,6 @@ from app.services.review_service import (
     apply_review as apply_review,
     review_cluster as review_cluster,
 )
-from app.services.task_diff_service import (
-    _evidence_identity as _evidence_identity,
-    _evidence_identity_label as _evidence_identity_label,
-    task_diff as task_diff,
-)
 
 RISK_LABELS = {
     RiskLevel.NONE.value: "无",
@@ -148,9 +143,8 @@ def overview(db: Session, project: Project, task_id: str | None = None) -> dict:
                 "pending_review_count": 0,
                 "risk_distribution": {},
             },
-            "matrix": [],
             "pairs": [],
-            "top_evidences": [],
+            "project_level_evidences": [],
             "tasks": task_history(db, project.id),
         }
 
@@ -238,36 +232,6 @@ def overview(db: Session, project: Project, task_id: str | None = None) -> dict:
         (task.progress or {}).get("price") or {}
     ).get("coverage") or {}
 
-    top_evidences = sorted(
-        all_evidences,
-        key=lambda e: (_RISK_ORDER.get(e.severity, 0), e.created_at),
-        reverse=True,
-    )[:10]
-
-    top_payload = []
-    for evidence in top_evidences:
-        company_names = [p.company_name for p in evidence.participants]
-        evidence_companies = list(dict.fromkeys(company_names))
-        if evidence.comparison_pair_id:
-            pair = next((p for p in pairs if p.id == evidence.comparison_pair_id), None)
-            if pair:
-                evidence_companies = [
-                    names.get(pair.company_a_id, ""),
-                    names.get(pair.company_b_id, ""),
-                ]
-        top_payload.append(
-            {
-                "id": evidence.id,
-                "pair_id": evidence.comparison_pair_id,
-                "evidence_type": evidence.evidence_type,
-                "subtype": evidence.evidence_subtype,
-                "severity": evidence.severity,
-                "summary": evidence.summary,
-                "review_status": evidence.review_status,
-                "companies": evidence_companies,
-            }
-        )
-
     stale_reasons = staleness.stale_reasons(db, task)
     return {
         "is_stale": bool(stale_reasons),
@@ -324,9 +288,7 @@ def overview(db: Session, project: Project, task_id: str | None = None) -> dict:
                 for level in ["high", "medium", "low", "none"]
             },
         },
-        "matrix": pair_rows,
         "pairs": pair_rows,
-        "top_evidences": top_payload,
         "project_level_evidences": _project_level_payload(db, all_evidences),
         "tasks": task_history(db, project.id),
     }

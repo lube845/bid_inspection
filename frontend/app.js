@@ -540,9 +540,6 @@ async function route() {
     } else if (path === "/projects") {
       setNav("projects");
       await renderProjects();
-    } else if ((match = path.match(/^\/projects\/([^/]+)\/pairs\/([^/]+)$/))) {
-      setNav("projects");
-      await renderPair(match[1], match[2], params.get("evidence"));
     } else if ((match = path.match(/^\/projects\/([^/]+)$/))) {
       const tab = params.get("tab") || "overview";
       setNav("projects");
@@ -715,52 +712,35 @@ async function renderProjects() {
 
 }
 
-/* 删除项目：默认软删除（可追溯）；彻底删除需要输入项目名称二次确认，
-   并明确告知会连同文件与证据一起物理清除、不可恢复。 */
+/* 删除项目：统一为彻底删除，需输入项目名称二次确认，并明确告知不可恢复。 */
 function openDeleteProject(btn) {
   const projectId = btn.dataset.delete;
   const projectName = btn.dataset.name || "该项目";
-  let purge = false;
   const modal = openModal({
     title: "删除项目",
     body: `
-      <p style="margin:0 0 10px">确认删除项目“<strong>${esc(projectName)}</strong>”？</p>
-      <label class="small" style="display:flex;align-items:flex-start;gap:8px;cursor:pointer">
-        <input type="checkbox" id="delete-purge" style="margin-top:3px" />
-        <span><strong>同时彻底删除全部资料</strong>（不可恢复）<br>
-          <span class="muted">勾选后会一并清除磁盘上的原始文件、解析文本、分析任务、证据与审核记录、报价等。
-          不勾选则只从列表与统计中移除，原始资料仍保留在数据库中，便于误删恢复。</span></span>
-      </label>
-      <div id="delete-purge-confirm" hidden style="margin-top:12px">
-        <label class="small" for="delete-confirm-name">请输入项目名称以确认彻底删除</label>
-        <div class="row" style="gap:8px;margin-top:6px">
-          <input id="delete-confirm-name" placeholder="${esc(projectName)}" style="flex:1;min-width:0" />
-          <button type="button" class="btn small" id="delete-fill-name">一键填入</button>
-        </div>
-        <div class="small muted" style="margin-top:6px">点击「一键填入」会复制项目名称并填入上方输入框。</div>
+      <p style="margin:0 0 10px">确认彻底删除项目“<strong>${esc(projectName)}</strong>”？</p>
+      <div class="warn-box"><strong>删除后将彻底清理该项目的全部文件、分析记录与证据，不可恢复。</strong></div>
+      <label class="small" for="delete-confirm-name">请输入项目名称以确认彻底删除</label>
+      <div class="row" style="gap:8px;margin-top:6px">
+        <input id="delete-confirm-name" placeholder="${esc(projectName)}" style="flex:1;min-width:0" />
+        <button type="button" class="btn small" id="delete-fill-name">一键填入</button>
       </div>
+      <div class="small muted" style="margin-top:6px">点击「一键填入」会复制项目名称并填入上方输入框。</div>
       <div id="delete-error" class="form-error" hidden></div>`,
     footer: `<button type="button" class="btn" data-close>取消</button>
-      <button type="button" class="btn danger" id="delete-submit">删除</button>`,
+      <button type="button" class="btn danger" id="delete-submit" disabled>彻底删除</button>`,
   });
-  const purgeBox = $("#delete-purge", modal.root);
-  const confirmWrap = $("#delete-purge-confirm", modal.root);
   const nameInput = $("#delete-confirm-name", modal.root);
   const submitBtn = $("#delete-submit", modal.root);
   const syncConfirmState = () => {
     const typed = (nameInput?.value || "").trim();
-    if (submitBtn) submitBtn.disabled = purge && typed !== projectName;
-    if (!purge || typed === projectName) {
+    if (submitBtn) submitBtn.disabled = typed !== projectName;
+    if (typed === projectName) {
       const box = $("#delete-error", modal.root);
       if (box) { box.hidden = true; box.textContent = ""; }
     }
   };
-  purgeBox?.addEventListener("change", () => {
-    purge = purgeBox.checked;
-    confirmWrap.hidden = !purge;
-    if (submitBtn) submitBtn.textContent = purge ? "彻底删除" : "删除";
-    syncConfirmState();
-  });
   nameInput?.addEventListener("input", syncConfirmState);
   $("#delete-fill-name", modal.root)?.addEventListener("click", () => {
     if (!nameInput) return;
@@ -784,18 +764,16 @@ function openDeleteProject(btn) {
       box.setAttribute("tabindex", "-1");
       box.focus();
     };
-    if (purge) {
-      const typed = ($("#delete-confirm-name", modal.root)?.value || "").trim();
-      if (typed !== projectName) { fail("请输入完整的项目名称以确认彻底删除"); return; }
-    }
+    const typed = ($("#delete-confirm-name", modal.root)?.value || "").trim();
+    if (typed !== projectName) { fail("请输入完整的项目名称以确认彻底删除"); return; }
     withBusy(button, async () => {
       try {
-        const result = await api(`/projects/${projectId}${purge ? "?purge=true" : ""}`, { method: "DELETE" });
+        const result = await api(`/projects/${projectId}?purge=true`, { method: "DELETE" });
         modal.close();
-        toast(result.message || "项目已删除", "success");
+        toast(result.message || "项目已彻底删除", "success");
         renderProjects();
       } catch (error) { fail(error.message); }
-    }, purge ? "彻底删除中…" : "删除中…");
+    }, "彻底删除中…");
   });
 }
 
@@ -2428,12 +2406,75 @@ function priceCellTitle(cell, row, companyName) {
   return lines.join("\n");
 }
 
+/* 项目级价格异常证据（无企业组合）：报价高度集中、等差分布、尾数异常、
+   大小写不一致、分项合价与总价不一致等。此类证据不归属任何企业组合，
+   统一在「价格比对」页展示并允许直接审核。 */
+function projectPriceEvidenceCard(items) {
+  if (!items.length) return "";
+  const rows = items.map((item) => {
+    const companies = (item.companies || []).filter(Boolean);
+    return `<div class="row" style="border:1px solid var(--line);border-radius:var(--radius-sm);padding:10px 12px;gap:8px;flex-wrap:wrap;align-items:center">
+      ${riskPill(item.severity)}
+      <span class="pill">${esc(subtypeLabel(item.subtype))}</span>
+      <span class="pill ${esc(item.review_status || "pending")}">${esc(REVIEW[item.review_status] || item.review_status || "待审核")}</span>
+      <span style="flex:1;min-width:220px"><strong>${esc(item.summary || "")}</strong>
+        <span class="small muted" style="display:block;margin-top:3px">
+          ${item.evidence_code ? `编号 ${esc(item.evidence_code)} · ` : ""}${companies.length ? `涉及企业：${esc(companies.join("、"))} · ` : ""}${fmtDate(item.created_at)}
+        </span>
+      </span>
+      <button type="button" class="btn small" data-price-evidence="${esc(item.id)}">查看详情 / 审核</button>
+    </div>`;
+  }).join("");
+  return `<div class="card" style="margin-bottom:16px">
+    <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+      <div class="row" style="gap:8px;align-items:center">
+        <h2 style="margin:0">项目级价格异常线索</h2>
+        <span class="pill warn">${items.length} 条</span>
+      </div>
+      <span class="small muted">跨企业或单企业报价质量线索，可直接查看详情并审核</span>
+    </div>
+    <div class="row" style="flex-direction:column;gap:8px;margin-top:12px;align-items:stretch">${rows}</div>
+  </div>`;
+}
+
+async function openProjectPriceEvidenceModal(evidenceId, project, container) {
+  const canReview = state.projectRole === "reviewer" || state.projectRole === "manager";
+  const modal = openModal({
+    title: "项目级价格异常线索",
+    wide: true,
+    body: skeletonBlock(4),
+  });
+  const body = $(".modal-body", modal.root);
+  try {
+    const evidence = await api(`/evidences/${evidenceId}?include_code=true`);
+    const code = evidence.evidence_code
+      ? `<div class="small muted mono" style="margin-bottom:8px">证据编号：${esc(evidence.evidence_code)}</div>`
+      : "";
+    const reviewBlock = canReview
+      ? reviewFormHtml(evidence)
+      : `<div class="info-box small">当前账号在该项目仅有查看权限，审核需要审批或管理权限。</div>`;
+    body.innerHTML = `${code}${evidenceDetailHtml(evidence)}${reviewBlock}`;
+    if (canReview) {
+      bindReviewForm(modal.root, evidence, async () => {
+        modal.close();
+        await renderPriceMatrix(container, project);
+      });
+    }
+  } catch (error) {
+    body.innerHTML = `<div class="error-box" role="alert">${esc(error.message)}</div>`;
+  }
+}
+
 async function renderPriceMatrix(container, project) {
   const money = priceText;
   container.innerHTML = skeletonBlock(5);
   let data;
+  let overview = null;
   try {
-    data = await api(`/projects/${project.id}/price-matrix`);
+    [data, overview] = await Promise.all([
+      api(`/projects/${project.id}/price-matrix`),
+      api(`/projects/${project.id}/results/overview`).catch(() => null),
+    ]);
   } catch (error) {
     container.innerHTML = `<div class="error-box" role="alert">${esc(error.message)}</div>`;
     return;
@@ -2442,6 +2483,14 @@ async function renderPriceMatrix(container, project) {
   const companies = data.companies || [];
   const rows = data.rows || [];
   const canManage = canEditProject();
+  const projectPriceEvidences = (overview?.project_level_evidences || [])
+    .filter((item) => item.evidence_type === "price");
+  const evidenceCard = projectPriceEvidenceCard(projectPriceEvidences);
+  const bindEvidenceCard = () => {
+    $$("[data-price-evidence]", container).forEach((button) => button.addEventListener("click", () => {
+      openProjectPriceEvidenceModal(button.dataset.priceEvidence, project, container);
+    }));
+  };
   const openImport = () => window.BidUI.openQuoteImportModal({
     project, api, openModal, toast, withBusy,
     onDone: () => renderPriceMatrix(container, project),
@@ -2451,7 +2500,7 @@ async function renderPriceMatrix(container, project) {
     : "";
 
   if (!rows.length) {
-    container.innerHTML = `
+    container.innerHTML = `${evidenceCard}
       <div class="card">
         <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
           <h2 style="margin-top:0">价格比对</h2>
@@ -2464,6 +2513,7 @@ async function renderPriceMatrix(container, project) {
         </div>
       </div>`;
     $("#import-quotes", container)?.addEventListener("click", openImport);
+    bindEvidenceCard();
     return;
   }
 
@@ -2511,7 +2561,7 @@ async function renderPriceMatrix(container, project) {
     </tr>`;
   }).join("");
 
-  container.innerHTML = `
+  container.innerHTML = `${evidenceCard}
     <div class="card">
       <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
         <h2 style="margin:0">报价总览</h2>
@@ -2543,6 +2593,7 @@ async function renderPriceMatrix(container, project) {
     </div>`;
 
   $("#import-quotes", container)?.addEventListener("click", openImport);
+  bindEvidenceCard();
 }
 
 function openQuoteEdit({ companyId, companyName, amount, amountUpper }, onDone) {
@@ -3363,23 +3414,6 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
     scrollToEvidence(view.currentId);
     await selectEvidence(view.currentId);
   }
-}
-
-/* ---------- 独立三栏详情路由 ---------- */
-async function renderPair(projectId, pairId, evidenceId) {
-  const data = await api(`/pairs/${pairId}`);
-  const pair = data.pair;
-  $("#main").innerHTML = `
-    <div class="page-head">
-      <div>
-        <div class="small muted"><a href="#/projects/${projectId}?tab=analysis">比对分析</a> / 三栏详情</div>
-        <h1>${esc(pair.company_a)} <span class="muted" style="font-weight:400">↔</span> ${esc(pair.company_b)}</h1>
-        <div class="sub">综合风险 ${riskPill(pair.overall_risk)} ${(pair.risk_reasons || []).map((reason) => `<span class="small muted" style="margin-left:8px">${esc(reason)}</span>`).join("")}</div>
-      </div>
-      <a class="btn" href="#/projects/${projectId}?tab=analysis&pair=${pairId}">返回比对分析</a>
-    </div>
-    <div id="pair-viewer"></div>`;
-  await mountPairViewer($("#pair-viewer"), pairId, evidenceId);
 }
 
 /* 金额展示：单价保留 4 位、汇总金额 2 位，避免长小数把表格撑破 */
@@ -4485,8 +4519,7 @@ function openRuleVersionModal(dimension, data, container) {
     footer: `
       ${dimension.dimension === "ocr" ? `<button type="button" class="btn" id="rule-ocr-test">${icon("refresh")}测试连接</button>` : ""}
       <button type="button" class="btn" data-close>取消</button>
-      <button type="button" class="btn" id="rule-save-draft">保存为待生效</button>
-      <button type="button" class="btn primary" id="rule-save-active">保存并生效</button>`,
+      <button type="button" class="btn primary" id="rule-save-active">保存并立即生效</button>`,
   });
 
   const collect = () => {
@@ -4549,28 +4582,32 @@ function openRuleVersionModal(dimension, data, container) {
     return problems;
   };
 
-  const save = async (activate) => {
+  const save = async () => {
     const reason = $("#rule-reason", modal.root)?.value || "";
     if (!reason.trim()) { toast("请填写修改原因", "error"); return; }
-    if (activate && !$("#rule-confirm", modal.root)?.checked) { toast("生效需要勾选生效确认", "error"); return; }
+    if (!$("#rule-confirm", modal.root)?.checked) { toast("立即生效需要勾选生效确认", "error"); return; }
     const payload = collect();
     const problems = validate(payload);
     if (problems.length) { toast(problems.slice(0, 2).join("；"), "error"); return; }
     try {
       await api("/system/rules/versions", {
         method: "POST",
-        body: { dimension: dimension.dimension, params: payload, change_reason: reason, activate, confirmed: activate },
+        body: {
+          dimension: dimension.dimension,
+          params: payload,
+          change_reason: reason,
+          activate: true,
+          confirmed: true,
+        },
       });
-      toast(activate ? "规则版本已生效" : "规则版本已保存为待生效", "success");
+      toast("规则版本已立即生效", "success");
       modal.close();
       if (container) renderSystemRules(container);
       else renderSettingsPage();
     } catch (error) { toast(error.message, "error"); }
   };
-  const draftBtn = $("#rule-save-draft", modal.root);
   const activeBtn = $("#rule-save-active", modal.root);
-  draftBtn?.addEventListener("click", () => withBusy(draftBtn, () => save(false), "保存中…"));
-  activeBtn?.addEventListener("click", () => withBusy(activeBtn, () => save(true), "保存中…"));
+  activeBtn?.addEventListener("click", () => withBusy(activeBtn, save, "保存中…"));
 
   const testBtn = $("#rule-ocr-test", modal.root);
   testBtn?.addEventListener("click", () => withBusy(testBtn, async () => {

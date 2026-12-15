@@ -2,7 +2,6 @@
 
 覆盖：
 - 单企业文件上传权限校验与 201 上传；
-- 任务对比禁止跨项目 against 目标（IDOR）；
 - 规则版本审计日志与历史日志的密钥脱敏；
 - OCR / 语义连通性测试对脱敏占位符的已保存凭据回退；
 - 存储 / OCR 端点 URL 凭据脱敏；
@@ -13,21 +12,18 @@ from __future__ import annotations
 
 import json
 
-import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 import app.api.routes.files as files_routes
 import app.api.routes.system as system_routes
 from app.core.config import settings
-from app.core.security import hash_password
 from app.main import app
-from app.models import AnalysisTask, AnalysisTaskLog, AuditLog, Project, User
+from app.models import AnalysisTask, AnalysisTaskLog, AuditLog, Project
 from app.models.enums import TaskStatus
 from app.services import (
     analysis_service,
     ocr,
-    results_service,
     rule_service,
     semantic,
 )
@@ -135,75 +131,7 @@ def test_company_file_upload_returns_201_and_enforces_manage_permission(db, monk
         assert len(parsed) == 1
 
 
-# ------------------------------------------------------------------ 2. 任务对比 IDOR
-
-
-def test_task_diff_rejects_previous_task_from_another_project(db):
-    owner_a = User(
-        username="diff_owner_a",
-        employee_no="DIF001",
-        password_hash=hash_password("pass1234"),
-        display_name="甲项目负责人",
-        role="user",
-    )
-    owner_b = User(
-        username="diff_owner_b",
-        employee_no="DIF002",
-        password_hash=hash_password("pass1234"),
-        display_name="乙项目负责人",
-        role="user",
-    )
-    db.add_all([owner_a, owner_b])
-    db.commit()
-
-    project_a = Project(project_name="项目 A", created_by=owner_a.id)
-    project_b = Project(project_name="项目 B 机密", created_by=owner_b.id)
-    db.add_all([project_a, project_b])
-    db.commit()
-
-    old_a = _task(db, project_a, 1)
-    current_a = _task(db, project_a, 2)
-    task_b = _task(
-        db,
-        project_b,
-        1,
-        companies=[
-            {
-                "company_id": "secret-company-b",
-                "company_name": "项目 B 机密企业",
-                "files": [],
-            }
-        ],
-    )
-
-    with pytest.raises(ValueError, match="对比目标分析任务不存在"):
-        results_service.task_diff(db, project_a, current_a.id, task_b.id)
-
-    with TestClient(app) as client:
-        owner_a_headers = _login(client, "DIF001", "pass1234")
-        admin_headers = _login(client)
-        url = (
-            f"/api/v1/projects/{project_a.id}/tasks/{current_a.id}/diff"
-            f"?against={task_b.id}"
-        )
-        for headers in (owner_a_headers, admin_headers):
-            response = client.get(url, headers=headers)
-            assert response.status_code == 404, response.text
-            assert "对比目标分析任务不存在" in response.json()["detail"]
-            assert "项目 B 机密" not in response.text
-            assert "secret-company-b" not in response.text
-
-        # 同项目内显式指定 previous_task_id 仍可正常对比
-        valid = client.get(
-            f"/api/v1/projects/{project_a.id}/tasks/{current_a.id}/diff"
-            f"?against={old_a.id}",
-            headers=owner_a_headers,
-        )
-        assert valid.status_code == 200, valid.text
-        assert valid.json()["previous"]["task_no"] == 1
-
-
-# ------------------------------------------------------------------ 3. 审计日志脱敏
+# ------------------------------------------------------------------ 2. 审计日志脱敏
 
 
 def test_rule_version_audit_and_logs_mask_secrets(db):
@@ -335,7 +263,7 @@ def test_logs_fallback_masks_legacy_plaintext_secrets(db):
     }
 
 
-# ------------------------------------------------------------------ 4. OCR/语义连接测试回退凭据
+# ------------------------------------------------------------------ 3. OCR/语义连接测试回退凭据
 
 
 def test_ocr_connection_test_falls_back_to_saved_credentials_for_mask(db, monkeypatch):
@@ -437,7 +365,7 @@ def test_semantic_connection_test_falls_back_to_saved_api_key_for_mask(db, monke
     assert request.get_header("Authorization") == f"Bearer {saved_key}"
 
 
-# ------------------------------------------------------------------ 5. 端点 URL 脱敏
+# ------------------------------------------------------------------ 4. 端点 URL 脱敏
 
 
 def test_storage_test_endpoint_masks_credentials_in_endpoint(monkeypatch):
@@ -487,7 +415,7 @@ def test_ocr_http_test_endpoint_masks_credentials_in_endpoint(db):
     assert "ocr-pass" not in response.text
 
 
-# ------------------------------------------------------------------ 6. 语义退回空实现不重复构造
+# ------------------------------------------------------------------ 5. 语义退回空实现不重复构造
 
 
 def test_prepare_semantic_engine_disables_engine_when_provider_falls_back(db, monkeypatch):

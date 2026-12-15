@@ -197,7 +197,7 @@ cd backend
 
 测试覆盖：端到端种子流程（解析 → 3 组比对 → 三级证据 → Excel 导出）、审核记录追加、20 家企业上限、文本规范化偏移映射；文本引擎的结构化分块、MinHash/LSH 召回、Jaccard/有效相似度、招标文件基准排除、局部对齐与块对结果入库；以及系统级模块——工作台防重复计数与待办、证据编号与详情、按线索审核、规则版本生命周期与阈值真正生效、操作日志、用户管理与管理员鉴权。
 
-新增覆盖（`pytest` 共 486 项）：迁移脚本与模型一致性（`test_migrations.py`）、报价导入与快照优先级（`test_price_quotes.py`）、尾数参数与大小写一致性（`test_price_rules.py`）、证据聚类边界（`test_clusters.py`）、单级审核与按线索审核（`test_review_workflow.py`）、证据编号与详情（`test_evidence_code.py`）、结构指纹与错字一致性（`test_structure.py`）、跨任务对比（`test_task_diff.py`）、QA 报告（`prd_kimi_test.md`）缺陷回归（`test_qa_1117_regressions.py`）：退出登录令牌吊销、重复分析只看最新任务、千分位/表格合计行报价识别（含「分项在合计之前」的布局）、合计候选矛盾时标记待确认、统一社会信用代码校验位、封面字段雷同降级、关键岗位范围参数生效、取整尾数不报异常、招标正文变化后旧任务标记基准过期、报价清单展示自动识别金额；第三轮 QA 回归（`test_qa_test3_regressions.py`）；项目权限（`test_project_access.py`）、价格矩阵（`test_price_matrix.py`）、单家价格文件（`test_company_price_file.py`）。
+新增覆盖（`pytest` 共 481 项）：迁移脚本与模型一致性（`test_migrations.py`）、报价导入与快照优先级（`test_price_quotes.py`）、尾数参数与大小写一致性（`test_price_rules.py`）、证据聚类边界（`test_clusters.py`）、单级审核与按线索审核（`test_review_workflow.py`）、证据编号与详情（`test_evidence_code.py`）、结构指纹与错字一致性（`test_structure.py`）、QA 报告（`prd_kimi_test.md`）缺陷回归（`test_qa_1117_regressions.py`）：退出登录令牌吊销、重复分析只看最新任务、千分位/表格合计行报价识别（含「分项在合计之前」的布局）、合计候选矛盾时标记待确认、统一社会信用代码校验位、封面字段雷同降级、关键岗位范围参数生效、取整尾数不报异常、招标正文变化后旧任务标记基准过期、报价清单展示自动识别金额；第三轮 QA 回归（`test_qa_test3_regressions.py`）；项目权限（`test_project_access.py`）、价格矩阵（`test_price_matrix.py`）、单家价格文件（`test_company_price_file.py`）。
 
 ---
 
@@ -268,7 +268,7 @@ GET  /api/v1/projects/{project_id}/events?ticket=<scoped_ticket>
 - **账号身份**：每个账号有用户名、工号、邮箱三项。**登录只认工号或邮箱**（邮箱不区分大小写）；用户名仅作展示，**允许重复**（同名同事）。工号与邮箱**至少填一项**、各自唯一且互不重复；用户管理页可以修改这三项，清空后仍需满足「至少一项」。
 - **角色只有两种**：管理员（可进入系统配置 / 审计日志 / 用户管理）与用户（只做业务）。原先「项目分析人员 / 风险审核人员」的区分已取消，审核权限不再由角色决定，而是按证据逐一审核。
 - **自助修改密码**：侧边栏账户区的盾牌按钮可改自己的密码（需原密码）。改密后令牌版本号递增，旧会话立即失效。仍使用部署初始口令的账号登录后会被强制引导改密。
-- **项目彻底删除**：删除项目默认是软删除（原始资料保留，便于恢复）；勾选「同时彻底删除全部资料」并输入项目名称确认后，磁盘文件、解析文本、分析任务、证据与审核记录、报价以及历史模板片段残留数据一并物理删除，审计日志保留删除动作本身。
+- **项目彻底删除**：删除项目统一为彻底删除。删除弹窗会明确提示「删除后将彻底清理该项目的全部文件、分析记录与证据，不可恢复」，并要求输入项目名称确认（支持「一键填入」）；确认后磁盘文件、解析文本、分析任务、证据与审核记录、报价以及历史模板片段残留数据一并物理删除，审计日志保留删除动作本身。
 
 ### 5.3.1 第三轮 QA（`prd_kimi_test3.md`）修复说明
 
@@ -297,6 +297,7 @@ PDF 康熙部首/兼容汉字折叠（人员、报价、事实、逐项单价均
 报价总览回答「每家报了多少」，价格比对回答「每一项谁和谁报得一样」。
 
 - **数据来源与优先级**：企业价格 Excel（`import`）> 手工录入（`manual`）> 正文自动识别（`auto`）。上传过价格 Excel 的企业，矩阵完全以文件为准。
+- **项目级价格异常线索**：页面显著位置展示不归属任何企业组合的项目级价格证据（报价高度集中、偏差过小、等差分布、特殊尾数/尾数集中、大小写金额不一致、自动识别金额待确认、分项合价与总价不一致），支持点击查看详情并直接单级审核；审核后自动刷新列表。
 - **总价一览**：按总价排序的条形图，标出总价来源（价格 Excel / 手工录入 / 自动识别）。
 - **逐项单价矩阵**：以企业为列、清单项为行。每个单元格按与同行价的关系着色：
 
@@ -326,7 +327,7 @@ PDF 康熙部首/兼容汉字折叠（人员、报价、事实、逐项单价均
 | 分析任务 | 项目内企业两两比对的进展状态：任务列表、维度实时进度、执行日志；文件解析完成后自动开始，无需人工勾选范围 |
 | 比对总览 | 全部企业组合的统计概览、围标团伙关系图谱与按风险排序的企业组合列表；`?tab=results` 路由键保持兼容 |
 | 比对分析 | **选取任意两家企业**查看三栏对比：左侧企业A原文、中间企业B原文、右侧证据列表与详情（含逐条审核与按线索审核） |
-| 价格比对 | **总价一览 + 逐项单价矩阵**：企业为列、清单项为行，单元格按「与其他企业相同 / 接近 / 偏离同项中位价 / 同行价 / 仅此一家」着色，悬浮显示同行价与原文位置 |
+| 价格比对 | **项目级价格异常线索 + 总价一览 + 逐项单价矩阵**：项目级价格证据可在本页查看详情并审核；企业为列、清单项为行，单元格按「与其他企业相同 / 接近 / 偏离同项中位价 / 同行价 / 仅此一家」着色，悬浮显示同行价与原文位置 |
 | 分析报告 | 导出整体统计报告（Excel，含文件取证与逐项单价表） |
 | 权限管理 | 查看当前成员与权限，按工号/邮箱分享项目、调整级别、移除成员；仅管理者可见 |
 
@@ -520,7 +521,7 @@ project_member              # 项目授权：user × project → viewer/reviewer
 分派列 `assignee_id/assigned_at` 已随审核页删除（迁移 `0009`）。
 `analysis_task.template_snapshot` 为经验模板库下线前保留的历史字段。
 `app_user` 的身份字段为 `username`（可重复，仅展示）/ `employee_no`（唯一，可空）/ `email`（唯一、小写，可空），登录只认后两项。
-`project` 记录 `created_by`（创建者即项目管理者），`project.deleted_at` 为软删除标记。
+`project` 记录 `created_by`（创建者即项目管理者）；`project.deleted_at` 仅为兼容历史软删除数据保留，当前删除项目统一执行彻底删除。
 表结构由 Alembic 管理（`backend/alembic/`），当前版本链为
 `0001_baseline` → `0002_features` → `0003_token_revocation` → `0004_credit_code_type` →
 `0005_price_item` → `0006_user_identity` → `0007_project_member` → `0008_drop_second_review` →
@@ -541,15 +542,14 @@ project_member              # 项目授权：user × project → viewer/reviewer
 | 价格矩阵 | `GET /projects/{id}/price-matrix`（总价一览 + 逐项单价矩阵，无分析任务时只用价格 Excel） |
 | 价格文件 | `POST /companies/{id}/price-file?dry_run=`（单家企业价格 Excel：总价 + 清单分项） |
 | 系统 | `GET /system/rules`、`POST /system/rules/versions`、`POST /system/rules/versions/{id}/activate`、`POST /system/ocr/test`（校验百度 OCR 凭据）、`GET /system/metrics`（运行指标，管理员）、`GET /system/logs`、`GET /system/log-options`、`GET/POST /system/users`、`PATCH /system/users/{id}`、`POST /system/users/{id}/password` |
-| 项目 | `GET/POST /projects`、`GET/PATCH/DELETE /projects/{id}`（`?purge=true` 物理删除）、`GET /projects/{id}/dashboard` |
+| 项目 | `GET/POST /projects`、`GET/PATCH/DELETE /projects/{id}`（始终彻底删除，`?purge=` 参数仅作兼容保留） |
 | 项目权限 | `GET /projects/{id}/permissions`、`POST /projects/{id}/permissions`（按工号/邮箱分享）、`PATCH /projects/{id}/permissions/{member_id}`、`DELETE /projects/{id}/permissions/{member_id}` |
 | 企业 | `GET/POST /projects/{id}/companies`、`GET/PATCH/DELETE /companies/{id}`、`POST /companies/{id}/confirm`、`PUT /companies/{id}/file-order`、`GET /companies/{id}/logical-document` |
 | 文件 | `POST /projects/{id}/tender-files`、`POST /companies/{id}/files`、`GET /projects/{id}/files`、`GET/DELETE /files/{id}`、`POST /files/{id}/replace`、`POST /files/{id}/parse`、`POST /projects/{id}/parse`、`GET /projects/{id}/parse-center`、`GET /files/{id}/pages`、`GET /files/{id}/pages/{page}?block_offset=&block_limit=`（文本块分页）、`POST /files/{id}/ticket`、`GET /files/{id}/original`、`GET /files/{id}/content`、`GET /files/{id}/download` |
 | 实时 | `POST /projects/{id}/events/ticket`、`GET /projects/{id}/events?ticket=`（SSE，见 §4） |
-| 分析 | `GET /projects/{id}/analysis/prepare`、`POST /projects/{id}/analysis/tasks`、`GET /projects/{id}/tasks`、`GET /tasks/{id}`、`POST /tasks/{id}/cancel`、`POST /projects/{id}/analysis-tasks/{task_id}/cancel`（推荐）、`POST /tasks/{id}/pairs/{pairId}/retry` |
+| 分析 | `GET /projects/{id}/analysis/prepare`、`POST /projects/{id}/analysis/tasks`、`GET /projects/{id}/tasks`、`GET /tasks/{id}`、`POST /projects/{id}/analysis-tasks/{task_id}/cancel`、`POST /tasks/{id}/pairs/{pairId}/retry` |
 | 结果 | `GET /projects/{id}/results/overview`、`GET /pairs/{id}`、`GET /pairs/{id}/evidences`（证据 + 默认上下文，分页）、`GET /evidences/{id}`、`GET /evidences/{id}/context`（按需扩展上下文） |
 | 审核 | `POST /evidences/{id}/review`、`GET /evidences/{id}`（`include_code=true` 附带证据编号） |
-| 对比 | `GET /projects/{id}/tasks/{task_id}/diff?against=` |
 | 报告 | `GET /projects/{id}/reports/excel`、`GET /pairs/{id}/reports/excel`（单组合证据导出） |
 
 原文预览、下载与 SSE 这三个浏览器无法设置请求头的入口，使用**限定到单个文件 / 单个项目、默认 5 分钟有效**的短期票据（`POST /files/{id}/ticket`、`POST /projects/{id}/events/ticket`，参数名 `ticket`）；其他接口只接受 `Authorization: Bearer`。长期登录 JWT 不出现在 URL 中。
@@ -589,7 +589,7 @@ project_member              # 项目授权：user × project → viewer/reviewer
 
 价格证据通过 `evidence_participant` 记录全部参与企业，企业组合页面只展示与该组合相关的结果，不把项目级异常拆成单家企业结论。
 
-「价格比对」页的逐项单价矩阵由 `services/price_matrix_service.py` 生成：分项来源优先级为价格 Excel（`price_item`）> 正文自动识别，单元格状态 `identical / near / outlier / peer / single` 与证据识别同源，因此矩阵里的「一致」与证据里的「雷同」不会出现两套结论。
+「价格比对」页的逐项单价矩阵由 `services/price_matrix_service.py` 生成：分项来源优先级为价格 Excel（`price_item`）> 正文自动识别，单元格状态 `identical / near / outlier / peer / single` 与证据识别同源，因此矩阵里的「一致」与证据里的「雷同」不会出现两套结论。项目级价格证据（无企业组合归属）由 `results/overview` 的 `project_level_evidences` 提供，在同一页面显著位置展示并可审核。
 
 ### 9.4 入口归一与噪声抑制
 
@@ -678,18 +678,7 @@ rsid 均在解析时一次性抽取（`services/document_metadata.py`、`service
   - 短命中（<40 字）本就不成立文本证据，这正是该维度要覆盖的盲区。
   - 同一错误写法在本批次 ≥3 家企业出现时视为行业通病，只记录不抬风险。
 
-### 9.10 跨任务结果对比
-
-`GET /projects/{id}/tasks/{task_id}/diff` 比较同一项目的两个任务，输出四块：
-
-- **输入变化**：文件版本/哈希、规则版本差异；
-- **证据变化**：按稳定内容键（企业组合 + 块对 / 姓名 / 文件哈希 / 错字词）匹配，得到新增 / 减少 / 风险等级变化；
-- **风险变化**：逐组合的综合风险迁移；
-- **上次已排除、本次重新出现**：审计最关心的一类（文件替换后文本块重切会让行 id 变化，因此用摘要前缀匹配兜底）。
-
-只比较风险等级，不把「新任务里证据一律回到待审核」当成变化，否则每次对比都会刷屏。
-
-### 9.11 存储
+### 9.10 存储
 
 `storage/base.py` 定义存储接口，当前为本地卷 `/data/storage`。替换 MinIO 时实现同一接口即可，业务层只使用 `storage_key`。
 

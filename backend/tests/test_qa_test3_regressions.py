@@ -313,7 +313,7 @@ def test_purge_project_removes_data_but_keeps_audit_log(db):
 
     with _client() as client:
         headers = _login(client)
-        response = client.delete(f"/api/v1/projects/{project_id}?purge=true", headers=headers)
+        response = client.delete(f"/api/v1/projects/{project_id}", headers=headers)
         assert response.status_code == 200
         body = response.json()
         assert body["purged"] is True and body["companies"] == 1

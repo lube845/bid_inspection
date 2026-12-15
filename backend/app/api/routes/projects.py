@@ -12,7 +12,6 @@ from app.models import (
     ProjectMember,
     User,
 )
-from app.models.base import utcnow
 from app.models.enums import (
     PROJECT_STATUS_LABELS,
     FileKind,
@@ -216,34 +215,22 @@ def update_project(
 @router.delete("/{project_id}")
 def delete_project(
     project_id: str,
-    purge: bool = Query(default=False, description="彻底删除：连同文件、证据与任务记录一并物理清除"),
+    purge: bool = Query(default=True, description="兼容旧客户端；删除项目始终执行彻底删除"),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """删除项目。
+    """彻底删除项目（不可恢复）。
 
-    默认是软删除：项目从列表与统计中消失，但原始文件与历史分析仍保留在库里，
-    便于误删恢复与事后追溯。
+    统一执行物理删除：磁盘文件、页面与文本块、证据与审核记录、分析任务、
+    企业、报价以及历史模板片段残留数据一起清除，并写入 ``project.purge``
+    审计日志，用于回答「谁在什么时候彻底删除了哪个项目」。
 
-    ``purge=true`` 时执行物理删除：磁盘文件、页面与文本块、证据与审核记录、
-    分析任务、企业、报价以及历史模板片段残留数据一起清除，**不可恢复**。审计日志保留
-    删除动作本身，用于回答「谁在什么时候彻底删除了哪个项目」。
+    ``purge`` 查询参数仅为兼容旧客户端保留，传与不传都执行彻底删除。
     """
+    del purge
     project = get_project_for(db, project_id, user, access_service.MANAGE)
     if _has_running_task(db, project.id):
         raise HTTPException(400, "项目有分析任务正在执行，不能删除")
-    if not purge:
-        project.deleted_at = utcnow()
-        audit.log_audit(
-            db,
-            "project.delete",
-            "project",
-            project.id,
-            user,
-            {"name": project.project_name, "mode": "soft"},
-        )
-        db.commit()
-        return {"message": "项目已删除（原始资料仍保留在数据库中）", "purged": False}
 
     stats = project_service.purge_project(db, project)
     audit.log_audit(
@@ -263,21 +250,6 @@ def delete_project(
         ),
         "purged": True,
         **stats,
-    }
-
-
-@router.get("/{project_id}/dashboard")
-def project_dashboard(
-    project_id: str,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-) -> dict:
-    project = get_project_for(db, project_id, user)
-    stats = project_service.project_stats(db, project)
-    return {
-        "project": _project_payload(project),
-        "stats": stats,
-        "recent_tasks": results_service.task_history(db, project.id)[:5],
     }
 
 

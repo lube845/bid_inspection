@@ -94,7 +94,7 @@ def test_overview_and_review_flow(db):
     overview = results_service.overview(db, project)
     assert overview["stats"]["pair_count"] == 3
     assert overview["stats"]["text_evidence_count"] >= 1
-    assert len(overview["matrix"]) == 3
+    assert len(overview["pairs"]) == 3
 
     evidence = db.scalars(select(ComparisonEvidence)).first()
     reviewer = User(

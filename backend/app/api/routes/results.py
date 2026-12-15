@@ -7,8 +7,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_export_user, get_project
-from app.core.config import settings
-from app.core.security import create_scoped_ticket
 from app.db.session import get_db
 from app.models import AnalysisTask, ComparisonEvidence, ComparisonPair, Project, User
 from app.schemas.analysis import (
@@ -87,21 +85,6 @@ def results_overview(
 ) -> dict:
     project = get_project(db, project_id, user)
     return results_service.overview(db, project, task_id)
-
-
-@router.get("/projects/{project_id}/tasks/{task_id}/diff")
-def task_diff(
-    project_id: str,
-    task_id: str,
-    against: str | None = Query(default=None, description="对比的上一次任务 id，缺省取上一任务"),
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-) -> dict:
-    project = get_project(db, project_id, user)
-    try:
-        return results_service.task_diff(db, project, task_id, against)
-    except ValueError as exc:
-        raise HTTPException(404, str(exc)) from exc
 
 
 @router.get("/pairs/{pair_id}")
@@ -314,23 +297,6 @@ def project_risk_graph(
     """企业关系图谱：节点、异常连线与疑似团伙分组。"""
     project = get_project(db, project_id, user)
     return risk_graph.build(db, project, task_id)
-
-
-@router.post("/projects/{project_id}/export-docx/ticket")
-def export_docx_ticket(
-    project_id: str,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-) -> dict:
-    """签发限定到该项目的报告导出票据，供浏览器原生下载使用。"""
-    get_project(db, project_id, user)
-    ttl = settings.scoped_ticket_expire_seconds
-    return {
-        "ticket": create_scoped_ticket(
-            user.id, "export", project_id, ttl, token_version=user.token_version or 0
-        ),
-        "expires_in": ttl,
-    }
 
 
 @router.get("/projects/{project_id}/export-docx")

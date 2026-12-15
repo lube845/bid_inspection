@@ -332,18 +332,6 @@ def collect_todos(db: Session, project: Project, ctx: dict | None = None) -> lis
             created_at=ctx.get("pending_review_at"),
         )
 
-    reappeared = ctx.get("reappeared_evidence_count") or 0
-    if reappeared:
-        item(
-            "evidence_reappeared",
-            "结论需复核",
-            f"上次已排除的 {reappeared} 条证据在最近一次分析中重新出现",
-            "文件或规则变更后结论发生了变化，请复核",
-            "high",
-            f"#/projects/{project.id}?tab=results",
-            created_at=(last_task.finished_at or last_task.created_at) if last_task else None,
-        )
-
     finished = last_task is not None and last_task.status in FINISHED_TASK_STATUSES
     if finished and not ctx["exported"]:
         item(
@@ -395,17 +383,6 @@ def _todo_context(db: Session, project: Project) -> dict:
             .where(AuditLog.action == "report.export", AuditLog.entity_id == project.id)
         )
     )
-    reappeared = 0
-    if last_task is not None and last_task.status in FINISHED_TASK_STATUSES:
-        # 只在有历史任务时计算；task_diff 只读，失败不影响待办生成
-        from app.services import results_service
-
-        try:
-            diff = results_service.task_diff(db, project, last_task.id)
-            reappeared = len(diff["evidences"]["reappeared"])
-        except Exception:
-            reappeared = 0
-
     return {
         "failed_files": [
             f for f in bid_files if f.parse_status == FileParseStatus.FAILED.value
@@ -426,7 +403,6 @@ def _todo_context(db: Session, project: Project) -> dict:
         "last_task": last_task,
         "pending_review_count": pending_review,
         "pending_review_at": pending_review_at,
-        "reappeared_evidence_count": reappeared,
         "exported": exported,
     }
 
@@ -562,8 +538,8 @@ def company_summary(company: Company, files: list[OriginalFile]) -> dict:
 def purge_project(db: Session, project: Project) -> dict:
     """物理删除项目及其全部关联数据（不可恢复）。
 
-    「删除项目」默认是软删除（``deleted_at``），原始资料与历史证据仍留在库里——
-    这对客户注销、测试数据清理、合规删除是不够的（QA 首轮第 8 条）。
+    「删除项目」统一走彻底删除（``deleted_at`` 仅用于兼容历史软删除数据，
+    不再产生新的软删除记录）。
 
     删除顺序按外键依赖从叶子到根，**显式**覆盖模型与迁移里的全部外键
     （PostgreSQL 会严格校验，不能指望 SQLite 默认的宽松行为）：

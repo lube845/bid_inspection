@@ -4,7 +4,6 @@ from app.services import (
     excel_export,
     results_service,
     review_service,
-    task_diff_service,
 )
 
 
@@ -19,20 +18,12 @@ def test_results_service_reexports_split_entrypoints():
     assert results_service.apply_review is review_service.apply_review
     assert results_service.review_cluster is review_service.review_cluster
 
-    assert results_service.task_diff is task_diff_service.task_diff
-    assert results_service._evidence_identity is task_diff_service._evidence_identity
-    assert (
-        results_service._evidence_identity_label
-        is task_diff_service._evidence_identity_label
-    )
-
 
 def test_split_modules_expose_callable_public_entrypoints():
     for function in (
         excel_export.export_excel,
         review_service.apply_review,
         review_service.review_cluster,
-        task_diff_service.task_diff,
     ):
         assert callable(function)
 
