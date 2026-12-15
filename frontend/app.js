@@ -1218,7 +1218,8 @@ function openUploadModal({ title, hint = "", endpoint, onDone }) {
     const hintEl = $("#upload-limit-hint", modal.root);
     if (hintEl) {
       hintEl.textContent = `支持 PDF / DOCX / TXT / MD / WPS，以及 ZIP / 7Z 压缩包（服务端自动安全展开）；`
-        + `单个文档不超过 ${num(config.max_file_mb, 500)}MB，压缩包不超过 ${num(config.max_archive_mb, 500)}MB`;
+        + `单个文档不超过 ${num(config.max_file_mb, 500)}MB，压缩包不超过 ${num(config.max_archive_mb, 500)}MB，`
+        + `单目标最多 ${num(config.max_documents_per_target, 30)} 份文档`;
     }
   });
 
@@ -1364,7 +1365,7 @@ async function renderFiles(container, project) {
         </div>
       </div>
       <div style="margin-top:12px">${companyRows || `<div class="empty">暂无投标企业</div>`}</div>
-      ${companyData.total >= companyData.limit ? `<div class="warn-box" style="margin-top:8px">已达 20 家企业上限</div>` : ""}
+      ${companyData.total >= companyData.limit ? `<div class="warn-box" style="margin-top:8px">已达 ${num(companyData.limit)} 家企业上限</div>` : ""}
     </div>
     <div id="company-detail">${detail ? companyDetailHtml(detail, project) : ""}</div>`;
 

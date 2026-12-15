@@ -20,6 +20,7 @@
     max_archive_mb: 500,
     max_batch_mb: 500,
     max_archive_entries: 500,
+    max_documents_per_target: 30,
     allowed_extensions: ["pdf", "docx", "xlsx", "txt", "md", "wps"],
     archive_extensions: ["zip", "7z"],
   };
