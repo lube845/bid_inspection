@@ -328,3 +328,141 @@ def test_imported_price_items_take_priority_over_text(db):
     target = next(cell for cell in soil["cells"] if cell["company_id"] == company.id)
     assert target["amount"] == 88.8
     assert target["source"]["source_kind"] == "import"
+
+
+# ---------------------------------------------------------------- 控制价 / 汇总 / 尾数分布
+
+
+def _set_snapshot_amounts(db, project, amounts, thresholds=None):
+    """给测试项目的最新分析任务写入总价快照（key 为企业名称）。"""
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    task = db.scalars(
+        select(AnalysisTask)
+        .where(AnalysisTask.project_id == project.id)
+        .order_by(AnalysisTask.task_no.desc())
+    ).first()
+    company_ids = {
+        company.company_name: company.id
+        for company in db.scalars(select(Company).where(Company.project_id == project.id))
+    }
+    config = dict(task.analysis_config or {})
+    config["price_snapshot"] = {
+        "entries": {
+            company_ids[name]: {
+                "amount": amount,
+                "source_kind": "auto",
+                "needs_confirmation": False,
+            }
+            for name, amount in amounts.items()
+        }
+    }
+    if thresholds is not None:
+        config["thresholds"] = thresholds
+    task.analysis_config = config
+    if project.control_price is None:
+        project.control_price = Decimal("605000.00")
+    db.commit()
+    return task
+
+
+def test_price_matrix_summary_control_price_and_close_band(db):
+    from statistics import pstdev
+
+    project = _project_with_tables(db, [TABLE_A, TABLE_B, TABLE_C])
+    _set_snapshot_amounts(
+        db,
+        project,
+        {"甲公司": 600000.0, "乙公司": 600000.0, "丙公司": 610000.0},
+    )
+
+    data = build_price_matrix(db, project)
+    assert data["control_price"] == 605000.0
+    summary = data["summary"]
+    assert summary["total_companies"] == 3
+    assert summary["quoted_count"] == 3
+    assert summary["min_amount"] == 600000.0
+    assert summary["max_amount"] == 610000.0
+    expected_mean = (600000.0 + 600000.0 + 610000.0) / 3
+    assert summary["mean_amount"] == pytest.approx(expected_mean)
+    assert summary["median_amount"] == 600000.0
+    expected_cv = round(pstdev([600000.0, 600000.0, 610000.0]) / expected_mean, 6)
+    assert summary["cv"] == pytest.approx(expected_cv)
+    assert summary["close_band_low"] == pytest.approx(expected_mean * 0.99)
+    assert summary["close_band_high"] == pytest.approx(expected_mean * 1.01)
+    assert summary["over_control_count"] == 1
+    assert summary["total_items"] == 3
+    assert summary["identical_item_count"] >= 1
+    # 旧字段保持兼容
+    assert summary["row_count"] == 3
+
+    assert data["totals"] == data["companies"]
+    by_name = {item["name"]: item for item in data["companies"]}
+    over = by_name["丙公司"]
+    assert over["over_control"] is True
+    assert over["vs_control_diff"] == 5000.0
+    assert over["vs_control_rate"] == pytest.approx(round(5000.0 / 605000.0, 6))
+    assert over["in_close_band"] is False
+
+    under = by_name["甲公司"]
+    assert under["over_control"] is False
+    assert under["vs_control_diff"] == -5000.0
+    assert under["vs_control_rate"] == pytest.approx(round(-5000.0 / 605000.0, 6))
+    assert under["in_close_band"] is True
+
+
+def test_price_matrix_tail_distribution_uses_active_rules_and_common_exclusion(db):
+    from app.services.price_matrix_service import _build_tail_distribution
+
+    project = _project_with_tables(db, [TABLE_A, TABLE_B, TABLE_C])
+    extra = Company(project_id=project.id, company_name="丁公司", sort_order=3)
+    db.add(extra)
+    db.commit()
+    _set_snapshot_amounts(
+        db,
+        project,
+        {
+            "甲公司": 600123.0,
+            "乙公司": 601123.0,
+            "丙公司": 602500.0,
+            "丁公司": 603888.0,
+        },
+        thresholds={"tail_concentration_min_count": 2},
+    )
+
+    data = build_price_matrix(db, project)
+    tails3 = {item["tail"]: item for item in data["tail_distribution"]["tail3"]}
+    assert list(data["tail_distribution"]["tail3"])[0]["tail"] == "123"
+    assert tails3["123"]["count"] == 2
+    assert tails3["123"]["ratio"] == pytest.approx(0.5)
+    assert set(tails3["123"]["companies"]) == {"甲公司", "乙公司"}
+    assert tails3["123"]["is_concentrated"] is True
+    assert tails3["500"]["is_common"] is True
+    assert tails3["888"]["is_special"] is True
+
+    tails2 = {item["tail"]: item for item in data["tail_distribution"]["tail2"]}
+    assert tails2["23"]["count"] == 2
+    assert tails2["23"]["is_concentrated"] is True
+    assert tails2["00"]["is_common"] is True
+    assert tails2["88"]["is_special"] is True
+
+    # 常见取整尾数即使达到集中家数，也不能被标记为集中
+    synthetic = _build_tail_distribution(
+        [
+            {"name": "甲", "total_amount": 600500.0},
+            {"name": "乙", "total_amount": 601500.0},
+            {"name": "丙", "total_amount": 602123.0},
+            {"name": "丁", "total_amount": 603123.0},
+        ],
+        {
+            "special_tail": ["888", "999", "998"],
+            "common_tail_values": ["000", "500"],
+            "tail_concentration_min_count": 2,
+        },
+    )
+    flags = {item["tail"]: item for item in synthetic["tail3"]}
+    assert flags["500"]["is_common"] is True
+    assert flags["500"]["is_concentrated"] is False
+    assert flags["123"]["is_concentrated"] is True

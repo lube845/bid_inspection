@@ -92,6 +92,26 @@ def _forensics_detail(evidence: ComparisonEvidence, data: dict) -> str:
     return "；".join(f"{labels.get(key, key)}={value}" for key, value in shared.items())
 
 
+
+def _control_price_note(amount, control_price) -> str:
+    """价格异常分析表备注：体现控制价与超/未超控制价状态。"""
+    if control_price is None or amount in (None, ""):
+        return ""
+    try:
+        numeric = float(amount)
+    except (TypeError, ValueError):
+        return ""
+    diff = numeric - control_price
+    rate = (diff / control_price) if control_price > 0 else None
+    if diff > 0.005:
+        suffix = f"，上浮 {rate * 100:.2f}%" if rate is not None else ""
+        return f"控制价 {control_price:,.2f} 元，超控制价 {diff:,.2f} 元{suffix}"
+    if diff < -0.005:
+        suffix = f"，下浮 {abs(rate) * 100:.2f}%" if rate is not None else ""
+        return f"控制价 {control_price:,.2f} 元，未超控制价（低于 {abs(diff):,.2f} 元）{suffix}"
+    return f"控制价 {control_price:,.2f} 元，等于控制价"
+
+
 def export_excel(
     db: Session,
     project: Project,
@@ -346,9 +366,14 @@ def export_excel(
             for cell in row:
                 cell.alignment = wrap
 
+    control_price = (
+        float(project.control_price) if project.control_price is not None else None
+    )
+
     # 1. 投标人比对概览
     ws = wb.active
     ws.title = "投标人比对概览"
+    overview_ws = ws
     overview_rows = []
     for index, pair in enumerate(pairs, start=1):
         # 与概览接口同口径：项目级价格规则 + 组合级逐项单价雷同
@@ -423,6 +448,16 @@ def export_excel(
         hint = ws.cell(row=len(pairs) + 3, column=1)
         hint.value = "提示：点击「企业A / 企业B」可跳转到该组合的文本比对明细表"
         hint.font = Font(color="666666", size=10)
+    control_row = (len(pairs) + 5) if pairs else 3
+    control_label = overview_ws.cell(row=control_row, column=1, value="招标控制价（元）")
+    control_label.font = Font(bold=True)
+    control_value = overview_ws.cell(
+        row=control_row,
+        column=2,
+        value=control_price if control_price is not None else "未设置",
+    )
+    if control_price is not None:
+        control_value.number_format = "#,##0.00"
 
     # 2. 文本雷同汇总表
     ws = wb.create_sheet("文本雷同汇总表")
@@ -602,6 +637,34 @@ def export_excel(
         quote_rows,
         [8, 28, 18, 30, 12, 28, 44, 12, 30],
     )
+    if control_price is not None and quote_rows:
+        status_row = control_row + 2
+        for column, title in enumerate(
+            ["投标人名称", "投标总报价（元）", "控制价差额（元）", "是否超控制价"],
+            start=1,
+        ):
+            cell = overview_ws.cell(row=status_row, column=column, value=title)
+            cell.font = Font(bold=True)
+        for index, row in enumerate(quote_rows, start=1):
+            amount = row[2]
+            if amount in (None, ""):
+                continue
+            numeric = float(amount)
+            diff = numeric - control_price
+            cells = [
+                ("control_company", row[1]),
+                ("control_amount", numeric),
+                ("control_diff", diff),
+                ("control_over", "是" if diff > 0.005 else "否"),
+            ]
+            for column, (_, value) in enumerate(cells, start=1):
+                target = overview_ws.cell(row=status_row + index, column=column, value=value)
+                if column == 2:
+                    target.number_format = "#,##0.00"
+                if column == 3:
+                    target.number_format = "#,##0.00;[Red]-#,##0.00"
+                if column == 4 and value == "是":
+                    target.font = Font(color="C00000", bold=True)
 
     # 4. 价格异常分析表
     ws = wb.create_sheet("价格异常分析表")
@@ -680,6 +743,9 @@ def export_excel(
             if item_sum is not None:
                 detail = f"分项汇总 {float(item_sum):,.2f} 元"
                 note = f"{detail}；{note}" if note else detail
+            control_note = _control_price_note(declared, control_price)
+            if control_note:
+                note = f"{note}；{control_note}" if note else control_note
             try:
                 tail = str(int(float(declared or 0)))[-3:].zfill(3)
             except (TypeError, ValueError):
@@ -726,7 +792,14 @@ def export_excel(
                     source_location(source)
                     if source.get("file_name")
                     else ("人工录入" if quote.get("origin") in {"manual", "import"} else "未记录"),
-                    data.get("note", ""),
+                    "；".join(
+                        part
+                        for part in (
+                            data.get("note", ""),
+                            _control_price_note(quote.get("amount"), control_price),
+                        )
+                        if part
+                    ),
                     REVIEW_LABELS.get(evidence.review_status, evidence.review_status),
                     reviewer_summary(evidence),
                     reviewed_at(evidence),

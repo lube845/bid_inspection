@@ -67,6 +67,9 @@ def _project_payload(project: Project, stats: dict | None = None) -> dict:
         "project_name": project.project_name,
         "project_code": project.project_code,
         "description": project.description,
+        "control_price": (
+            float(project.control_price) if project.control_price is not None else None
+        ),
         "status": project.status,
         "status_label": PROJECT_STATUS_LABELS.get(project.status, project.status),
         "created_by": project.created_by,
@@ -167,6 +170,7 @@ def create_project(
         project_name=payload.project_name.strip(),
         project_code=payload.project_code,
         description=payload.description,
+        control_price=payload.control_price,
         status=ProjectStatus.PENDING.value,
         created_by=user.id,
     )

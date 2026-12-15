@@ -783,6 +783,7 @@ async function openCreateProject() {
     body: `<form id="project-form">
       <div class="form-row"><label for="project-name">项目名称 *</label><input id="project-name" name="project_name" required maxlength="255" /></div>
       <div class="form-row"><label for="project-code">项目编号</label><input id="project-code" name="project_code" maxlength="128" /></div>
+      <div class="form-row"><label for="project-control-price">招标控制价（元）</label><input id="project-control-price" name="control_price" type="number" min="0" step="0.01" placeholder="可选，用于判断是否超控制价" /></div>
       <div class="form-row"><label for="project-desc">项目说明</label><textarea id="project-desc" name="description"></textarea></div>
     </form>`,
     footer: `<button class="btn" data-close>取消</button><button class="btn primary" id="project-submit">创建并进入</button>`,
@@ -799,6 +800,14 @@ async function openCreateProject() {
     const data = Object.fromEntries(new FormData(form).entries());
     if (!data.project_code) delete data.project_code;
     if (!data.description) delete data.description;
+    if (data.control_price === "") delete data.control_price;
+    else {
+      data.control_price = Number(data.control_price);
+      if (!Number.isFinite(data.control_price) || data.control_price < 0) {
+        toast("招标控制价需为不小于 0 的数字", "error");
+        return;
+      }
+    }
     try {
       const project = await api("/projects", { method: "POST", body: data });
       modal.close();
@@ -1031,6 +1040,7 @@ async function openEditProject(project) {
     body: `<form id="edit-project-form">
       <div class="form-row"><label for="edit-name">项目名称 *</label><input id="edit-name" name="project_name" required maxlength="255" value="${esc(project.project_name)}" /></div>
       <div class="form-row"><label for="edit-code">项目编号</label><input id="edit-code" name="project_code" maxlength="128" value="${esc(project.project_code || "")}" /></div>
+      <div class="form-row"><label for="edit-control-price">招标控制价（元）</label><input id="edit-control-price" name="control_price" type="number" min="0" step="0.01" placeholder="留空表示不设置控制价" value="${project.control_price == null ? "" : esc(project.control_price)}" /></div>
       <div class="form-row"><label for="edit-desc">项目说明</label><textarea id="edit-desc" name="description">${esc(project.description || "")}</textarea></div>
     </form>`,
     footer: `<button class="btn" data-close>取消</button><button class="btn primary" id="edit-submit">保存</button>`,
@@ -1047,6 +1057,11 @@ async function openEditProject(project) {
     const data = Object.fromEntries(new FormData(form).entries());
     data.project_code = data.project_code || null;
     data.description = data.description || null;
+    data.control_price = data.control_price === "" ? null : Number(data.control_price);
+    if (data.control_price != null && (!Number.isFinite(data.control_price) || data.control_price < 0)) {
+      toast("招标控制价需为不小于 0 的数字", "error");
+      return;
+    }
     try {
       await api(`/projects/${project.id}`, { method: "PATCH", body: data });
       modal.close(); toast("项目已更新", "success"); renderProject(project.id, "overview");
@@ -2466,6 +2481,37 @@ async function openProjectPriceEvidenceModal(evidenceId, project, container) {
   }
 }
 
+function openControlPriceModal(project, current, onSaved) {
+  const modal = openModal({
+    title: current == null ? "设置招标控制价" : "修改招标控制价",
+    body: `<form id="control-price-form">
+      <div class="form-row"><label for="control-price-value">招标控制价（元）</label>
+        <input id="control-price-value" name="control_price" type="number" min="0" step="0.01" placeholder="留空表示清除控制价" value="${current == null ? "" : esc(current)}" /></div>
+      <div class="small muted">设置后，总价超过控制价的企业会标红并显示「超控制价」；留空保存可清除控制价。</div>
+    </form>`,
+    footer: `<button class="btn" data-close>取消</button><button class="btn primary" id="control-price-submit">保存</button>`,
+  });
+  const submit = $("#control-price-submit", modal.root);
+  submit.addEventListener("click", () => withBusy(submit, async () => {
+    const raw = $("#control-price-value", modal.root).value.trim();
+    let value = null;
+    if (raw !== "") {
+      value = Number(raw);
+      if (!Number.isFinite(value) || value < 0) {
+        toast("招标控制价需为不小于 0 的数字", "error");
+        return;
+      }
+    }
+    try {
+      await api(`/projects/${project.id}`, { method: "PATCH", body: { control_price: value } });
+      project.control_price = value;
+      modal.close();
+      toast(value == null ? "已清除招标控制价" : "招标控制价已保存", "success");
+      onSaved?.();
+    } catch (error) { toast(error.message, "error"); }
+  }, "保存中…"));
+}
+
 async function renderPriceMatrix(container, project) {
   const money = priceText;
   container.innerHTML = skeletonBlock(5);
@@ -2482,7 +2528,9 @@ async function renderPriceMatrix(container, project) {
   }
   const summary = data.summary || {};
   const companies = data.companies || [];
+  const totals = data.totals || companies;
   const rows = data.rows || [];
+  const controlPrice = data.control_price == null ? null : Number(data.control_price);
   const canManage = canEditProject();
   const projectPriceEvidences = (overview?.project_level_evidences || [])
     .filter((item) => item.evidence_type === "price");
@@ -2500,47 +2548,164 @@ async function renderPriceMatrix(container, project) {
     ? `<button type="button" class="btn small primary" id="import-quotes"${extra}>${icon("upload")}批量导入报价</button>`
     : "";
 
-  if (!rows.length) {
-    container.innerHTML = `${evidenceCard}
-      <div class="card">
-        <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-          <h2 style="margin-top:0">价格比对</h2>
-          ${importButton()}
-        </div>
-        <div class="empty">${esc(data.reason || "暂无可比较的逐项单价。")}</div>
-        <div class="row" style="justify-content:center;gap:8px;margin-top:8px">
-          <a class="btn small" href="#/projects/${project.id}?tab=task">查看分析任务</a>
-          <a class="btn small" href="#/projects/${project.id}?tab=files">去文件管理上传价格 Excel</a>
-        </div>
-      </div>`;
-    $("#import-quotes", container)?.addEventListener("click", openImport);
-    bindEvidenceCard();
-    return;
-  }
+  /* ---------- 顶部 KPI ---------- */
+  const quotedCount = summary.quoted_count == null
+    ? totals.filter((company) => company.total_amount != null).length
+    : Number(summary.quoted_count);
+  const totalCompanies = summary.total_companies == null
+    ? totals.length
+    : Number(summary.total_companies);
+  const meanAmount = summary.mean_amount == null ? null : Number(summary.mean_amount);
+  const medianAmount = summary.median_amount == null ? null : Number(summary.median_amount);
+  const minAmount = summary.min_amount == null ? null : Number(summary.min_amount);
+  const maxAmount = summary.max_amount == null ? null : Number(summary.max_amount);
+  const closeLow = summary.close_band_low == null ? null : Number(summary.close_band_low);
+  const closeHigh = summary.close_band_high == null ? null : Number(summary.close_band_high);
+  const cvValue = summary.cv == null ? null : Number(summary.cv);
+  const cvThreshold = summary.cv_threshold == null ? 0.05 : Number(summary.cv_threshold);
+  const cvIsLow = cvValue != null && cvValue <= cvThreshold;
+  const overCount = Number(summary.over_control_count || 0);
+  const moneyValue = (value) => value == null ? `<span class="muted">—</span>` : `${money(value)} <small>元</small>`;
+  const kpiCard = (label, value, sub = "", iconName = "activity", cls = "") => `<div class="stat price-kpi ${cls}">
+    <div class="stat-head"><span class="stat-icon">${icon(iconName)}</span><span class="label">${esc(label)}</span></div>
+    <div class="value">${value}</div>
+    ${sub ? `<div class="stat-sub">${sub}</div>` : ""}
+  </div>`;
+  const meanMedianValue = meanAmount == null && medianAmount == null
+    ? `<span class="muted">—</span>`
+    : `${meanAmount == null ? "—" : money(meanAmount)}<small> / ${medianAmount == null ? "—" : money(medianAmount)}</small>`;
+  const controlSub = controlPrice == null
+    ? "尚未设置控制价"
+    : overCount
+      ? `<span class="pill bad">超控制价 ${overCount} 家</span>`
+      : quotedCount
+        ? `<span class="pill ok">无企业超控制价</span>`
+        : "暂无有效报价";
+  const kpiHtml = `<div class="price-kpi-grid">
+    ${kpiCard("有效报价", `${num(quotedCount)}<small> / ${num(totalCompanies)} 家</small>`, `共 ${num(totalCompanies)} 家企业`, "users")}
+    ${kpiCard("最低报价", moneyValue(minAmount), minAmount == null ? "暂无有效报价" : "有效报价中的最小值", "arrow-down")}
+    ${kpiCard("最高报价", moneyValue(maxAmount), maxAmount == null ? "暂无有效报价" : "有效报价中的最大值", "arrow-up")}
+    ${kpiCard("均值 / 中位数（元）", meanMedianValue, "唯一报价或报价离散时以中位数为参照", "activity")}
+    ${kpiCard(
+      "离散系数 CV",
+      cvValue == null ? `<span class="muted">—</span>` : `${(cvValue * 100).toFixed(2)}<small>%</small>`,
+      cvValue == null
+        ? "至少需要 2 个有效报价"
+        : cvIsLow
+          ? `<span class="pill medium">低于阈值 ${(cvThreshold * 100).toFixed(1)}%</span>`
+          : `阈值 ${(cvThreshold * 100).toFixed(1)}% · 报价离散度`,
+      "layers",
+      cvIsLow ? "price-kpi--warn" : ""
+    )}
+    <div class="stat price-kpi${overCount ? " price-kpi--over" : ""}">
+      <div class="stat-head">
+        <span class="stat-icon">${icon("coins")}</span><span class="label">招标控制价</span>
+        ${canManage ? `<button type="button" class="btn small price-kpi-action" id="edit-control-price">${controlPrice == null ? "设置控制价" : "修改控制价"}</button>` : ""}
+      </div>
+      <div class="value">${controlPrice == null ? `<span class="muted">未设置</span>` : `${money(controlPrice)} <small>元</small>`}</div>
+      <div class="stat-sub">${controlSub}</div>
+    </div>
+  </div>`;
 
-  /* 总价一览：按总价升序，条形长度按总价最大值归一化，便于一眼看出梯队 */
-  const totals = companies.filter((company) => company.total_amount != null);
-  const maxTotal = Math.max(...totals.map((company) => company.total_amount), 1);
-  const totalRows = companies.map((company) => {
+  /* ---------- 总价对比图：横向条形 + 控制价线 + 均值线 + 接近带 ---------- */
+  const plotMax = Math.max(
+    ...totals.map((company) => company.total_amount == null ? 0 : Number(company.total_amount)),
+    controlPrice == null ? 0 : controlPrice,
+    closeHigh == null ? 0 : closeHigh,
+    1
+  ) * 1.06;
+  const pct = (value) => Math.max(0, Math.min(100, (Number(value) / plotMax) * 100));
+  let overlayMarkers = "";
+  if (meanAmount != null) {
+    if (closeLow != null && closeHigh != null) {
+      const bandLeft = pct(closeLow);
+      const bandHigh = pct(closeHigh);
+      overlayMarkers += `<span class="pt-band" style="left:${bandLeft.toFixed(2)}%;width:${Math.max(0, bandHigh - bandLeft).toFixed(2)}%" title="均值 ±1% 接近带：${money(closeLow)} ~ ${money(closeHigh)} 元"></span>`;
+    }
+    overlayMarkers += `<span class="pt-line pt-line-mean" style="left:${pct(meanAmount).toFixed(2)}%" title="均值 ${money(meanAmount)} 元"><span class="pt-line-label">均值 ${money(meanAmount)}</span></span>`;
+  }
+  if (controlPrice != null) {
+    overlayMarkers += `<span class="pt-line pt-line-control" style="left:${pct(controlPrice).toFixed(2)}%" title="招标控制价 ${money(controlPrice)} 元"><span class="pt-line-label">控制价 ${money(controlPrice)}</span></span>`;
+  }
+  const totalRowsHtml = totals.map((company, index) => {
+    const rowNo = index + 1;
     const amount = company.total_amount;
-    const width = amount == null ? 0 : Math.max(2, Math.round((amount / maxTotal) * 100));
+    const hasAmount = amount != null;
+    const width = hasAmount ? Math.max(1.5, pct(amount)) : 0;
     const sourceLabel = company.source_kind === "manual" ? "人工确认"
       : company.source_kind === "import" ? "批量导入"
       : company.source_kind === "auto" ? "自动识别" : "未录入";
-    return `<div class="total-row">
-      <span class="total-name">${esc(company.name)}</span>
-      <span class="total-bar"><i style="width:${width}%"></i></span>
-      <span class="total-amount">${amount == null ? `<span class="muted">未录入</span>` : `${money(amount)} 元`}</span>
-      <span class="pill ${company.source_kind === "manual" ? "ok" : company.needs_confirmation ? "warn" : ""}">${esc(sourceLabel)}${company.needs_confirmation ? " · 待确认" : ""}</span>
-    </div>`;
+    const over = Boolean(company.over_control);
+    const rate = company.vs_control_rate == null ? null : Number(company.vs_control_rate);
+    const diff = company.vs_control_diff == null ? null : Number(company.vs_control_diff);
+    let vsText = "";
+    if (controlPrice != null && hasAmount) {
+      if (rate != null) {
+        const direction = rate > 0 ? "up" : rate < 0 ? "down" : "flat";
+        const word = rate > 0 ? "上浮" : rate < 0 ? "下浮" : "持平";
+        const diffText = diff == null ? "" : ` · 差额 ${diff >= 0 ? "+" : ""}${money(diff)} 元`;
+        vsText = `<span class="pt-rate pt-rate--${direction}" title="较招标控制价${diffText}">${word} ${Math.abs(rate * 100).toFixed(2)}%</span>`;
+      } else {
+        vsText = `<span class="pt-rate">较控制价 —</span>`;
+      }
+    }
+    const badges = [
+      controlPrice != null && hasAmount && over ? `<span class="pill bad">超控制价</span>` : "",
+      controlPrice != null && hasAmount && !over ? `<span class="pill ok">未超控制价</span>` : "",
+      controlPrice != null && hasAmount && company.in_close_band ? `<span class="pill low">接近均值</span>` : "",
+    ].join("");
+    const barTitle = hasAmount
+      ? `${company.name}：${money(amount)} 元${controlPrice != null && rate != null ? ` · ${rate > 0 ? "上浮" : rate < 0 ? "下浮" : "持平"} ${Math.abs(rate * 100).toFixed(2)}%` : ""}`
+      : `${company.name}：未录入总价`;
+    return `
+      <div class="pt-name" style="grid-column:1;grid-row:${rowNo}">
+        <span class="total-name" title="${esc(company.name)}">${esc(company.name)}</span>
+        <span class="pill ${company.source_kind === "manual" ? "ok" : company.needs_confirmation ? "warn" : ""}">${esc(sourceLabel)}${company.needs_confirmation ? " · 待确认" : ""}</span>
+      </div>
+      <div class="pt-plot" style="grid-column:2;grid-row:${rowNo}">
+        ${hasAmount ? `<span class="pt-bar${over ? " pt-bar--over" : ""}" style="width:${width.toFixed(2)}%" title="${esc(barTitle)}"></span>` : ""}
+      </div>
+      <div class="pt-meta" style="grid-column:3;grid-row:${rowNo}">
+        <span class="pt-amount">${hasAmount ? `${money(amount)} 元` : `<span class="muted">未录入</span>`}</span>
+        <span class="pt-tags">${vsText}${badges}</span>
+      </div>`;
   }).join("");
+  const totalChart = totals.length
+    ? `<div class="pt-stage">
+        <div class="pt-overlay" style="grid-column:2;grid-row:1 / span ${totals.length}">${overlayMarkers}</div>
+        ${totalRowsHtml}
+      </div>
+      <div class="pt-chart-legend small muted">
+        <span><i class="pt-swatch pt-swatch-band"></i>均值 ±1% 接近带</span>
+        <span><i class="pt-swatch pt-swatch-mean"></i>均值${meanAmount == null ? "" : ` ${money(meanAmount)} 元`}</span>
+        <span><i class="pt-swatch pt-swatch-control"></i>招标控制价${controlPrice == null ? "" : ` ${money(controlPrice)} 元`}</span>
+        <span><i class="pt-swatch pt-swatch-over"></i>超控制价</span>
+      </div>`
+    : `<div class="empty">暂无企业报价</div>`;
+  const taskLabel = data.task
+    ? `任务 #${num(data.task.task_no)} · ${TASK_STATUS[data.task.status] || data.task.status}`
+    : "价格 Excel 数据";
 
-  /* 单价矩阵：企业为列、清单项为行；单元格带状态色与悬浮明细 */
-  const header = companies.map((company) => `<th class="pm-company">${esc(company.name)}</th>`).join("");
-  const body = rows.map((row) => {
+  /* ---------- 尾数分布卡片（原生 SVG） ---------- */
+  const tailCard = `<div class="card" style="margin-top:16px">
+    <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+      <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">
+        <h2 style="margin:0">报价尾数分布</h2>
+        <span class="small muted">按当前生效价格规则统计 · 特殊尾数 / 高频集中 / 常见取整尾数</span>
+      </div>
+    </div>
+    <div id="tail-distribution" class="tail-root"></div>
+  </div>`;
+
+  /* ---------- 逐项单价矩阵 + 快速筛选 ---------- */
+  const companyById = new Map(companies.map((company) => [company.id, company]));
+  const matrixHeader = companies.map((company) => `<th class="pm-company">${esc(company.name)}</th>`).join("");
+  let matrixFilter = "all";
+  let matrixQuery = "";
+  const matrixRowHtml = (row) => {
     const cells = (row.cells || []).map((cell) => {
       const info = PRICE_STATUS[cell.status] || PRICE_STATUS.missing;
-      const company = companies.find((item) => item.id === cell.company_id);
+      const company = companyById.get(cell.company_id);
       const name = company ? company.name : "";
       if (cell.amount == null) {
         return `<td class="pm-cell pm-missing" title="${esc(priceCellTitle(cell, row, name))}"><span class="pm-dash">—</span></td>`;
@@ -2560,41 +2725,107 @@ async function renderPriceMatrix(container, project) {
       </th>
       ${cells}
     </tr>`;
-  }).join("");
-
-  container.innerHTML = `${evidenceCard}
-    <div class="card">
-      <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-        <h2 style="margin:0">报价总览</h2>
-        <div class="row" style="gap:10px">
-          ${importButton()}
-          <div class="small muted">任务 #${num(data.task.task_no)} · ${TASK_STATUS[data.task.status] || data.task.status}</div>
-        </div>
+  };
+  const rowMatches = (row) => {
+    if (matrixQuery && !String(row.name || "").toLowerCase().includes(matrixQuery)) return false;
+    if (matrixFilter === "all") return true;
+    const statuses = new Set((row.cells || []).map((cell) => cell.status));
+    if (matrixFilter === "abnormal") return ["identical", "near", "outlier"].some((status) => statuses.has(status));
+    return statuses.has(matrixFilter);
+  };
+  const matrixTotalItems = summary.total_items == null ? rows.length : Number(summary.total_items);
+  const filterPills = [
+    ["all", "全部"],
+    ["abnormal", "仅异常项"],
+    ["identical", "只看雷同"],
+    ["near", "只看接近"],
+    ["outlier", "只看离群"],
+  ].map(([key, label]) => `<button type="button" class="pill pm-filter-pill${key === "all" ? " active" : ""}" data-matrix-filter="${key}" aria-pressed="${key === "all"}">${label}</button>`).join("");
+  const matrixCard = `<div class="card" style="margin-top:16px">
+    <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+      <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">
+        <h2 style="margin:0">逐项单价矩阵</h2>
+        <span class="small muted">${num(matrixTotalItems)} 项 · ${num(summary.cell_count)} 个报价 · <b>${num(summary.identical_cell_count)}</b> 个相同/接近 · 雷同项 ${num(summary.identical_item_count)} · 离群项 ${num(summary.outlier_item_count)}</span>
       </div>
-      <div class="total-list" style="margin-top:12px">${totalRows}</div>
+      <div class="pm-legend">
+        ${Object.entries(PRICE_STATUS).filter(([key]) => key !== "missing").map(([key, item]) =>
+          `<span class="pm-legend-item"><i class="pm-swatch pm-${item.cls}"></i>${esc(item.label)}</span>`).join("")}
+      </div>
     </div>
-
-    <div class="card" style="margin-top:16px">
-      <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
-        <div class="row" style="gap:10px">
-          <h2 style="margin:0">逐项单价矩阵</h2>
-          <span class="small muted">${num(summary.row_count)} 项 · ${num(summary.cell_count)} 个报价 · <b>${num(summary.identical_cell_count)}</b> 个相同/接近</span>
-        </div>
-        <div class="pm-legend">
-          ${Object.entries(PRICE_STATUS).filter(([key]) => key !== "missing").map(([key, item]) =>
-            `<span class="pm-legend-item"><i class="pm-swatch pm-${item.cls}"></i>${esc(item.label)}</span>`).join("")}
-        </div>
+    ${rows.length ? `
+      <div class="pm-toolbar">
+        <div class="pm-filter-pills" role="group" aria-label="清单项快速筛选">${filterPills}</div>
+        <label class="pm-search">
+          <span class="pm-search-icon">${icon("search")}</span>
+          <input id="matrix-search" type="search" placeholder="搜索清单项名称" autocomplete="off" aria-label="搜索清单项名称" />
+        </label>
+        <span class="small muted" id="matrix-showing">显示 ${num(rows.length)} / ${num(rows.length)} 项</span>
       </div>
       <div class="pm-scroll" style="margin-top:12px">
         <table class="pm-table">
-          <thead><tr><th class="pm-item">清单项</th>${header}</tr></thead>
-          <tbody>${body}</tbody>
+          <thead><tr><th class="pm-item">清单项</th>${matrixHeader}</tr></thead>
+          <tbody id="matrix-body"></tbody>
         </table>
-      </div>
-    </div>`;
+      </div>` : `
+      <div class="empty">${esc(data.reason || "暂无可比较的逐项单价。")}</div>
+      <div class="row" style="justify-content:center;gap:8px;margin-top:8px">
+        <a class="btn small" href="#/projects/${project.id}?tab=task">查看分析任务</a>
+        <a class="btn small" href="#/projects/${project.id}?tab=files">去文件管理上传价格 Excel</a>
+      </div>`}
+  </div>`;
 
+  container.innerHTML = `${evidenceCard}
+    ${kpiHtml}
+    <div class="card" style="margin-top:16px">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">
+          <h2 style="margin:0">总价对比</h2>
+          <span class="small muted">同一坐标尺度 · 控制价与均值 ±1% 接近带</span>
+        </div>
+        <div class="row" style="gap:10px">
+          ${importButton()}
+          <div class="small muted">${esc(taskLabel)}</div>
+        </div>
+      </div>
+      <div style="margin-top:14px">${totalChart}</div>
+    </div>
+    ${tailCard}
+    ${matrixCard}`;
+
+  $("#edit-control-price", container)?.addEventListener("click", () => {
+    openControlPriceModal(project, controlPrice, () => renderPriceMatrix(container, project));
+  });
   $("#import-quotes", container)?.addEventListener("click", openImport);
   bindEvidenceCard();
+  window.BidUI?.priceCharts?.renderTailDistribution(
+    $("#tail-distribution", container),
+    data.tail_distribution || {}
+  );
+  if (rows.length) {
+    const matrixBody = $("#matrix-body", container);
+    const showing = $("#matrix-showing", container);
+    const renderMatrixRows = () => {
+      const filtered = rows.filter(rowMatches);
+      matrixBody.innerHTML = filtered.length
+        ? filtered.map(matrixRowHtml).join("")
+        : `<tr><td colspan="${companies.length + 1}"><div class="empty">没有符合筛选条件的清单项</div></td></tr>`;
+      if (showing) showing.textContent = `显示 ${filtered.length} / ${rows.length} 项`;
+    };
+    renderMatrixRows();
+    $$("[data-matrix-filter]", container).forEach((button) => button.addEventListener("click", () => {
+      matrixFilter = button.dataset.matrixFilter || "all";
+      $$("[data-matrix-filter]", container).forEach((item) => {
+        const active = item === button;
+        item.classList.toggle("active", active);
+        item.setAttribute("aria-pressed", String(active));
+      });
+      renderMatrixRows();
+    }));
+    $("#matrix-search", container)?.addEventListener("input", (event) => {
+      matrixQuery = event.target.value.trim().toLowerCase();
+      renderMatrixRows();
+    });
+  }
 }
 
 function openQuoteEdit({ companyId, companyName, amount, amountUpper }, onDone) {

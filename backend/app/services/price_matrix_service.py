@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from statistics import median
+from statistics import mean, median, pstdev
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -89,6 +89,234 @@ def _cell_payload(cell: _Cell, *, status: str, peers: list[float]) -> dict:
     }
 
 
+def _valid_amount(value) -> bool:
+    """有效总价：非空且大于 0（与报价录入校验保持一致）。"""
+    if value is None:
+        return False
+    try:
+        return float(value) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _normalize_tail_values(values, width: int = 3) -> set[str]:
+    """把规则里的尾数取值规范化为定宽数字字符串。"""
+    normalized: set[str] = set()
+    for value in values or []:
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        if text.isdigit():
+            text = text.zfill(width)[-width:]
+        normalized.add(text)
+    return normalized
+
+
+def _tail_entry(
+    tail: str,
+    companies: list[str],
+    total_quoted: int,
+    *,
+    special: set[str],
+    common: set[str],
+    min_count: int,
+) -> dict:
+    count = len(companies)
+    is_special = tail in special
+    is_common = tail in common
+    # 常见取整尾数（000/500）不算异常；特殊尾数由单独的 special_tail 规则标记，
+    # 这里不再重复算「高频集中」，与 analysis.price 的判定口径保持一致。
+    is_concentrated = count >= min_count and not is_common and not is_special
+    return {
+        "tail": tail,
+        "count": count,
+        "ratio": round(count / total_quoted, 4) if total_quoted else 0.0,
+        "companies": list(companies),
+        "is_special": is_special,
+        "is_concentrated": is_concentrated,
+        "is_common": is_common,
+    }
+
+
+def _tail_entries(
+    grouped: dict[str, list[str]],
+    total_quoted: int,
+    *,
+    special: set[str],
+    common: set[str],
+    min_count: int,
+) -> list[dict]:
+    entries = [
+        _tail_entry(
+            tail,
+            companies,
+            total_quoted,
+            special=special,
+            common=common,
+            min_count=min_count,
+        )
+        for tail, companies in grouped.items()
+    ]
+    entries.sort(key=lambda item: (-item["count"], item["tail"]))
+    return entries
+
+
+def _build_tail_distribution(company_totals: list[dict], rules: dict) -> dict:
+    """按当前生效价格规则统计报价尾数分布（末 3 位 / 末 2 位）。"""
+    quoted = [
+        (item["name"], float(item["total_amount"]))
+        for item in company_totals
+        if _valid_amount(item.get("total_amount"))
+    ]
+    grouped3: dict[str, list[str]] = {}
+    grouped2: dict[str, list[str]] = {}
+    for name, amount in quoted:
+        whole = str(int(amount))
+        tail3 = whole[-3:].zfill(3)
+        tail2 = whole[-2:].zfill(2)
+        grouped3.setdefault(tail3, []).append(name)
+        grouped2.setdefault(tail2, []).append(name)
+
+    special3 = _normalize_tail_values(rules.get("special_tail"), 3)
+    common3 = _normalize_tail_values(rules.get("common_tail_values"), 3)
+    special2 = {tail[-2:].zfill(2) for tail in special3}
+    common2 = {tail[-2:].zfill(2) for tail in common3}
+    try:
+        min_count = int(rules.get("tail_concentration_min_count") or 3)
+    except (TypeError, ValueError):
+        min_count = 3
+    total_quoted = len(quoted)
+    return {
+        "tail3": _tail_entries(
+            grouped3,
+            total_quoted,
+            special=special3,
+            common=common3,
+            min_count=min_count,
+        ),
+        "tail2": _tail_entries(
+            grouped2,
+            total_quoted,
+            special=special2,
+            common=common2,
+            min_count=min_count,
+        ),
+    }
+
+
+def _total_metrics(
+    raw_companies: list[dict],
+    rules: dict,
+    control_price: float | None,
+) -> tuple[list[dict], dict]:
+    """计算总价汇总指标，并给每家企业补齐控制价 / 聚集带标记。"""
+    amounts = [
+        float(item["total_amount"])
+        for item in raw_companies
+        if _valid_amount(item.get("total_amount"))
+    ]
+    mean_amount = mean(amounts) if amounts else None
+    median_amount = median(amounts) if amounts else None
+    cv = None
+    if len(amounts) >= 2 and mean_amount is not None and mean_amount > 0:
+        cv = round(pstdev(amounts) / mean_amount, 6)
+
+    close_deviation = float(rules.get("close_deviation", 0.01) or 0.01)
+    if mean_amount is None:
+        close_low = None
+        close_high = None
+    else:
+        close_low = mean_amount * (1 - close_deviation)
+        close_high = mean_amount * (1 + close_deviation)
+
+    totals: list[dict] = []
+    over_control_count = 0
+    for item in raw_companies:
+        amount = item.get("total_amount")
+        numeric_amount = float(amount) if amount is not None else None
+        has_control = control_price is not None
+        over_control = bool(
+            has_control and numeric_amount is not None and numeric_amount > control_price
+        )
+        if over_control:
+            over_control_count += 1
+        vs_control_diff = (
+            round(numeric_amount - control_price, 2)
+            if has_control and numeric_amount is not None
+            else None
+        )
+        vs_control_rate = (
+            round((numeric_amount - control_price) / control_price, 6)
+            if has_control
+            and numeric_amount is not None
+            and control_price is not None
+            and control_price > 0
+            else None
+        )
+        in_close_band = bool(
+            numeric_amount is not None
+            and close_low is not None
+            and close_high is not None
+            and close_low <= numeric_amount <= close_high
+        )
+        totals.append(
+            {
+                **item,
+                "over_control": over_control,
+                "vs_control_diff": vs_control_diff,
+                "vs_control_rate": vs_control_rate,
+                "in_close_band": in_close_band,
+            }
+        )
+
+    metrics = {
+        "total_companies": len(raw_companies),
+        "quoted_count": len(amounts),
+        "min_amount": min(amounts) if amounts else None,
+        "max_amount": max(amounts) if amounts else None,
+        "mean_amount": mean_amount,
+        "median_amount": median_amount,
+        "cv": cv,
+        "cv_threshold": float(rules.get("cv_threshold", 0.05) or 0.05),
+        "close_band_low": close_low,
+        "close_band_high": close_high,
+        "over_control_count": over_control_count,
+    }
+    return totals, metrics
+
+
+def _summary_payload(
+    totals: list[dict],
+    metrics: dict,
+    rows: list[dict],
+    *,
+    cell_count: int,
+    flagged_cells: int,
+    identical_cells: int,
+) -> dict:
+    return {
+        "row_count": len(rows),
+        "cell_count": cell_count,
+        "flagged_cell_count": flagged_cells,
+        "identical_cell_count": identical_cells,
+        "company_count": len(totals),
+        **metrics,
+        "total_items": len(rows),
+        "identical_item_count": sum(
+            1
+            for row in rows
+            if any(cell.get("status") == "identical" for cell in row.get("cells", []))
+        ),
+        "outlier_item_count": sum(
+            1
+            for row in rows
+            if any(cell.get("status") == "outlier" for cell in row.get("cells", []))
+        ),
+    }
+
+
 def build_price_matrix(db: Session, project: Project) -> dict:
     """组装「企业 × 清单项」的价格矩阵。
 
@@ -97,17 +325,34 @@ def build_price_matrix(db: Session, project: Project) -> dict:
     """
     task_id = task_scope.latest_task_id(db, project.id)
     task = db.get(AnalysisTask, task_id) if task_id else None
+    control_price = (
+        float(project.control_price) if project.control_price is not None else None
+    )
 
     companies = _company_order(db, project)
     imported = quote_service.list_price_items(db, project)
     if task is None and not imported:
+        rules = _price_rules(db, None)
+        raw_companies = [
+            _company_payload(db, company, None) for company in companies
+        ]
+        totals, metrics = _total_metrics(raw_companies, rules, control_price)
+        rows: list[dict] = []
         return {
             "task": None,
-            "companies": [
-                _company_payload(db, company, None) for company in companies
-            ],
-            "rows": [],
-            "summary": {"row_count": 0, "cell_count": 0},
+            "control_price": control_price,
+            "companies": totals,
+            "totals": totals,
+            "rows": rows,
+            "summary": _summary_payload(
+                totals,
+                metrics,
+                rows,
+                cell_count=0,
+                flagged_cells=0,
+                identical_cells=0,
+            ),
+            "tail_distribution": _build_tail_distribution(totals, rules),
             "reason": (
                 "还没有可比较的价格：请在「文件管理」为企业上传价格 Excel（含清单分项），"
                 "或先完成一次分析让系统从正文识别。"
@@ -160,12 +405,9 @@ def build_price_matrix(db: Session, project: Project) -> dict:
                 for key, item in items.items()
             }
 
-    thresholds = _price_rules(task) if task is not None else {
-        "identical_tolerance": 0.0001,
-        "outlier_ratio": 0.3,
-    }
-    identical_tolerance = float(thresholds.get("identical_tolerance", 0.0001))
-    outlier_ratio = float(thresholds.get("outlier_ratio", 0.3))
+    rules = _price_rules(db, task)
+    identical_tolerance = float(rules.get("identical_tolerance", 0.0001))
+    outlier_ratio = float(rules.get("outlier_ratio", 0.3))
 
     # 以「规范化项目名」为行键；展示名取第一个遇到的原名
     row_keys: dict[str, str] = {}
@@ -233,6 +475,10 @@ def build_price_matrix(db: Session, project: Project) -> dict:
     # 有最多企业共同参与的分项排在前面：这些行的横向可比性最强
     rows.sort(key=lambda row: (-row["peer_count"], row["name"]))
 
+    raw_companies = [
+        _company_payload(db, company, task) for company in companies
+    ]
+    totals, metrics = _total_metrics(raw_companies, rules, control_price)
     return {
         "task": (
             {
@@ -244,18 +490,21 @@ def build_price_matrix(db: Session, project: Project) -> dict:
             if task is not None
             else None
         ),
+        "control_price": control_price,
         # 总价来自任务快照：人工确认 > 自动识别，与报价清单页同口径
-        "companies": [
-            _company_payload(db, company, task) for company in companies
-        ],
+        "companies": totals,
+        # ``totals`` 与 ``companies`` 保持一致，兼容以 totals 命名的调用方
+        "totals": totals,
         "rows": rows,
-        "summary": {
-            "row_count": len(rows),
-            "cell_count": cell_count,
-            "flagged_cell_count": flagged_cells,
-            "identical_cell_count": identical_cells,
-            "company_count": len(companies),
-        },
+        "summary": _summary_payload(
+            totals,
+            metrics,
+            rows,
+            cell_count=cell_count,
+            flagged_cells=flagged_cells,
+            identical_cells=identical_cells,
+        ),
+        "tail_distribution": _build_tail_distribution(totals, rules),
         "reason": (
             ""
             if rows
@@ -265,17 +514,38 @@ def build_price_matrix(db: Session, project: Project) -> dict:
     }
 
 
-def _price_rules(task: AnalysisTask) -> dict:
-    """矩阵判定阈值：沿用价格维度的规则版本。"""
-    thresholds = (task.analysis_config or {}).get("thresholds") or {}
+def _price_rules(db: Session | None, task: AnalysisTask | None) -> dict:
+    """矩阵判定阈值：沿用价格维度的规则版本；尾数分布取当前生效规则。"""
     from app.analysis.thresholds import price_thresholds
+    from app.services import rule_service
 
+    thresholds = (
+        (task.analysis_config or {}).get("thresholds") if task is not None else None
+    )
     rules = price_thresholds(thresholds)
+    tail_source = rules
+    active = rule_service.active_version(db, "price") if db is not None else None
+    if active is not None:
+        params = dict(rule_service.default_params("price"))
+        params.setdefault(
+            "common_tail_values", rule_service.PRICE_PARAMS["common_tail_values"]
+        )
+        params.update(active.params or {})
+        tail_source = price_thresholds(params)
     return {
         # 完全相同：两位小数内无差异（与逐项单价证据同一判定）
-        "identical_tolerance": rules.get("price_line_item_identical_tolerance", 0.0001),
+        "identical_tolerance": rules.get(
+            "price_line_item_identical_tolerance", 0.0001
+        ),
         # 偏离：相对同一分项的多家中位价超过该比例即提示
         "outlier_ratio": rules.get("price_matrix_outlier_ratio", 0.3),
+        "close_deviation": rules.get("price_close_deviation", 0.01),
+        "cv_threshold": rules.get("price_cv", 0.05),
+        "special_tail": tail_source.get("special_tail", ["888", "999", "998"]),
+        "common_tail_values": tail_source.get("common_tail_values", ["000", "500"]),
+        "tail_concentration_min_count": tail_source.get(
+            "tail_concentration_min_count", 3
+        ),
     }
 
 

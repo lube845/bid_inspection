@@ -5,12 +5,14 @@ class ProjectCreate(BaseModel):
     project_name: str = Field(min_length=1, max_length=255)
     project_code: str | None = Field(default=None, max_length=128)
     description: str | None = None
+    control_price: float | None = Field(default=None, ge=0)
 
 
 class ProjectUpdate(BaseModel):
     project_name: str | None = Field(default=None, min_length=1, max_length=255)
     project_code: str | None = Field(default=None, max_length=128)
     description: str | None = None
+    control_price: float | None = Field(default=None, ge=0)
 
 
 class ProjectShareRequest(BaseModel):
