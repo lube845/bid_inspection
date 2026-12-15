@@ -215,15 +215,17 @@ button { cursor: pointer; }
 }
 
 .brand-mark {
-  display: inline-grid; place-items: center;
+  display: block;
+  flex: 0 0 auto;
   width: 56px; height: 56px;
   border-radius: 15px;
-  background: linear-gradient(135deg, #0369a1, #0f766e);
-  color: #fff; font-weight: 700; letter-spacing: 1px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  object-fit: contain;
+  user-select: none;
+  pointer-events: none;
+  box-shadow: 0 8px 20px rgba(3, 105, 161, 0.34), 0 2px 4px rgba(15, 23, 42, 0.28);
 }
-.brand-mark.small { width: 38px; height: 38px; border-radius: 11px; font-size: 13px; }
-.brand-mark.xs { width: 30px; height: 30px; border-radius: 9px; font-size: 12px; }
+.brand-mark.small { width: 38px; height: 38px; border-radius: 11px; box-shadow: 0 5px 12px rgba(3, 105, 161, 0.3), 0 1px 3px rgba(15, 23, 42, 0.3); }
+.brand-mark.xs { width: 30px; height: 30px; border-radius: 9px; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.35); }
 
 /* ---------- 应用外壳 ---------- */
 .app-shell { display: flex; min-height: 100vh; min-height: 100dvh; }

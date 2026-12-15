@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="投标文件智能比对与风险分析系统">
+  <defs>
+    <linearGradient id="bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0284c7"/>
+      <stop offset="0.52" stop-color="#0369a1"/>
+      <stop offset="1" stop-color="#0f766e"/>
+    </linearGradient>
+    <linearGradient id="shieldFill" x1="34" y1="36" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="1" stop-color="#0f766e"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 底板：深邃青蓝渐变 + 顶部微光描边 -->
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="15" fill="url(#bg)"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="14.25" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="1.5"/>
+
+  <!-- 后方文档 B：错位半透明卡片 -->
+  <rect x="22" y="12" width="29" height="35" rx="4.5" fill="rgba(255,255,255,0.28)" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
+
+  <!-- 前方文档 A：清晰白色卡片 -->
+  <rect x="12" y="17" width="30" height="35" rx="4.5" fill="#ffffff"/>
+  <rect x="17" y="24" width="15" height="2.6" rx="1.3" fill="#cbd5e1"/>
+  <rect x="17" y="30" width="18" height="2.8" rx="1.4" fill="#38bdf8"/>
+  <rect x="17" y="36" width="11" height="2.6" rx="1.3" fill="#cbd5e1"/>
+
+  <!-- 右下角风控盾牌徽章 -->
+  <path d="M45 35.5 55.5 39.3V46c0 5.2-4.4 9-10.5 11.2C38.9 55 34.5 51.2 34.5 46v-6.7L45 35.5Z" fill="url(#shieldFill)" stroke="#0b3b5a" stroke-width="2" stroke-linejoin="round"/>
+  <path d="m40.6 45.8 3.2 3.2 6.1-6.5" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
