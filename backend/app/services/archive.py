@@ -70,6 +70,12 @@ class ArchiveResult:
         return len(self.skipped)
 
 
+def _cleanup_staged_documents(result: ArchiveResult) -> None:
+    """解压中止时清理已写出到 /tmp 的临时文件，避免目录泄漏。"""
+    for item in result.documents:
+        item.temp_path.unlink(missing_ok=True)
+
+
 def _display_name(raw: str) -> str:
     """压缩包内的条目名 → 可入库的展示名（保留目录层级，便于用户辨认）。"""
     text = raw.replace("\\", "/").strip("/")
@@ -227,39 +233,43 @@ def _expand_zip(
                 )
 
         consumed = 0
-        for info, name in selected:
-            display = _display_name(name)
-            try:
-                with zf.open(info) as source:
-                    target, size, digest = _write_stream(
-                        source,
-                        max_file_bytes,
-                        consumed,
-                        max_total_bytes,
-                        compressed_bytes=info.compress_size,
-                        max_compression_ratio=max_compression_ratio,
-                    )
-            except ArchiveBombError:
-                # 炸弹防护必须终止整包，不能继续解压后续条目。
-                raise
-            except ArchiveError as exc:
-                result.skipped.append({"file_name": display, "reason": str(exc)})
-                continue
-            except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
-                result.skipped.append({"file_name": display, "reason": f"解压失败：{exc}"})
-                continue
-            if size == 0:
-                result.skipped.append({"file_name": display, "reason": "是空文件"})
-                continue
-            problem = check_file_signature(target, _suffix_of(name))
-            if problem is not None:
-                target.unlink(missing_ok=True)
-                result.skipped.append({"file_name": display, "reason": problem})
-                continue
-            consumed += size
-            result.documents.append(
-                StagedArchiveFile(display, _suffix_of(name), target, size, digest)
-            )
+        try:
+            for info, name in selected:
+                display = _display_name(name)
+                try:
+                    with zf.open(info) as source:
+                        target, size, digest = _write_stream(
+                            source,
+                            max_file_bytes,
+                            consumed,
+                            max_total_bytes,
+                            compressed_bytes=info.compress_size,
+                            max_compression_ratio=max_compression_ratio,
+                        )
+                except ArchiveBombError:
+                    # 炸弹防护必须终止整包，不能继续解压后续条目。
+                    raise
+                except ArchiveError as exc:
+                    result.skipped.append({"file_name": display, "reason": str(exc)})
+                    continue
+                except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+                    result.skipped.append({"file_name": display, "reason": f"解压失败：{exc}"})
+                    continue
+                if size == 0:
+                    result.skipped.append({"file_name": display, "reason": "是空文件"})
+                    continue
+                problem = check_file_signature(target, _suffix_of(name))
+                if problem is not None:
+                    target.unlink(missing_ok=True)
+                    result.skipped.append({"file_name": display, "reason": problem})
+                    continue
+                consumed += size
+                result.documents.append(
+                    StagedArchiveFile(display, _suffix_of(name), target, size, digest)
+                )
+        except BaseException:
+            _cleanup_staged_documents(result)
+            raise
     return result
 
 
@@ -331,40 +341,44 @@ def _expand_7z(
                 raise ArchiveError(f"解压 7z 失败：{exc}") from exc
 
             consumed = 0
-            for name, _declared, compressed in selected:
-                display = _display_name(name)
-                extracted, problem = _safe_extracted_path(tmp_root, name)
-                if problem is not None:
-                    result.skipped.append({"file_name": display, "reason": problem})
-                    continue
-                try:
-                    with extracted.open("rb") as source:
-                        target, size, digest = _write_stream(
-                            source,
-                            max_file_bytes,
-                            consumed,
-                            max_total_bytes,
-                            compressed_bytes=compressed,
-                            max_compression_ratio=max_compression_ratio,
-                        )
-                except ArchiveBombError:
-                    # 伪造头绕过元数据预检时，实际字节计数仍会命中并终止整包。
-                    raise
-                except ArchiveError as exc:
-                    result.skipped.append({"file_name": display, "reason": str(exc)})
-                    continue
-                if size == 0:
-                    result.skipped.append({"file_name": display, "reason": "是空文件"})
-                    continue
-                problem = check_file_signature(target, _suffix_of(name))
-                if problem is not None:
-                    target.unlink(missing_ok=True)
-                    result.skipped.append({"file_name": display, "reason": problem})
-                    continue
-                consumed += size
-                result.documents.append(
-                    StagedArchiveFile(display, _suffix_of(name), target, size, digest)
-                )
+            try:
+                for name, _declared, compressed in selected:
+                    display = _display_name(name)
+                    extracted, problem = _safe_extracted_path(tmp_root, name)
+                    if problem is not None:
+                        result.skipped.append({"file_name": display, "reason": problem})
+                        continue
+                    try:
+                        with extracted.open("rb") as source:
+                            target, size, digest = _write_stream(
+                                source,
+                                max_file_bytes,
+                                consumed,
+                                max_total_bytes,
+                                compressed_bytes=compressed,
+                                max_compression_ratio=max_compression_ratio,
+                            )
+                    except ArchiveBombError:
+                        # 伪造头绕过元数据预检时，实际字节计数仍会命中并终止整包。
+                        raise
+                    except ArchiveError as exc:
+                        result.skipped.append({"file_name": display, "reason": str(exc)})
+                        continue
+                    if size == 0:
+                        result.skipped.append({"file_name": display, "reason": "是空文件"})
+                        continue
+                    problem = check_file_signature(target, _suffix_of(name))
+                    if problem is not None:
+                        target.unlink(missing_ok=True)
+                        result.skipped.append({"file_name": display, "reason": problem})
+                        continue
+                    consumed += size
+                    result.documents.append(
+                        StagedArchiveFile(display, _suffix_of(name), target, size, digest)
+                    )
+            except BaseException:
+                _cleanup_staged_documents(result)
+                raise
     return result
 
 

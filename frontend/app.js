@@ -1502,6 +1502,14 @@ function openCompanyPriceUpload(company, onDone) {
     try {
       const result = await upload(false);
       if (!result) return;
+      if ((result.errors || []).length || result.dry_run) {
+        renderPreview(result);
+        toast(
+          (result.errors || []).length ? "价格文件仍有校验错误，未导入" : "价格文件未导入",
+          "error",
+        );
+        return;
+      }
       modal.close();
       toast(`已导入 ${company.company_name} 的价格资料`, "success");
       onDone?.();

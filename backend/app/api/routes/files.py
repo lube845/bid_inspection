@@ -251,6 +251,8 @@ async def replace_file(
     if not file.is_active:
         raise HTTPException(400, "只能替换当前有效文件")
     new_file = await file_service.replace_file(db, file, upload, user)
+    dispatch.enqueue_parse(new_file.id)
+    db.refresh(new_file)
     company = db.get(Company, new_file.company_id) if new_file.company_id else None
     return file_payload(new_file, company)
 

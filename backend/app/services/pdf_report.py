@@ -272,7 +272,9 @@ class _Writer:
 
     def kv(self, label: str, value) -> None:
         display = "—" if value in (None, "") else str(value)
-        markup = f"<b>{escape(label)}</b>：{escape(display)}"
+        clean_label = docx_report._clean(label)
+        clean_display = docx_report._clean(display)
+        markup = f"<b>{escape(clean_label)}</b>：{escape(clean_display)}"
         style = self._style(
             size=10,
             color=_BODY_COLOR,

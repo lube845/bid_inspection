@@ -330,13 +330,14 @@ def export_excel(
         return value
 
     def write_sheet(ws, headers, rows, widths):
-        ws.append(headers)
+        ws.append([clip(header) for header in headers])
         for cell in ws[1]:
             cell.font = header_font
             cell.fill = header_fill
             cell.alignment = Alignment(horizontal="center", vertical="center")
         for row in rows:
-            ws.append([safe_cell(value) for value in row])
+            # 先清洗控制字符/截断，再套公式防护：避免「\x00=...」清洗后变成公式。
+            ws.append([safe_cell(clip(value)) for value in row])
         for index, width in enumerate(widths, start=1):
             ws.column_dimensions[get_column_letter(index)].width = width
         ws.freeze_panes = "A2"
@@ -609,10 +610,34 @@ def export_excel(
     for evidence in price_evidences:
         data = evidence.evidence_data
         rule_label = data.get("rule_label", evidence.evidence_subtype)
-        # 逐项单价雷同的证据结构是 items，不是 quotes，必须单独展开，
-        # 否则这类证据在价格表里整行消失。
-        if evidence.evidence_subtype == "line_item_duplicate":
+        # 逐项单价证据的结构是 items，不是 quotes，必须单独展开，
+        # 否则这类证据在价格表里整行消失。逐项雷同与等比例系数浮动都基于 items。
+        if evidence.evidence_subtype in {"line_item_duplicate", "line_item_proportional"}:
+            is_proportional = evidence.evidence_subtype == "line_item_proportional"
+            base_note = data.get("note", "")
+            if is_proportional:
+                ratio_median = data.get("ratio_median")
+                ratio_text = (
+                    f"{float(ratio_median):.4f}"
+                    if ratio_median not in (None, "")
+                    else "—"
+                )
+                hit_text = (
+                    f"{data.get('matched_count', '')}/{data.get('shared_count', '')}"
+                )
+                extra = f"推算系数 {ratio_text} 倍；命中 {hit_text} 项"
+                base_note = f"{extra}；{base_note}" if base_note else extra
             for item in data.get("items", []):
+                relative_diff = item.get("relative_diff")
+                if relative_diff is None and item.get("unit_price_a"):
+                    relative_diff = (
+                        (item.get("unit_price_b") or 0) - item.get("unit_price_a")
+                    ) / item.get("unit_price_a")
+                same_price = item.get("same_price")
+                if same_price is None and is_proportional:
+                    price_same = "同系数" if item.get("matched") else "否"
+                else:
+                    price_same = "是" if same_price else "否"
                 line_item_rows.append(
                     [
                         len(line_item_rows) + 1,
@@ -620,19 +645,68 @@ def export_excel(
                         item.get("name", ""),
                         item.get("unit_price_a", ""),
                         item.get("unit_price_b", ""),
-                        round((item.get("relative_diff") or 0) * 100, 3),
-                        "是" if item.get("same_price") else "否",
+                        round((relative_diff or 0) * 100, 3),
+                        price_same,
                         data.get("shared_count", ""),
                         data.get("identical_count", ""),
                         rule_label,
                         RISK_LABELS.get(evidence.severity, evidence.severity),
-                        data.get("note", ""),
+                        base_note,
                         REVIEW_LABELS.get(evidence.review_status, evidence.review_status),
                         reviewer_summary(evidence),
                         reviewed_at(evidence),
                         review_comment(evidence),
                     ]
                 )
+            continue
+        # 单家总价 vs 分项汇总质量项偶尔没有 quotes（旧快照/异常数据），
+        # 此时按 metrics 写一行，避免整条证据在价格表里静默丢失。
+        if evidence.evidence_subtype == "total_sum_mismatch" and not data.get("quotes"):
+            metrics = data.get("metrics") or {}
+            declared = metrics.get("declared_total")
+            if declared is None:
+                declared = data.get("amount", "")
+            company_name = data.get("company_name") or ""
+            if not company_name:
+                for participant in evidence.participants:
+                    if participant.company_id and names.get(participant.company_id):
+                        company_name = names[participant.company_id]
+                        break
+            source = evidence.source_a or {}
+            if not company_name:
+                company_name = source.get("company_name", "")
+            note = data.get("note", "")
+            item_sum = metrics.get("item_sum")
+            if item_sum is not None:
+                detail = f"分项汇总 {float(item_sum):,.2f} 元"
+                note = f"{detail}；{note}" if note else detail
+            try:
+                tail = str(int(float(declared or 0)))[-3:].zfill(3)
+            except (TypeError, ValueError):
+                tail = ""
+            deviation_rate = metrics.get("deviation_ratio")
+            price_rows.append(
+                [
+                    len(price_rows) + 1,
+                    codes.get(evidence.id, ""),
+                    company_name,
+                    declared,
+                    data.get("amount_upper", ""),
+                    round(float(deviation_rate or 0) * 100, 3),
+                    "否",
+                    tail,
+                    rule_label,
+                    RISK_LABELS.get(evidence.severity, evidence.severity),
+                    source_location(source)
+                    if source.get("file_name")
+                    else "未记录",
+                    note,
+                    REVIEW_LABELS.get(evidence.review_status, evidence.review_status),
+                    reviewer_summary(evidence),
+                    reviewed_at(evidence),
+                    review_comment(evidence),
+                ]
+            )
             continue
         for quote in data.get("quotes", []):
             source = quote.get("source") or {}

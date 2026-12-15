@@ -156,6 +156,7 @@ def recover_stale_running_tasks(
         "failed_files": failed_files,
         "requeued_tasks": requeued_tasks,
         "requeued_files": requeued_files,
+        "affected_projects": sorted(affected_projects),
     }
     if stale_tasks or stale_files:
         logger.warning(

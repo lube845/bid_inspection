@@ -20,8 +20,10 @@ from __future__ import annotations
 import csv
 import io
 import re
+import zipfile
 
 from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
 
 from app.services.quote_service import QuoteError, _clean_amount
 
@@ -64,12 +66,23 @@ def _match_column(header: list[str], keys: tuple[str, ...]) -> int | None:
 def _read_rows(filename: str, data: bytes) -> list[list]:
     suffix = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
     if suffix in {"xlsx", "xlsm"}:
-        wb = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
-        rows = []
-        # 单企业价格文件通常只有一张表，但模板里可能带「说明」页，全部扫一遍
-        for sheet in wb.worksheets:
-            rows.extend([list(row) for row in sheet.iter_rows(values_only=True)])
-        return rows
+        try:
+            wb = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+            rows = []
+            # 单企业价格文件通常只有一张表，但模板里可能带「说明」页，全部扫一遍
+            for sheet in wb.worksheets:
+                rows.extend([list(row) for row in sheet.iter_rows(values_only=True)])
+            return rows
+        except (
+            zipfile.BadZipFile,
+            InvalidFileException,
+            KeyError,
+            ValueError,
+            OSError,
+        ) as exc:
+            raise QuoteError(
+                "无法读取 Excel 文件，请确认文件未损坏且为有效的 .xlsx 格式"
+            ) from exc
     if suffix == "csv":
         text = None
         for encoding in ("utf-8-sig", "gb18030", "utf-8"):
