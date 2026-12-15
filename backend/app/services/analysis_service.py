@@ -4,7 +4,7 @@ import hashlib
 import logging
 from itertools import combinations
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.analysis.anomalies import (
@@ -79,7 +79,6 @@ from app.models import (
     OriginalFile,
     PriceQuote,
     Project,
-    TemplateFragment,
     TextSimilarityResult,
     User,
 )
@@ -105,7 +104,6 @@ from app.services import (
     quote_service,
     rule_service,
     staleness,
-    template_service,
 )
 from app.services.project_service import FINISHED_TASK_STATUSES
 from app.services.semantic import NullSemanticProvider, build_semantic_provider
@@ -468,7 +466,6 @@ def create_task(
         algorithm_version=settings.algorithm_version,
         progress=progress,
         created_by=actor.id if actor else None,
-        template_snapshot=_build_template_snapshot(db, project.id),
     )
     db.add(task)
     db.flush()
@@ -849,19 +846,6 @@ def _prepare_semantic_engine(
     return config, provider
 
 
-def _load_template_library(db: Session, task: AnalysisTask, thresholds: dict):
-    """按任务快照加载经验模板库（快照之后新增的片段不参与本次任务）。"""
-    fragment_ids = (task.template_snapshot or {}).get("fragment_ids") or []
-    if not fragment_ids:
-        return None
-    rules = text_thresholds(thresholds)
-    return template_service.load_library(
-        db,
-        fragment_ids,
-        shingle_size=int(rules["text_shingle_size"]),
-    )
-
-
 def _cancelled(db: Session, task: AnalysisTask) -> bool:
     """重新读取任务状态，判断是否已被用户取消。
 
@@ -999,13 +983,6 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
                 None,
             )
             template_profile = TemplateProfile()
-        # 经验模板库按任务快照加载；文本维度关闭时没有匹配点，直接跳过
-        template_library = (
-            _load_template_library(db, task, task_thresholds)
-            if Dimension.TEXT.value in dimensions
-            else None
-        )
-        template_hits: dict[str, int] = {}
         if Dimension.TEXT.value in dimensions:
             for company in companies:
                 _log(
@@ -1063,8 +1040,6 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
                     text_rules,
                     template_profile,
                     forensic_context=forensic_context,
-                    template_library=template_library,
-                    template_hits=template_hits,
                     semantic_provider=semantic_provider,
                     semantic_config=semantic_config,
                 )
@@ -1085,10 +1060,6 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
         # 此时不应继续证据聚类、价格阶段或把任务改写成完成态。
         if _cancelled(db, task):
             return task
-
-        if template_hits:
-            template_service.bump_hits(db, template_hits)
-            db.commit()
 
         # 所有企业组合的证据都落库后再聚类：线索要跨「同一组合内的多条证据」计算，
         # 不能放在 _run_pair 里逐条判断。
@@ -1280,11 +1251,6 @@ def _run_pair(
     template_profile: TemplateProfile | None = None,
     record_progress: bool = True,
     forensic_context: dict | None = None,
-    template_library=None,
-    # 模板命中计数由调用方持有并在任务结束时批量写回，因此逐组累加的是同一个 dict。
-    # 必须显式传入：此前这里直接引用外层局部变量，只在「恰好有模板命中」时抛
-    # NameError，异常又被 per-pair 的兜底捕获，表现为整组静默失败。
-    template_hits: dict[str, int] | None = None,
     # 语义查重：由 run_task / retry_pair 在准备阶段构造，逐组复用。
     semantic_provider=None,
     semantic_config: dict | None = None,
@@ -1357,14 +1323,7 @@ def _run_pair(
             tender_baseline,
             thresholds=thresholds,
             template=template_profile,
-            library=template_library,
         )
-        # 模板命中的片段要计入片段统计；一次任务结束时批量写回
-        if template_hits is not None:
-            for draft in drafts:
-                fragment_id = draft.evidence_data.get("template_fragment_id")
-                if fragment_id:
-                    template_hits[fragment_id] = template_hits.get(fragment_id, 0) + 1
         excluded = [
             d
             for d in drafts
@@ -1921,24 +1880,6 @@ def _build_manual_price_snapshot(db: Session, project_id: str, companies: list[C
     return {"captured_at": utcnow().isoformat(), "entries": entries}
 
 
-def _build_template_snapshot(db: Session, project_id: str) -> dict:
-    """固化任务使用的模板库片段 id（全局 + 本项目）。"""
-    rows = db.scalars(
-        select(TemplateFragment).where(
-            TemplateFragment.revoked_at.is_(None),
-            or_(
-                TemplateFragment.scope == "global",
-                and_(
-                    TemplateFragment.scope == "project",
-                    TemplateFragment.project_id == project_id,
-                ),
-            ),
-        )
-    )
-    ids = [row.id for row in rows]
-    return {"captured_at": utcnow().isoformat(), "fragment_ids": ids}
-
-
 def _ensure_price_snapshot(
     db: Session,
     task: AnalysisTask,
@@ -2262,13 +2203,6 @@ def retry_pair(db: Session, task: AnalysisTask, pair: ComparisonPair) -> Compari
             None,
         )
         template_profile = TemplateProfile()
-    # 经验模板库来自任务快照，重试时同样复用，保证同一任务前后一致
-    template_library = (
-        _load_template_library(db, task, thresholds)
-        if Dimension.TEXT.value in task.analysis_config.get("dimensions", ALL_DIMENSIONS)
-        else None
-    )
-    template_hits: dict[str, int] = {}
     # 单组重试同样按当前生效配置启用语义召回；默认关闭时零额外开销。
     semantic_config, semantic_provider = _prepare_semantic_engine(
         db, task, task.analysis_config.get("dimensions", ALL_DIMENSIONS)
@@ -2306,17 +2240,12 @@ def retry_pair(db: Session, task: AnalysisTask, pair: ComparisonPair) -> Compari
         template_profile,
         record_progress=False,
         forensic_context=forensic_context,
-        template_library=template_library,
-        # 单组重试同样累加模板命中，否则重试过的组合不会计入片段使用次数
-        template_hits=template_hits,
         semantic_provider=semantic_provider,
         semantic_config=semantic_config,
     )
     # 只重算本组合的聚类，其他组合不受影响
     assign_clusters(db, task.id, pair_ids=[pair.id])
     _apply_price_risk_to_pairs(db, task)
-    if template_hits:
-        template_service.bump_hits(db, template_hits)
 
     pairs = list(
         db.scalars(select(ComparisonPair).where(ComparisonPair.analysis_task_id == task.id))

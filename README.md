@@ -197,7 +197,7 @@ cd backend
 
 测试覆盖：端到端种子流程（解析 → 3 组比对 → 三级证据 → Excel 导出）、审核记录追加、20 家企业上限、文本规范化偏移映射；文本引擎的结构化分块、MinHash/LSH 召回、Jaccard/有效相似度、招标文件基准排除、局部对齐与块对结果入库；以及系统级模块——工作台防重复计数与待办、证据编号与详情、按线索审核、规则版本生命周期与阈值真正生效、操作日志、用户管理与管理员鉴权。
 
-新增覆盖（`pytest` 共 261 项）：迁移脚本与模型一致性（`test_migrations.py`）、报价导入与快照优先级（`test_price_quotes.py`）、尾数参数与大小写一致性（`test_price_rules.py`）、证据聚类边界（`test_clusters.py`）、单级审核与按线索审核（`test_review_workflow.py`）、证据编号与详情（`test_evidence_code.py`）、结构指纹与错字一致性（`test_structure.py`）、经验模板库（`test_template_library.py`）、跨任务对比（`test_task_diff.py`）、QA 报告（`prd_kimi_test.md`）缺陷回归（`test_qa_1117_regressions.py`）：退出登录令牌吊销、重复分析只看最新任务、千分位/表格合计行报价识别（含「分项在合计之前」的布局）、合计候选矛盾时标记待确认、统一社会信用代码校验位、封面字段雷同降级、关键岗位范围参数生效、取整尾数不报异常、招标正文变化后旧任务标记基准过期、报价清单展示自动识别金额；第三轮 QA 回归（`test_qa_test3_regressions.py`）；项目权限（`test_project_access.py`）、价格矩阵（`test_price_matrix.py`）、单家价格文件（`test_company_price_file.py`）、模板命中计数（`test_template_hits_regression.py`）。
+新增覆盖（`pytest` 共 486 项）：迁移脚本与模型一致性（`test_migrations.py`）、报价导入与快照优先级（`test_price_quotes.py`）、尾数参数与大小写一致性（`test_price_rules.py`）、证据聚类边界（`test_clusters.py`）、单级审核与按线索审核（`test_review_workflow.py`）、证据编号与详情（`test_evidence_code.py`）、结构指纹与错字一致性（`test_structure.py`）、跨任务对比（`test_task_diff.py`）、QA 报告（`prd_kimi_test.md`）缺陷回归（`test_qa_1117_regressions.py`）：退出登录令牌吊销、重复分析只看最新任务、千分位/表格合计行报价识别（含「分项在合计之前」的布局）、合计候选矛盾时标记待确认、统一社会信用代码校验位、封面字段雷同降级、关键岗位范围参数生效、取整尾数不报异常、招标正文变化后旧任务标记基准过期、报价清单展示自动识别金额；第三轮 QA 回归（`test_qa_test3_regressions.py`）；项目权限（`test_project_access.py`）、价格矩阵（`test_price_matrix.py`）、单家价格文件（`test_company_price_file.py`）。
 
 ---
 
@@ -268,7 +268,7 @@ GET  /api/v1/projects/{project_id}/events?ticket=<scoped_ticket>
 - **账号身份**：每个账号有用户名、工号、邮箱三项。**登录只认工号或邮箱**（邮箱不区分大小写）；用户名仅作展示，**允许重复**（同名同事）。工号与邮箱**至少填一项**、各自唯一且互不重复；用户管理页可以修改这三项，清空后仍需满足「至少一项」。
 - **角色只有两种**：管理员（可进入系统配置 / 审计日志 / 用户管理）与用户（只做业务）。原先「项目分析人员 / 风险审核人员」的区分已取消，审核权限不再由角色决定，而是按证据逐一审核。
 - **自助修改密码**：侧边栏账户区的盾牌按钮可改自己的密码（需原密码）。改密后令牌版本号递增，旧会话立即失效。仍使用部署初始口令的账号登录后会被强制引导改密。
-- **项目彻底删除**：删除项目默认是软删除（原始资料保留，便于恢复）；勾选「同时彻底删除全部资料」并输入项目名称确认后，磁盘文件、解析文本、分析任务、证据与审核记录、报价、项目级模板片段一并物理删除，审计日志保留删除动作本身。
+- **项目彻底删除**：删除项目默认是软删除（原始资料保留，便于恢复）；勾选「同时彻底删除全部资料」并输入项目名称确认后，磁盘文件、解析文本、分析任务、证据与审核记录、报价以及历史模板片段残留数据一并物理删除，审计日志保留删除动作本身。
 
 ### 5.3.1 第三轮 QA（`prd_kimi_test3.md`）修复说明
 
@@ -481,7 +481,6 @@ Bid_Inspection/
 - **BR-18** 检测规则修改生成新版本，旧版本转 `archived` 保留；生效需要管理员权限 + 生效确认。
 - **BR-19** 分析任务启动时固化规则版本与阈值快照，运行期从快照取阈值，规则后续变更不影响历史任务。
 - **BR-20** 人工报价（导入/补录）优先于正文自动识别；两者都在任务启动/首次运行时固化进 `analysis_config.price_snapshot`，之后改报价不影响历史任务。
-- **BR-21** 只有「正常 / 排除」的结论才能同时记为模板；模板片段限 30～200 字，超长雷同不得被模板吞掉。
 - **BR-22** 审核是单级的：一次审核即结论，不要求第二位审核人复核。
 - **BR-23** 证据聚类只在同一企业组合内进行，`cluster_id` 由块对派生，重跑可复现。
 - **BR-24** 项目默认只对创建者与系统管理员可见；不可见的项目在列表里不出现、直连详情返回 404（与「不存在」一致，避免探测）。
@@ -513,13 +512,13 @@ app_user
 detection_rule_version      # 检测规则版本：按维度存参数快照，旧版本转 archived 保留
 price_quote                 # 人工确认的投标报价（版本化，旧版本保留）
 price_item                  # 价格 Excel 导入的清单分项单价（按清单项规范化对齐）
-template_fragment           # 经验模板库：审核人确认的行业范本片段
+template_fragment           # 历史表：经验模板库已下线，仅保留彻底删除项目时的残留清理
 project_member              # 项目授权：user × project → viewer/reviewer/manager
 ```
 
 `comparison_evidence` 新增线索列 `cluster_id/cluster_size/cluster_index/cluster_lead_id`；
 分派列 `assignee_id/assigned_at` 已随审核页删除（迁移 `0009`）。
-`analysis_task.template_snapshot` 固化任务使用的模板片段 id。
+`analysis_task.template_snapshot` 为经验模板库下线前保留的历史字段。
 `app_user` 的身份字段为 `username`（可重复，仅展示）/ `employee_no`（唯一，可空）/ `email`（唯一、小写，可空），登录只认后两项。
 `project` 记录 `created_by`（创建者即项目管理者），`project.deleted_at` 为软删除标记。
 表结构由 Alembic 管理（`backend/alembic/`），当前版本链为
@@ -549,7 +548,7 @@ project_member              # 项目授权：user × project → viewer/reviewer
 | 实时 | `POST /projects/{id}/events/ticket`、`GET /projects/{id}/events?ticket=`（SSE，见 §4） |
 | 分析 | `GET /projects/{id}/analysis/prepare`、`POST /projects/{id}/analysis/tasks`、`GET /projects/{id}/tasks`、`GET /tasks/{id}`、`POST /tasks/{id}/cancel`、`POST /projects/{id}/analysis-tasks/{task_id}/cancel`（推荐）、`POST /tasks/{id}/pairs/{pairId}/retry` |
 | 结果 | `GET /projects/{id}/results/overview`、`GET /pairs/{id}`、`GET /pairs/{id}/evidences`（证据 + 默认上下文，分页）、`GET /evidences/{id}`、`GET /evidences/{id}/context`（按需扩展上下文） |
-| 审核 | `POST /evidences/{id}/review`（支持 `learn_as_template`）、`GET /evidences/{id}`（`include_code=true` 附带证据编号） |
+| 审核 | `POST /evidences/{id}/review`、`GET /evidences/{id}`（`include_code=true` 附带证据编号） |
 | 对比 | `GET /projects/{id}/tasks/{task_id}/diff?against=` |
 | 报告 | `GET /projects/{id}/reports/excel`、`GET /pairs/{id}/reports/excel`（单组合证据导出） |
 
@@ -679,19 +678,7 @@ rsid 均在解析时一次性抽取（`services/document_metadata.py`、`service
   - 短命中（<40 字）本就不成立文本证据，这正是该维度要覆盖的盲区。
   - 同一错误写法在本批次 ≥3 家企业出现时视为行业通病，只记录不抬风险。
 
-### 9.10 经验模板库
-
-审核「排除」时勾选「同时记为模板」，系统会学习**命中片段**（不是整块）：
-
-- 只存 30～200 字的片段；过长（整段雷同是铁证）与过短（不足以区分）都会被拒绝；
-- 片段按 `scope` 区分：`project` 只对本项目生效，`global` 需管理员；
-- 匹配用「Shingle 倒排 + 包含度 ≥0.8」，双侧都要命中；
-- 片段 id 在任务启动时固化进 `analysis_task.template_snapshot`，撤销后旧任务不受影响（新任务不再命中）；
-- 命中统计在任务结束时批量累加，不逐条写。
-
-这条闭环让误报率随使用下降，也是后续算法评测工作台的数据来源。
-
-### 9.11 跨任务结果对比
+### 9.10 跨任务结果对比
 
 `GET /projects/{id}/tasks/{task_id}/diff` 比较同一项目的两个任务，输出四块：
 
@@ -702,7 +689,7 @@ rsid 均在解析时一次性抽取（`services/document_metadata.py`、`service
 
 只比较风险等级，不把「新任务里证据一律回到待审核」当成变化，否则每次对比都会刷屏。
 
-### 9.12 存储
+### 9.11 存储
 
 `storage/base.py` 定义存储接口，当前为本地卷 `/data/storage`。替换 MinIO 时实现同一接口即可，业务层只使用 `storage_key`。
 

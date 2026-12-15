@@ -19,7 +19,6 @@ def _write_review(
     comment: str | None,
     reviewer: User,
     *,
-    template_fragment_id: str | None = None,
     action: str = "evidence.review",
 ) -> ReviewRecord:
     """写一条审核记录的**唯一入口**（单条 / 批量 / 按线索都走这里）。
@@ -34,7 +33,6 @@ def _write_review(
         old_status=evidence.review_status,
         new_status=new_status,
         comment=comment,
-        template_fragment_id=template_fragment_id,
     )
     db.add(record)
     evidence.review_status = new_status
@@ -56,8 +54,6 @@ def apply_review(
     new_status: str,
     comment: str | None,
     reviewer: User,
-    *,
-    template_fragment_id: str | None = None,
 ) -> ComparisonEvidence:
     _write_review(
         db,
@@ -65,7 +61,6 @@ def apply_review(
         new_status,
         comment,
         reviewer,
-        template_fragment_id=template_fragment_id,
     )
     db.commit()
     db.refresh(evidence)

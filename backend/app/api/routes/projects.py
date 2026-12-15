@@ -10,7 +10,6 @@ from app.models import (
     OriginalFile,
     Project,
     ProjectMember,
-    TemplateFragment,
     User,
 )
 from app.models.base import utcnow
@@ -25,7 +24,6 @@ from app.schemas.project import (
     ProjectMemberUpdate,
     ProjectShareRequest,
     ProjectUpdate,
-    TemplateRevokeRequest,
 )
 from app.services import (
     access_service,
@@ -33,7 +31,6 @@ from app.services import (
     project_service,
     project_share_service,
     results_service,
-    template_service,
 )
 
 router = APIRouter(prefix="/projects", tags=["projects"])
@@ -229,7 +226,7 @@ def delete_project(
     便于误删恢复与事后追溯。
 
     ``purge=true`` 时执行物理删除：磁盘文件、页面与文本块、证据与审核记录、
-    分析任务、企业、报价、项目级模板片段一起清除，**不可恢复**。审计日志保留
+    分析任务、企业、报价以及历史模板片段残留数据一起清除，**不可恢复**。审计日志保留
     删除动作本身，用于回答「谁在什么时候彻底删除了哪个项目」。
     """
     project = get_project_for(db, project_id, user, access_service.MANAGE)
@@ -282,78 +279,6 @@ def project_dashboard(
         "stats": stats,
         "recent_tasks": results_service.task_history(db, project.id)[:5],
     }
-
-
-# --------------------------------------------------------------------------- 项目模板库
-
-
-def _template_payload(fragment: TemplateFragment) -> dict:
-    return {
-        "id": fragment.id,
-        "normalized_text": fragment.normalized_text,
-        "char_count": fragment.char_count,
-        "hit_count": fragment.hit_count,
-        "last_hit_at": fragment.last_hit_at,
-        "created_at": fragment.created_at,
-        "revoked_at": fragment.revoked_at,
-        "revoke_reason": fragment.revoke_reason,
-        "source_evidence_id": fragment.source_evidence_id,
-    }
-
-
-@router.get("/{project_id}/templates")
-def list_project_templates(
-    project_id: str,
-    include_revoked: bool = Query(default=False, description="是否包含已撤销片段"),
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-) -> dict:
-    """项目级经验模板片段列表。
-
-    严格限定 ``scope == "project"`` 且 ``project_id == 当前项目``：全局模板与
-    其他项目的片段都不在这里出现，避免跨项目数据泄露。
-    """
-    project = get_project_for(db, project_id, user)
-    query = select(TemplateFragment).where(
-        TemplateFragment.scope == "project",
-        TemplateFragment.project_id == project.id,
-    )
-    if not include_revoked:
-        query = query.where(TemplateFragment.revoked_at.is_(None))
-    fragments = list(
-        db.scalars(query.order_by(TemplateFragment.created_at.desc()))
-    )
-    return {"items": [_template_payload(item) for item in fragments]}
-
-
-@router.post("/{project_id}/templates/{fragment_id}/revoke")
-def revoke_project_template(
-    project_id: str,
-    fragment_id: str,
-    payload: TemplateRevokeRequest | None = None,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-) -> dict:
-    """撤销项目内的一条模板片段。
-
-    跨项目或全局片段一律按「不存在」处理（404），既不泄露片段是否存在，
-    也保证任何撤销操作都被限制在所属 ``project_id`` 内。
-    """
-    project = get_project_for(db, project_id, user, access_service.REVIEW)
-    fragment = db.get(TemplateFragment, fragment_id)
-    if (
-        fragment is None
-        or fragment.scope != "project"
-        or fragment.project_id != project.id
-    ):
-        raise HTTPException(404, "模板片段不存在")
-    reason = (payload.reason if payload else None) or None
-    if reason:
-        reason = reason.strip() or None
-    template_service.revoke_fragment(db, fragment, user, reason)
-    db.commit()
-    db.refresh(fragment)
-    return _template_payload(fragment)
 
 
 # --------------------------------------------------------------------------- 项目权限

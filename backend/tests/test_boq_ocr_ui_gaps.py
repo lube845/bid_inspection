@@ -1,4 +1,4 @@
-"""Batch 1 后端能力：价格规则参数、项目模板库、清单比例浮动、总价汇总校验、OCR 表格重建。"""
+"""Batch 1 后端能力：价格规则参数、清单比例浮动、总价汇总校验、OCR 表格重建。"""
 
 from __future__ import annotations
 
@@ -22,8 +22,6 @@ from app.models import (
     ComparisonPair,
     PriceItem,
     Project,
-    TemplateFragment,
-    User,
 )
 from app.schemas.analysis import StartAnalysisRequest  # noqa: F401  (保持依赖顺序)
 from app.services import (
@@ -47,14 +45,6 @@ def _xlsx(rows: list[list]) -> bytes:
     buffer = io.BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
-
-
-def _login(client, username="admin", password="admin123"):
-    response = client.post(
-        "/api/v1/auth/login", json={"username": username, "password": password}
-    )
-    assert response.status_code == 200, response.text
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
 # --------------------------------------------------------------------------- 任务 1
@@ -116,126 +106,6 @@ def test_price_rule_validation_accepts_boundaries(db):
         {"price": {"params": {"price_proportional_min_shared": 1}}}
     )
     assert thresholds["price_proportional_min_shared"] == 1
-
-
-# --------------------------------------------------------------------------- 任务 2
-
-
-def _fragment(db, project_id, text, *, scope="project", revoked=False):
-    fragment = TemplateFragment(
-        scope=scope,
-        project_id=project_id,
-        normalized_text=text,
-        content_hash=f"hash-{text}",
-        shingle_size=3,
-        shingle_hashes=[1, 2, 3],
-        char_count=len(text),
-        source_evidence_id="evidence-1",
-    )
-    if revoked:
-        from app.models.base import utcnow
-
-        fragment.revoked_at = utcnow()
-        fragment.revoke_reason = "历史原因"
-    db.add(fragment)
-    db.commit()
-    return fragment
-
-
-def test_project_templates_are_isolated_and_revocable(db):
-    from fastapi.testclient import TestClient
-
-    from app.main import app
-
-    p1 = Project(project_name="项目一")
-    p2 = Project(project_name="项目二")
-    db.add_all([p1, p2])
-    db.commit()
-    f1 = _fragment(db, p1.id, "项目一的行业范本片段")
-    f2 = _fragment(db, p2.id, "项目二的行业范本片段")
-    revoked = _fragment(db, p1.id, "项目一已撤销片段", revoked=True)
-    global_fragment = _fragment(db, None, "全局片段", scope="global")
-
-    with TestClient(app) as client:
-        headers = _login(client)
-
-        listing = client.get(f"/api/v1/projects/{p1.id}/templates", headers=headers)
-        assert listing.status_code == 200, listing.text
-        ids = {item["id"] for item in listing.json()["items"]}
-        assert ids == {f1.id}
-        # 其他项目、全局片段与已撤销片段都不出现
-        assert f2.id not in ids
-        assert global_fragment.id not in ids
-        assert revoked.id not in ids
-
-        with_revoked = client.get(
-            f"/api/v1/projects/{p1.id}/templates?include_revoked=true", headers=headers
-        )
-        assert {item["id"] for item in with_revoked.json()["items"]} == {f1.id, revoked.id}
-
-        revoked_response = client.post(
-            f"/api/v1/projects/{p1.id}/templates/{f1.id}/revoke",
-            json={"reason": "行业通用条款"},
-            headers=headers,
-        )
-        assert revoked_response.status_code == 200, revoked_response.text
-        assert revoked_response.json()["revoke_reason"] == "行业通用条款"
-        db.expire_all()
-        assert db.get(TemplateFragment, f1.id).revoked_at is not None
-
-        # 跨项目撤销与全局片段一律按不存在处理
-        assert (
-            client.post(
-                f"/api/v1/projects/{p1.id}/templates/{f2.id}/revoke", headers=headers
-            ).status_code
-            == 404
-        )
-        assert (
-            client.post(
-                f"/api/v1/projects/{p1.id}/templates/{global_fragment.id}/revoke",
-                headers=headers,
-            ).status_code
-            == 404
-        )
-
-
-def test_project_template_revoke_requires_review_permission(db):
-    from fastapi.testclient import TestClient
-
-    from app.core.security import hash_password
-    from app.main import app
-
-    project = Project(project_name="只读项目")
-    db.add(project)
-    db.commit()
-    fragment = _fragment(db, project.id, "只读项目片段")
-    db.add(
-        User(
-            username="outsider",
-            employee_no="O001",
-            password_hash=hash_password("secret"),
-            display_name="外部用户",
-            role="user",
-        )
-    )
-    db.commit()
-
-    with TestClient(app) as client:
-        headers = _login(client, "O001", "secret")
-        # 无权查看项目时按不可见处理
-        assert (
-            client.get(
-                f"/api/v1/projects/{project.id}/templates", headers=headers
-            ).status_code
-            == 404
-        )
-        assert (
-            client.post(
-                f"/api/v1/projects/{project.id}/templates/{fragment.id}/revoke",
-                headers=headers,
-            ).status_code
-            == 404
-        )
 
 
 # --------------------------------------------------------------------------- 任务 3

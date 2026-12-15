@@ -15,7 +15,7 @@
   一条连续片段，避免同一段雷同被 400 字分块切碎。
 
 兼容保留：``TextIndex`` 的候选召回接口、``build_text_evidences`` 的证据结构、
-批次共同模板（``template.py``）与经验模板库、聚类所需的 chunk 元数据。
+批次共同模板（``template.py``）与聚类所需的 chunk 元数据。
 """
 
 from __future__ import annotations
@@ -831,8 +831,6 @@ def build_text_evidences(
     *,
     thresholds: dict | None = None,
     template: "TemplateProfile | None" = None,
-    library=None,
-    library_ratio: float = 0.8,
 ) -> list[EvidenceDraft]:
     """把匹配结果转成统一的 EvidenceDraft。
 
@@ -909,18 +907,6 @@ def build_text_evidences(
             )
         )
         template_source = "batch" if excluded_by_template else ""
-        template_fragment_id = None
-        template_ratio = None
-        if library is not None and match.matched_chars < template_max_chars:
-            hit = library.matches(match.text)
-            if hit is not None:
-                other = library.matches(match.text_b)
-                if other is None:
-                    hit = None
-            if hit is not None:
-                template_fragment_id, template_ratio = hit
-                excluded_by_template = True
-                template_source = "library"
 
         cover_only = _cover_only(match.text) and _cover_only(match.text_b)
         # 兼容旧证据字段：公共内容的原文排除范围与招标文件来源
@@ -997,8 +983,6 @@ def build_text_evidences(
                 "repetition": match.repetition,
                 "excluded_by_template": excluded_by_template,
                 "template_source": template_source,
-                "template_fragment_id": template_fragment_id,
-                "template_ratio": template_ratio,
                 "template_presence": (
                     template.presence.get(match.chunk_a.chunk_id, 1)
                     if template is not None

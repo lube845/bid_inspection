@@ -728,12 +728,16 @@ function openDeleteProject(btn) {
       <label class="small" style="display:flex;align-items:flex-start;gap:8px;cursor:pointer">
         <input type="checkbox" id="delete-purge" style="margin-top:3px" />
         <span><strong>同时彻底删除全部资料</strong>（不可恢复）<br>
-          <span class="muted">勾选后会一并清除磁盘上的原始文件、解析文本、分析任务、证据与审核记录、报价与模板片段。
+          <span class="muted">勾选后会一并清除磁盘上的原始文件、解析文本、分析任务、证据与审核记录、报价等。
           不勾选则只从列表与统计中移除，原始资料仍保留在数据库中，便于误删恢复。</span></span>
       </label>
       <div id="delete-purge-confirm" hidden style="margin-top:12px">
         <label class="small" for="delete-confirm-name">请输入项目名称以确认彻底删除</label>
-        <input id="delete-confirm-name" placeholder="${esc(projectName)}" />
+        <div class="row" style="gap:8px;margin-top:6px">
+          <input id="delete-confirm-name" placeholder="${esc(projectName)}" style="flex:1;min-width:0" />
+          <button type="button" class="btn small" id="delete-fill-name">一键填入</button>
+        </div>
+        <div class="small muted" style="margin-top:6px">点击「一键填入」会复制项目名称并填入上方输入框。</div>
       </div>
       <div id="delete-error" class="form-error" hidden></div>`,
     footer: `<button type="button" class="btn" data-close>取消</button>
@@ -741,12 +745,35 @@ function openDeleteProject(btn) {
   });
   const purgeBox = $("#delete-purge", modal.root);
   const confirmWrap = $("#delete-purge-confirm", modal.root);
+  const nameInput = $("#delete-confirm-name", modal.root);
+  const submitBtn = $("#delete-submit", modal.root);
+  const syncConfirmState = () => {
+    const typed = (nameInput?.value || "").trim();
+    if (submitBtn) submitBtn.disabled = purge && typed !== projectName;
+    if (!purge || typed === projectName) {
+      const box = $("#delete-error", modal.root);
+      if (box) { box.hidden = true; box.textContent = ""; }
+    }
+  };
   purgeBox?.addEventListener("change", () => {
     purge = purgeBox.checked;
     confirmWrap.hidden = !purge;
-    const submit = $("#delete-submit", modal.root);
-    if (submit) submit.textContent = purge ? "彻底删除" : "删除";
+    if (submitBtn) submitBtn.textContent = purge ? "彻底删除" : "删除";
+    syncConfirmState();
   });
+  nameInput?.addEventListener("input", syncConfirmState);
+  $("#delete-fill-name", modal.root)?.addEventListener("click", () => {
+    if (!nameInput) return;
+    nameInput.value = projectName;
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    nameInput.focus();
+    try {
+      const copied = navigator.clipboard?.writeText(projectName);
+      if (copied && typeof copied.catch === "function") copied.catch(() => {});
+    } catch (_) { /* 非安全上下文或浏览器不支持剪贴板时静默忽略 */ }
+    toast("已复制并填入项目名称", "info");
+  });
+  syncConfirmState();
   $("#delete-submit", modal.root)?.addEventListener("click", (event) => {
     const button = event.currentTarget;
     const fail = (message) => {
@@ -989,7 +1016,6 @@ async function renderProject(projectId, tab, options = {}) {
         <div class="sub">${esc(project.project_code || "无项目编号")} · 创建于 ${fmtDate(project.created_at)} · ${pill(project.status, projectStatusLabel(project))}</div>
       </div>
       <div class="row">
-        <button class="btn" id="open-template-library" title="查看本项目已学习的经验模板片段">${icon("layers")}经验模板库</button>
         ${canManage ? `<button class="btn" id="share-project-top">${icon("users")}分享项目</button>` : ""}
         ${canManage ? `<button class="btn" id="edit-project">${icon("edit")}编辑项目</button>` : ""}
         ${canManage
@@ -1003,11 +1029,6 @@ async function renderProject(projectId, tab, options = {}) {
     <div id="tab-content">${skeletonPage(3)}</div>`;
 
   $("#edit-project")?.addEventListener("click", () => openEditProject(project));
-  /* 项目级经验模板入口：列表仅限当前项目；撤销按钮按审批权限显隐 */
-  $("#open-template-library")?.addEventListener("click", () => window.BidUI.openTemplateLibraryModal({
-    project, api, openModal, toast, withBusy,
-    canReview: Boolean(perms?.can_review),
-  }));
   /* 页头直接开分享弹窗：权限页签在末尾，入口不好找 */
   $("#share-project-top")?.addEventListener("click", async () => {
     const data = perms || await api(`/projects/${projectId}/permissions`);
