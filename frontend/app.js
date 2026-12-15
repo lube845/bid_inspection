@@ -367,7 +367,7 @@ function closeEventStream() {
 /* 打开项目事件流：EventSource 无法设置请求头，改用限定到项目的短期票据 */
 async function openEventStream(projectId, onSnapshot, onError) {
   closeEventStream();
-  if (!state.token) return null;
+  if (!state.authenticated) return null;
   let ticket;
   try {
     const data = await api(`/projects/${projectId}/events/ticket`, { method: "POST" });
@@ -4684,7 +4684,9 @@ function openRuleVersionModal(dimension, data, container) {
           problems.push(`「${label}」应在 ${bound.min}–${bound.max} 之间`);
         }
       } else if (input.dataset.kind === "list") {
-        if (!Array.isArray(payload[key]) || payload[key].length === 0) {
+        /* 关键岗位范围留空 = 不筛选；常见取整尾数允许清空 */
+        const optionalList = key === "key_positions" || key === "common_tail_values";
+        if (!optionalList && (!Array.isArray(payload[key]) || payload[key].length === 0)) {
           problems.push(`「${label}」至少填写一项`);
         }
       }
@@ -4718,10 +4720,14 @@ function openRuleVersionModal(dimension, data, container) {
   const testBtn = $("#rule-ocr-test", modal.root);
   testBtn?.addEventListener("click", () => withBusy(testBtn, async () => {
     const values = collect();
+    const secretOrEmpty = (value) => (value === RULE_SECRET_MASK ? "" : (value || ""));
     try {
       const result = await api("/system/ocr/test", {
         method: "POST",
-        body: { api_key: values.baidu_api_key || "", secret_key: values.baidu_secret_key || "" },
+        body: {
+          api_key: secretOrEmpty(values.baidu_api_key),
+          secret_key: secretOrEmpty(values.baidu_secret_key),
+        },
       });
       toast(result.message, "success");
     } catch (error) { toast(error.message, "error"); }

@@ -98,11 +98,13 @@ def test_ocr_connection(
         endpoint = str(config.get("ocr_endpoint") or "").strip()
         if not endpoint:
             raise HTTPException(400, "外部 OCR 未配置 OCR_ENDPOINT")
-        return {"ok": True, "message": f"外部 OCR 端点已配置：{endpoint}", "token_preview": ""}
-    api_key = (payload.api_key or "").strip() or str(config.get("baidu_api_key") or "")
-    secret_key = (payload.secret_key or "").strip() or str(
-        config.get("baidu_secret_key") or ""
-    )
+        return {
+            "ok": True,
+            "message": f"外部 OCR 端点已配置：{_safe_endpoint(endpoint)}",
+            "token_preview": "",
+        }
+    api_key = _resolve_secret(payload.api_key, config.get("baidu_api_key"))
+    secret_key = _resolve_secret(payload.secret_key, config.get("baidu_secret_key"))
     try:
         token = ocr.fetch_access_token(
             api_key, secret_key, timeout=20, force=payload.refresh
@@ -141,7 +143,7 @@ def test_semantic_connection(
     config = rule_service.active_semantic_config(db)
     endpoint = options.endpoint.strip() or str(config.get("semantic_endpoint") or "").strip()
     model = options.model.strip() or str(config.get("semantic_model") or "").strip()
-    api_key = options.api_key.strip() or str(config.get("semantic_api_key") or "").strip()
+    api_key = _resolve_secret(options.api_key, config.get("semantic_api_key"))
     timeout = int(
         options.timeout_seconds
         or config.get("semantic_timeout_seconds")
@@ -222,8 +224,8 @@ def create_rule_version(
         record.id,
         user,
         {"dimension": record.dimension, "version_no": record.version_no},
-        before=record.previous_params,
-        after=record.params,
+        before=rule_service.mask_params(record.previous_params),
+        after=rule_service.mask_params(record.params),
         entity_name=f"{record.dimension} v{record.version_no}",
     )
     db.commit()
@@ -252,8 +254,8 @@ def activate_rule_version(
         record.id,
         user,
         {"dimension": record.dimension, "version_no": record.version_no, "activated": True},
-        before=record.previous_params,
-        after=record.params,
+        before=rule_service.mask_params(record.previous_params),
+        after=rule_service.mask_params(record.params),
         entity_name=f"{record.dimension} v{record.version_no}",
     )
     db.commit()
@@ -354,6 +356,14 @@ def runtime_metrics(
     return system_service.runtime_metrics(db)
 
 
+def _resolve_secret(value: str | None, saved: str | None) -> str:
+    """请求中的凭据为空或脱敏占位符时，回退使用数据库中已保存的值。"""
+    candidate = (value or "").strip()
+    if not candidate or candidate == rule_service.SECRET_MASK:
+        return str(saved or "").strip()
+    return candidate
+
+
 def _safe_endpoint(url: str) -> str:
     """脱敏 endpoint：即便误配成 ``https://user:pass@host`` 也不回传凭据。"""
     raw = (url or "").strip()
@@ -439,7 +449,7 @@ def test_storage_connection(
         "ok": True,
         "backend": "s3",
         "target": bucket,
-        "endpoint": endpoint,
+        "endpoint": _safe_endpoint(endpoint),
         "message": f"对象存储连接正常（Bucket：{bucket}）",
     }
 

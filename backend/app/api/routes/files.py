@@ -162,7 +162,7 @@ async def upload_company_files(
     user: User = Depends(get_current_user),
 ):
     company = get_company(db, company_id, user, access_service.MANAGE)
-    project = get_project(db, company.project_id)
+    project = get_project(db, company.project_id, user, access_service.MANAGE)
     try:
         result = await file_service.upload_files(
             db, project, company, FileKind.BID.value, files, actor=user

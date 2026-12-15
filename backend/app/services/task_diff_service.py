@@ -58,6 +58,8 @@ def task_diff(
         raise ValueError("分析任务不存在")
     if previous_task_id:
         previous = db.get(AnalysisTask, previous_task_id)
+        if previous is None or previous.project_id != project.id:
+            raise ValueError("对比目标分析任务不存在")
     else:
         previous = db.scalars(
             select(AnalysisTask)

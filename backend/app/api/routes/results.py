@@ -104,7 +104,7 @@ def task_diff(
     try:
         return results_service.task_diff(db, project, task_id, against)
     except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+        raise HTTPException(404, str(exc)) from exc
 
 
 @router.get("/pairs/{pair_id}")

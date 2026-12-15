@@ -838,7 +838,7 @@ def _prepare_semantic_engine(
     provider = build_semantic_provider(config)
     if isinstance(provider, NullSemanticProvider):
         _log(db, task, "语义查重已启用但提供方不可用，本次分析跳过语义召回", "warning")
-        return config, None
+        return {**config, "semantic_enabled": False}, None
     _log(
         db,
         task,
@@ -1320,7 +1320,11 @@ def _run_pair(
         # 二阶段语义召回：默认关闭时立即返回，不改变主链路任何行为。
         # 外部 Embedding 服务异常 / 超时只记录任务日志告警，绝不让整次分析失败。
         semantic_matches = []
-        if semantic_config and semantic_config.get("semantic_enabled"):
+        if (
+            semantic_config
+            and semantic_config.get("semantic_enabled")
+            and semantic_provider is not None
+        ):
             try:
                 semantic_matches = supplement_semantic_matches(
                     blocks_by_company.get(pair.company_a_id, []),

@@ -448,6 +448,30 @@ def list_logs(
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
+_SENSITIVE_LOG_KEYS = {
+    "baidu_api_key",
+    "baidu_secret_key",
+    "ocr_api_token",
+    "semantic_api_key",
+}
+_SECRET_MASK = "********"
+
+
+def _mask_log_secrets(value):
+    """历史审计日志兜底脱敏：避免旧记录里的凭据在日志页明文回传。"""
+    if isinstance(value, dict):
+        masked = {}
+        for key, item in value.items():
+            if key in _SENSITIVE_LOG_KEYS and str(item or "").strip():
+                masked[key] = _SECRET_MASK
+            else:
+                masked[key] = _mask_log_secrets(item)
+        return masked
+    if isinstance(value, list):
+        return [_mask_log_secrets(item) for item in value]
+    return value
+
+
 def log_payload(record: AuditLog) -> dict:
     payload = record.payload or {}
     result = payload.get("result") or "success"
@@ -466,8 +490,8 @@ def log_payload(record: AuditLog) -> dict:
         "result_label": RESULT_LABELS.get(result, result),
         "source": source,
         "source_label": SOURCE_LABELS.get(source, source),
-        "before": payload.get("before"),
-        "after": payload.get("after"),
+        "before": _mask_log_secrets(payload.get("before")),
+        "after": _mask_log_secrets(payload.get("after")),
         "message": payload.get("message"),
         "created_at": record.created_at,
     }
