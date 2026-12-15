@@ -510,7 +510,7 @@ async function route() {
       await renderWorkbench();
     } else if (path === "/risks") {
       /* 旧的「风险管理 / 审核队列」入口已删除：审核改在项目内完成。
-         带 project_id 的旧链接转到该项目的比对结果页，否则回项目列表。 */
+         带 project_id 的旧链接转到该项目的比对总览页，否则回项目列表。 */
       const legacyProject = params.get("project_id");
       setNav("projects");
       if (legacyProject) {
@@ -549,7 +549,7 @@ async function route() {
       /* 分析任务与启动已独立成「分析任务」标签页，旧的 ?tab=analysis&task= 链接自动转到分析任务 */
       let target = tab;
       if (target === "analysis" && params.get("task")) target = "task";
-      /* 项目内「审核」页已删除：旧链接统一落到比对结果页 */
+      /* 项目内「审核」页已删除：旧链接统一落到比对总览页 */
       if (target === "review") target = "results";
       await renderProject(match[1], target, {
         pairId: params.get("pair"),
@@ -807,7 +807,7 @@ const PROJECT_ROLE = { viewer: "查看", reviewer: "审批", manager: "管理" }
 /* 当前项目是否可写：查看者只能浏览，页面上所有写操作按钮都要隐藏 */
 const canEditProject = () => state.projectRole === "manager";
 const PROJECT_ROLE_HINT = {
-  viewer: "查看：看项目全部内容（含比对结果、价格比对、导出报告），不能审核、不能改任何资料",
+  viewer: "查看：看项目全部内容（含比对总览、价格比对、导出报告），不能审核、不能改任何资料",
   reviewer: "审批：在「查看」基础上，可审核证据、按线索审核",
   manager: "管理：在「审批」基础上，可改项目设置、增删企业、上传/解析/删除文件、导入报价、发起分析、分享给他人",
 };
@@ -972,8 +972,8 @@ async function renderProject(projectId, tab, options = {}) {
   const canManage = Boolean(perms?.can_manage);
   const tabs = [
     ["overview", "项目概览"], ["files", "文件管理"], ["parse", "解析中心"],
-    ["task", "分析任务"], ["analysis", "比对分析"],
-    ["results", "比对结果"], ["price-matrix", "价格比对"],
+    ["task", "分析任务"], ["results", "比对总览"], ["analysis", "比对分析"],
+    ["price-matrix", "价格比对"],
     ["report", "分析报告"], ["permissions", "权限管理"],
   ].filter(([key]) => {
     /* 管理类页签（文件/解析/任务/报价）对查看者仍然可见，只是写操作会 403；
@@ -2152,7 +2152,7 @@ async function renderTaskDetail(container, project, taskId) {
         <div class="row">
           ${isRunning ? `<button class="btn small danger" id="cancel-task">取消比对</button>` : ""}
           ${isDone ? `<a class="btn small" href="#/projects/${project.id}?tab=analysis">三栏比对</a>` : ""}
-          ${isDone ? `<a class="btn small primary" href="#/projects/${project.id}?tab=results">查看结果 →</a>` : ""}
+          ${isDone ? `<a class="btn small primary" href="#/projects/${project.id}?tab=results">查看比对总览 →</a>` : ""}
         </div>
       </div>
 
@@ -2316,14 +2316,22 @@ async function renderResults(container, project) {
   const staleReasons = data.stale_reasons || [];
   const staleBanner = data.is_stale ? `
     <div class="warn-box" style="margin-top:16px" role="alert">
-      <strong>本次比对结果已过期：</strong>${staleReasons.map(esc).join("；")}。
+      <strong>本次比对总览已过期：</strong>${staleReasons.map(esc).join("；")}。
       结果可只读查看，但已禁用导出；请重新比对后再引用。
       <div class="row small" style="margin-top:8px">
         <span class="spacer"></span>
         <a class="btn small primary" href="#/projects/${project.id}?tab=task">重新比对</a>
       </div>
     </div>` : "";
-  const pairRows = data.pairs.map((pair) => `
+  const riskRank = { high: 3, medium: 2, low: 1, none: 0 };
+  const evidenceCount = (pair) => num(pair.text_count) + num(pair.personnel_count)
+    + num(pair.price_count) + num(pair.file_count) + num(pair.metadata_count);
+  const sortedPairs = data.pairs.slice().sort((a, b) =>
+    (riskRank[b.overall_risk] || 0) - (riskRank[a.overall_risk] || 0)
+    || evidenceCount(b) - evidenceCount(a)
+    || num(b.weighted_similarity) - num(a.weighted_similarity)
+  );
+  const pairRows = sortedPairs.map((pair) => `
     <tr>
       <td class="cell-main"><a href="#/projects/${project.id}?tab=analysis&pair=${pair.pair_id}">${esc(pair.company_a)} ↔ ${esc(pair.company_b)}</a></td>
       <td class="num">${(num(pair.weighted_similarity) * 100).toFixed(1)}%</td>
@@ -2335,14 +2343,6 @@ async function renderResults(container, project) {
       <td>${riskPill(pair.overall_risk)}</td>
       <td><a class="btn small" href="#/projects/${project.id}?tab=analysis&pair=${pair.pair_id}">三栏查看</a></td>
     </tr>`).join("");
-  const top = data.top_evidences.map((evidence) => `
-    <div class="evidence-item">
-      <div class="row">${evidence.evidence_type === "text" ? "" : `<span class="pill ${esc(evidence.severity)}">${RISK[evidence.severity] || "无"}</span>`}
-        <span class="small muted">${TYPE[evidence.evidence_type] || evidence.evidence_type} · ${esc(evidence.companies.join("、"))}</span>
-        <span class="spacer"></span><span class="pill">${REVIEW[evidence.review_status] || evidence.review_status}</span></div>
-      <div class="summary">${esc(evidence.summary)}</div>
-      <div class="meta">${evidence.pair_id ? `<a href="#/projects/${project.id}?tab=analysis&pair=${evidence.pair_id}&evidence=${evidence.id}">进入三栏复核 →</a>` : `<button type="button" class="link-btn" data-evidence-detail="${esc(evidence.id)}">查看详情与审核 →</button>`}</div>
-    </div>`).join("") || `<div class="empty">暂无证据</div>`;
 
   const priceWarning = priceMissing > 0 ? `
     <div class="warn-box" style="margin-top:16px" role="alert">
@@ -2362,124 +2362,15 @@ async function renderResults(container, project) {
     ${priceWarning}
     ${staleBanner}
     ${riskGraphCard(project, graph)}
-    ${(data.tasks || []).length > 1 ? `<div class="card" style="margin-top:16px" id="task-diff-card">
-      <div class="row" style="justify-content:space-between">
-        <h2 style="margin:0">与上次分析对比</h2>
-        <button class="btn small" id="task-diff-open">查看变化</button>
-      </div>
-      <div id="task-diff-body" style="margin-top:12px"></div>
-    </div>` : ""}
-    <div class="card" style="margin-top:16px">
-      <div class="row" style="justify-content:space-between">
-        <h2 style="margin:0">企业组合矩阵</h2>
-        <div class="small muted">风险分布：高 ${num(stats.risk_distribution.high)} · 中 ${num(stats.risk_distribution.medium)} · 低 ${num(stats.risk_distribution.low)} · 无 ${num(stats.risk_distribution.none)}</div>
-      </div>
-      <div class="matrix" style="margin-top:12px">
-        ${data.matrix.map((pair) => `
-          <a class="matrix-cell" href="#/projects/${project.id}?tab=analysis&pair=${pair.pair_id}" aria-label="查看 ${esc(pair.company_a)} 与 ${esc(pair.company_b)} 的比对证据">
-            <div class="pair">${esc(pair.company_a)} ↔ ${esc(pair.company_b)}</div>
-            <div class="meta">${[
-              `加权相似度 ${(num(pair.weighted_similarity) * 100).toFixed(1)}%`,
-              `最高 ${(num(pair.max_similarity) * 100).toFixed(1)}%`,
-              `文本 ${pair.text_count}`,
-              `人员 ${pair.personnel_count}`,
-              `价格 ${pair.price_count}`,
-              pair.file_count ? `文件指纹 ${pair.file_count}` : "",
-              pair.metadata_count ? `元数据 ${pair.metadata_count}` : "",
-            ].filter(Boolean).map((part) => `<span class="meta-chip">${esc(part)}</span>`).join("")}</div>
-            <div style="margin-top:6px">${riskPill(pair.overall_risk)}</div>
-          </a>`).join("") || `<div class="empty">暂无组合</div>`}
-      </div>
-    </div>
     <div class="card">
       <h2>企业组合列表</h2>
       <div class="table-scroll">
         <table><thead><tr><th>企业组合</th><th class="num">加权相似度</th><th class="num">最高相似度</th><th class="num">相似字符</th><th class="num">文本证据</th><th class="num">人员重复</th><th class="num">价格异常</th><th class="num">文件指纹</th><th class="num">元数据</th><th class="col-secondary">文本风险</th><th class="col-secondary">人员风险</th><th class="col-secondary">价格风险</th><th class="col-secondary">取证风险</th><th>综合风险</th><th>操作</th></tr></thead>
           <tbody>${pairRows || `<tr><td colspan="15"><div class="empty">暂无结果</div></td></tr>`}</tbody></table>
       </div>
-    </div>
-    <div class="card">
-      <div class="row" style="justify-content:space-between"><h2 style="margin:0">重点异常证据</h2><span class="small muted">待审核 ${stats.pending_review_count} 条</span></div>
-      <div class="evidence-list" style="margin-top:10px">${top}</div>
-    </div>
-    ${projectLevelCard(project, data.project_level_evidences)}`;
+    </div>`;
 
   bindRiskGraph(container, project, graph);
-  $("#task-diff-open")?.addEventListener("click", () => openTaskDiff(project, data.task.id));
-  $$("[data-evidence-detail]", container).forEach((button) => button.addEventListener("click", () => {
-    openRiskDetail(button.dataset.evidenceDetail, () => renderResults(container, project));
-  }));
-}
-
-/* 项目级证据（无企业组合，如价格/报价质量项）：不会出现在任何一个企业组合的
-   三栏视图中，因此在这里给出完整清单，保证每条证据都有审核入口。 */
-function projectLevelCard(project, evidences) {
-  const items = evidences || [];
-  if (!items.length) return "";
-  const rows = items.map((evidence) => `
-    <div class="evidence-item">
-      <div class="row"><span class="pill ${esc(evidence.severity)}">${RISK[evidence.severity] || "无"}</span>
-        <span class="small muted mono">${esc(evidence.evidence_code || "")}</span>
-        <span class="small muted">${TYPE[evidence.evidence_type] || evidence.evidence_type} · ${esc((evidence.companies || []).join("、") || "项目级")}</span>
-        <span class="spacer"></span><span class="pill">${REVIEW[evidence.review_status] || evidence.review_status}</span></div>
-      <div class="summary">${esc(evidence.summary)}</div>
-      <div class="meta"><button type="button" class="link-btn" data-evidence-detail="${esc(evidence.id)}">${evidence.review_status === "pending" ? "查看详情与审核" : "查看详情"} →</button></div>
-    </div>`).join("");
-  return `
-    <div class="card">
-      <div class="row" style="justify-content:space-between"><h2 style="margin:0">项目级证据</h2><span class="small muted">${num(items.length)} 条</span></div>
-      <div class="evidence-list" style="margin-top:10px">${rows}</div>
-    </div>`;
-}
-
-/* 与上次分析对比：输入变化 / 证据增减 / 风险变化 / 上次已排除本次重现 */
-async function openTaskDiff(project, taskId) {
-  const body = $("#task-diff-body");
-  if (body) body.innerHTML = skeletonBlock(4);
-  let diff;
-  try {
-    diff = await api(`/projects/${project.id}/tasks/${taskId}/diff`);
-  } catch (error) {
-    if (body) body.innerHTML = `<div class="warn-box small">${esc(error.message)}</div>`;
-    return;
-  }
-  const summary = diff.summary || {};
-  const inputs = diff.inputs || {};
-  const list = (items, render) => (items && items.length
-    ? `<ul class="small" style="margin:0;padding-left:18px">${items.slice(0, 12).map(render).join("")}</ul>`
-    : `<div class="small muted">无变化</div>`);
-  const html = `
-    <div class="row small" style="gap:12px;margin-bottom:8px">
-      <span>对比：任务 #${num(diff.previous.task_no)} → #${num(diff.current.task_no)}</span>
-      <span class="pill">新增 ${num(summary.added)}</span>
-      <span class="pill">减少 ${num(summary.removed)}</span>
-      <span class="pill">变化 ${num(summary.changed)}</span>
-      <span class="pill ${summary.reappeared ? "warn" : ""}">上次已排除本次重现 ${num(summary.reappeared)}</span>
-      <span class="pill">风险等级变化 ${num(summary.risk_changes)} 组</span>
-    </div>
-    <div class="grid cols-2">
-      <section>
-        <h3>输入变化</h3>
-        ${list(inputs.files_changed, (f) => `<li>${esc(f.company_name)}《${esc(f.file_name)}》版本 ${num(f.old_version)} → ${num(f.new_version)}</li>`)}
-        ${inputs.files_added.length ? list(inputs.files_added, (f) => `<li>新增文件：${esc(f.company_name)}《${esc(f.file_name)}》</li>`) : ""}
-        ${inputs.files_removed.length ? list(inputs.files_removed, (f) => `<li>移除文件：${esc(f.company_name)}《${esc(f.file_name)}》</li>`) : ""}
-        ${inputs.rule_changes.length ? list(inputs.rule_changes, (r) => `<li>规则 ${esc(r.dimension)} 版本 ${num(r.old_version)} → ${num(r.new_version)}</li>`) : ""}
-      </section>
-      <section>
-        <h3>风险等级变化</h3>
-        ${list(diff.risks, (r) => `<li>${riskPill(r.old_risk)} → ${riskPill(r.new_risk)}</li>`)}
-      </section>
-    </div>
-    <section style="margin-top:12px"><h3>新增证据</h3>
-      ${list(diff.evidences.added, (e) => `<li><span class="pill ${esc(e.severity)}">${RISK[e.severity] || "无"}</span> ${esc(e.label)} · ${esc(e.summary)}</li>`)}
-    </section>
-    <section style="margin-top:12px"><h3>减少的证据</h3>
-      ${list(diff.evidences.removed, (e) => `<li>${esc(e.label)} · ${esc(e.summary)}</li>`)}
-    </section>
-    ${diff.evidences.reappeared.length ? `<section style="margin-top:12px"><h3>上次已排除、本次重新出现</h3>
-      ${list(diff.evidences.reappeared, (e) => `<li>${esc(e.label)} · ${esc(e.summary)}</li>`)}
-    </section>` : ""}`;
-  if (body) body.innerHTML = html;
 }
 
 /* ---------- report ---------- */
@@ -3788,7 +3679,7 @@ function bindReviewForm(root, evidence, refresh) {
 }
 
 /* ---------- 工作台（PRD 4.1） ---------- */
-/* 审核入口在项目内（比对结果页）：工作台的证据类指标落到「审核进度」卡片，
+/* 审核入口在项目内（比对总览页）：工作台的证据类指标落到「审核进度」卡片，
    该卡片里按项目列出待审条数，点进哪个项目就审哪个项目的。 */
 const WORKBENCH_STAT_LINKS = {
   project_total: "#/projects",
@@ -3818,7 +3709,7 @@ async function renderWorkbench() {
     </tr>`;
   const todoRows = allTodos.map((todo, idx) => todoRowHtml(todo, idx >= TODO_PREVIEW_LIMIT)).join("");
 
-  /* 审核入口在项目内（比对结果页）：取待审最多的项目作为「去处理」的落点 */
+  /* 审核入口在项目内（比对总览页）：取待审最多的项目作为「去处理」的落点 */
   const firstPendingProject = (data.recent_projects || [])
     .filter((project) => num(project.pending_review_count) > 0)
     .sort((a, b) => num(b.pending_review_count) - num(a.pending_review_count))[0] || null;
@@ -3831,7 +3722,7 @@ async function renderWorkbench() {
       <td class="col-secondary">${num(project.company_count)}</td>
       <td class="col-secondary">${fmtDate(project.last_analysis_at)}</td>
       <td>${num(project.pending_review_count)
-        ? `<a href="#/projects/${esc(project.id)}?tab=results" title="打开本项目的比对结果页审核">${num(project.pending_review_count)}</a>`
+        ? `<a href="#/projects/${esc(project.id)}?tab=results" title="打开本项目的比对总览页审核">${num(project.pending_review_count)}</a>`
         : "0"}</td>
       <td><a class="btn small" href="#/projects/${esc(project.id)}">进入</a></td>
     </tr>`).join("");
@@ -3987,71 +3878,6 @@ async function renderWorkbench() {
   refreshBtn.addEventListener("click", () => withBusy(refreshBtn, renderWorkbench, "刷新中…"));
 }
 
-
-async function openRiskDetail(evidenceId, onReviewed = null) {
-  let detail;
-  try {
-    detail = await api(`/evidences/${evidenceId}?include_code=true`);
-  } catch (error) { toast(error.message, "error"); return; }
-  /* 比对结果页的证据详情弹窗：直接给出审核表单（省去先选企业组合），
-     需要对照原文时走「三栏原文」。项目级与组合内证据共用同一套审核组件。 */
-  const projectLevel = !detail.pair_id;
-  const files = (detail.files || []).map((file) => `
-    <div class="small">${esc(file.company_name || "")} · ${esc(file.file_name || "")} ${file.page_index ? `第 ${num(file.page_index)} 页` : ""}</div>`).join("") || "—";
-  const browserLink = projectLevel
-    ? `<a class="btn small" href="#/projects/${esc(detail.project_id)}?tab=price-matrix">前往价格比对核对</a>`
-    : `<a class="btn small" id="risk-detail-viewer" href="${esc(detail.viewer_link)}">在三栏中查看原文</a>`;
-  const modal = openModal({
-    title: `证据详情 · ${detail.evidence_code}`,
-    wide: true,
-    body: `
-      <dl class="kv">
-        <dt>证据编号</dt><dd class="mono">${esc(detail.evidence_code)}</dd>
-        <dt>所属项目</dt><dd><a href="#/projects/${esc(detail.project_id)}">${esc(detail.project_name)}</a></dd>
-        <dt>分析任务</dt><dd>#${num(detail.task_no)} · ${esc(TASK_STATUS[detail.task_status] || detail.task_status || "—")}</dd>
-        <dt>证据类型</dt><dd>${esc(detail.evidence_type_label || detail.evidence_type)} · ${esc(subtypeLabel(detail.evidence_subtype) || "—")}</dd>
-        <dt>涉及企业</dt><dd>${esc((detail.companies || []).join("、") || "—")}</dd>
-        <dt>风险等级</dt><dd>${riskPill(detail.severity)}</dd>
-        <dt>发现时间</dt><dd>${fmtDate(detail.created_at)}</dd>
-        <dt>审核状态</dt><dd id="risk-detail-status">${pill(detail.review_status, REVIEW[detail.review_status])}</dd>
-        <dt>审核人</dt><dd id="risk-detail-reviewer">${esc(detail.reviewer_name || "—")}</dd>
-        <dt>相关文件</dt><dd>${files}</dd>
-        <dt>原始证据</dt><dd>${esc(detail.summary || "")}</dd>
-      </dl>
-      ${detail.evidence_type === "price" ? `<div class="detail-block"><div class="small" style="font-weight:600;margin-bottom:6px">价格证据详情</div>
-        <dl class="kv">${priceEvidenceFields(detail)}</dl></div>` : ""}
-      ${detail.source_a ? `<div class="detail-block"><div class="small" style="font-weight:600">原始文本</div>
-        <div class="viewer-text">${esc(detail.source_a.snippet || "")}</div></div>` : ""}
-      <div id="risk-detail-history">${renderHistory(detail.review_records || [])}</div>
-      <div id="risk-detail-review"></div>
-      <div class="review-actions">${browserLink}</div>`,
-  });
-  const historyHost = $("#risk-detail-history", modal.root);
-  const refresh = async () => {
-    try {
-      detail = await api(`/evidences/${evidenceId}?include_code=true`);
-    } catch (error) { toast(error.message, "error"); return; }
-    renderReview();
-    if (typeof onReviewed === "function") onReviewed();
-  };
-  const renderReview = () => {
-    const host = $("#risk-detail-review", modal.root);
-    if (!host) return;
-    /* 顶部状态与审核人也要就地刷新：此前只更新了下方表单与历史，
-       保存后弹窗顶部仍显示「待审核 / —」，要关掉重开才对（QA 首轮第 4 条）。 */
-    const statusEl = $("#risk-detail-status", modal.root);
-    if (statusEl) statusEl.innerHTML = pill(detail.review_status, REVIEW[detail.review_status]);
-    const reviewerEl = $("#risk-detail-reviewer", modal.root);
-    if (reviewerEl) reviewerEl.textContent = detail.reviewer_name || "—";
-    host.innerHTML = reviewFormHtml(detail);
-    bindReviewForm(host, detail, refresh);
-    if (historyHost) historyHost.innerHTML = renderHistory(detail.review_records || []);
-  };
-  renderReview();
-  /* 跳出弹窗的链接必须先关闭弹窗，否则旧弹窗会盖在新页面上 */
-  $("#risk-detail-viewer", modal.root)?.addEventListener("click", () => modal.close());
-  return modal;
-}
 
 /* ---------- 系统配置 / 审计日志 / 用户管理（PRD 4.13） ----------
    三者原本是「系统管理」下的标签页；现在各自是一级页面，每次渲染

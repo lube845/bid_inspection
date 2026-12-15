@@ -326,7 +326,7 @@ def collect_todos(db: Session, project: Project, ctx: dict | None = None) -> lis
             "pending_review",
             "证据待审核",
             f"{pending_review} 条异常证据待审核",
-            "请到项目内的「比对结果」页集中审核",
+            "请到项目内的「比对总览」页集中审核",
             "medium",
             f"#/projects/{project.id}?tab=results",
             created_at=ctx.get("pending_review_at"),
