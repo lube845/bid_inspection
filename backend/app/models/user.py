@@ -17,6 +17,10 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     email: Mapped[str | None] = mapped_column(String(254), unique=True, nullable=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     display_name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    # 账号来源：local = 本地账号（bcrypt 密码）；oa = 行内泛微 OA 账号
+    auth_source: Mapped[str] = mapped_column(String(16), nullable=False, default="local")
+    # 部门（OA 账号登录 / 建号时从 OA 同步）
+    department: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     role: Mapped[str] = mapped_column(String(32), nullable=False, default=UserRole.USER.value)
     is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
     # 令牌版本号：每次退出登录 / 重置密码 / 禁用账号时 +1，签发的 JWT 里带着

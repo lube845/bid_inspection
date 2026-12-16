@@ -1,3 +1,5 @@
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func, select
@@ -8,32 +10,136 @@ from app.core.config import settings
 from app.core.security import create_access_token, verify_password
 from app.db.session import get_db
 from app.models import User
+from app.models.enums import UserRole
 from app.schemas.common import LoginRequest, PasswordChange, TokenResponse
-from app.services import audit, rate_limit
+from app.services import audit, oa_auth, rate_limit
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _safe_email_or_none(
+    db: Session, raw_email: str | None, *, exclude_user_id: str | None = None
+) -> str | None:
+    """清洗 OA 返回的邮箱：空串 / 格式非法 / 与其他账号冲突时返回 None。"""
+    email = (raw_email or "").strip().lower()
+    if not email or not _EMAIL_RE.match(email):
+        return None
+    query = select(User.id).where(
+        (func.lower(User.email) == email) | (User.employee_no == email)
+    )
+    if exclude_user_id:
+        query = query.where(User.id != exclude_user_id)
+    if db.scalar(query):
+        return None
+    return email
+
+
+def _sync_oa_profile(db: Session, user: User, oa_info: dict[str, str]) -> None:
+    """OA 登录成功后同步最新资料，绝不因邮箱冲突阻断登录。"""
+    lastname = (oa_info.get("lastname") or "").strip()
+    if lastname:
+        user.username = lastname
+        user.display_name = lastname
+    user.department = (oa_info.get("departmentname") or "").strip()
+    email = _safe_email_or_none(
+        db, oa_info.get("email"), exclude_user_id=user.id
+    )
+    if email:
+        user.email = email
 
 
 def _authenticate(db: Session, account: str, password: str) -> User:
     """用工号或邮箱登录。
 
     用户名允许重复（同名同事），因此**不作为登录凭证**；工号与邮箱各自唯一，
-    邮箱不区分大小写。两者都不匹配时统一报「账号或密码错误」，不提示是哪一项错。
+    邮箱不区分大小写。本地账号走 bcrypt 校验；OA 账号交由行内 OA 校验，
+    首次登录时按 OA 工号自动建号（JIT）。
     """
     account = (account or "").strip()
-    user = None
-    if account:
-        user = db.scalars(select(User).where(User.employee_no == account)).first()
-        if user is None:
-            user = db.scalars(
-                select(User).where(func.lower(User.email) == account.lower())
-            ).first()
-    # 先校验密码，再暴露「已停用」状态，避免通过错误密码探测账号是否存在
-    if not user or not verify_password(password, user.password_hash):
+    if not account:
         raise HTTPException(status_code=401, detail="账号或密码错误")
-    if not user.is_active:
-        raise HTTPException(status_code=401, detail="账号已停用，请联系管理员")
-    return user
+    user = db.scalars(select(User).where(User.employee_no == account)).first()
+    if user is None:
+        user = db.scalars(
+            select(User).where(func.lower(User.email) == account.lower())
+        ).first()
+
+    if user is not None:
+        if user.auth_source == "oa":
+            if not settings.oa_auth_enabled:
+                raise HTTPException(status_code=401, detail="当前环境未启用 OA 登录")
+            ok, oa_info, message = oa_auth.oa_login_with_password(
+                user.employee_no or account, password
+            )
+            if not ok or oa_info is None:
+                raise HTTPException(
+                    status_code=401, detail=message or "账号或密码错误"
+                )
+            if not user.is_active:
+                raise HTTPException(status_code=401, detail="账号已停用，请联系管理员")
+            _sync_oa_profile(db, user, oa_info)
+            return user
+
+        # 本地账号：先校验密码，再暴露「已停用」状态，避免通过错误密码探测账号
+        if not verify_password(password, user.password_hash):
+            raise HTTPException(status_code=401, detail="账号或密码错误")
+        if not user.is_active:
+            raise HTTPException(status_code=401, detail="账号已停用，请联系管理员")
+        return user
+
+    if not settings.oa_auth_enabled:
+        raise HTTPException(status_code=401, detail="账号或密码错误")
+    ok, oa_info, message = oa_auth.oa_login_with_password(account, password)
+    if not ok or oa_info is None:
+        raise HTTPException(status_code=401, detail=message or "账号或密码错误")
+
+    workcode = (oa_info.get("workcode") or account).strip()
+    existing = None
+    if workcode:
+        existing = db.scalars(
+            select(User).where(User.employee_no == workcode)
+        ).first()
+    if existing is not None:
+        if existing.auth_source == "local":
+            raise HTTPException(
+                status_code=401, detail="该工号已绑定本地账号，请使用本地密码登录"
+            )
+        if not existing.is_active:
+            raise HTTPException(status_code=401, detail="账号已停用，请联系管理员")
+        _sync_oa_profile(db, existing, oa_info)
+        return existing
+
+    lastname = (oa_info.get("lastname") or "").strip() or workcode
+    new_user = User(
+        employee_no=workcode,
+        username=lastname,
+        display_name=lastname,
+        department=(oa_info.get("departmentname") or "").strip(),
+        email=_safe_email_or_none(db, oa_info.get("email")),
+        password_hash="!OA_MANAGED!",
+        role=UserRole.USER.value,
+        auth_source="oa",
+        is_active=True,
+    )
+    db.add(new_user)
+    db.flush()
+    audit.log_audit(
+        db,
+        "user.oa_provision",
+        "app_user",
+        new_user.id,
+        new_user,
+        {
+            "username": new_user.username,
+            "employee_no": new_user.employee_no,
+            "department": new_user.department,
+            "auth_source": new_user.auth_source,
+        },
+        entity_name=new_user.username,
+    )
+    return new_user
 
 
 def _too_many_attempts(retry_after: int) -> HTTPException:
@@ -75,6 +181,8 @@ def _user_payload(user: User, *, warn_default_password: bool = False) -> dict:
         "employee_no": user.employee_no,
         "email": user.email,
         "display_name": user.display_name,
+        "department": user.department,
+        "auth_source": user.auth_source,
         "role": user.role,
     }
     if warn_default_password:
@@ -113,7 +221,8 @@ def _token_response(user: User, password: str | None = None) -> TokenResponse:
     # 仍在使用部署配置里的初始口令时下发告警标记，前端引导立即修改密码。
     # 只比较口令本身，不落库明文。
     using_default = bool(
-        password is not None
+        user.auth_source != "oa"
+        and password is not None
         and settings.admin_password
         and user.username == settings.admin_username
         and password == settings.admin_password
@@ -126,6 +235,12 @@ def _token_response(user: User, password: str | None = None) -> TokenResponse:
         ),
         user=_user_payload(user, warn_default_password=using_default),
     )
+
+
+@router.get("/config")
+def auth_config() -> dict:
+    """公开登录配置：前端据此决定是否展示 OA 登录提示，不泄露任何凭据。"""
+    return {"oa_auth_enabled": settings.oa_auth_enabled}
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -232,6 +347,10 @@ def change_password(
     """
     from app.services import system_service
 
+    if user.auth_source == "oa":
+        raise HTTPException(
+            status_code=400, detail="OA 账号请前往行内 OA 系统修改密码"
+        )
     if not verify_password(payload.current_password, user.password_hash):
         raise HTTPException(status_code=400, detail="原密码不正确")
     if payload.current_password == payload.new_password:

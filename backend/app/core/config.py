@@ -139,6 +139,14 @@ class Settings(BaseSettings):
     login_lockout_seconds: int = 300
     login_rate_limit_enabled: bool = True
 
+    # 行内泛微 OA 登录配置（与 VoxAudit 保持同名同默认值）。
+    # OA_BASE_URL 留空或仍为占位符时视为未启用 OA 登录。
+    oa_base_url: str = ""
+    oa_secret_key: str = ""
+    oa_api_identifier: str = ""
+    oa_token_expire_minutes: int = 5
+    oa_time_offset_seconds: int = 0
+
     # Analysis defaults. These are rule thresholds, not model parameters.
     text_similarity_threshold: float = 0.6
     text_min_match_chars: int = 40
@@ -307,6 +315,14 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return (self.environment or "").strip().lower() == "production"
+
+    @property
+    def oa_auth_enabled(self) -> bool:
+        """OA_BASE_URL 配置为合法的 http(s) 地址时启用 OA 登录。"""
+        base_url = (self.oa_base_url or "").strip()
+        if not base_url or base_url == "<your_oa_base_url>":
+            return False
+        return base_url.lower().startswith(("http://", "https://"))
 
     @property
     def api_docs_enabled(self) -> bool:

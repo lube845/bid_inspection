@@ -64,6 +64,7 @@ ACTION_LABELS = {
     "user.create": "新增用户",
     "user.update": "修改用户",
     "user.reset_password": "重置密码",
+    "user.oa_provision": "OA 首次登录自动建号",
     "system.recover_stale_tasks": "回收僵尸任务",
     "system.storage_cleanup": "清理孤儿文件",
 }
@@ -136,6 +137,8 @@ def user_payload(user: User) -> dict:
         "employee_no": user.employee_no,
         "email": user.email,
         "display_name": user.display_name,
+        "department": user.department,
+        "auth_source": user.auth_source,
         "role": user.role,
         "role_label": USER_ROLE_LABELS.get(user.role, user.role),
         "is_active": user.is_active,
@@ -213,13 +216,16 @@ def create_user(
         db, {"username": username, "employee_no": employee_no, "email": email}
     )
     _check_identity_required(identity.get("employee_no"), identity.get("email"))
+    if role == UserRole.ADMIN.value:
+        raise SystemError("系统仅保留唯一内置管理员，不支持新增管理员账号")
     if role not in {r.value for r in UserRole}:
         raise SystemError("用户角色不正确")
     user = User(
         **identity,
         password_hash=hash_password(password),
         display_name=display_name.strip() or identity["username"],
-        role=role,
+        role=UserRole.USER.value,
+        auth_source="local",
         is_active=True,
     )
     db.add(user)
@@ -239,6 +245,14 @@ def update_user(
 ) -> dict:
     if role is not None and role not in {r.value for r in UserRole}:
         raise SystemError("用户角色不正确")
+    if role == UserRole.ADMIN.value and user.role != UserRole.ADMIN.value:
+        raise SystemError("系统仅保留唯一内置管理员，不允许将其他账号提升为管理员")
+    if getattr(user, "auth_source", "local") == "oa" and (
+        bool(identity_set)
+        or display_name is not None
+        or (role is not None and role != user.role)
+    ):
+        raise SystemError("OA 账号资料由行内 OA 自动同步，仅支持启用/停用")
     # 不允许把自己降级或禁用，避免把系统锁死
     if actor is not None and user.id == actor.id:
         if role is not None and role != UserRole.ADMIN.value:
@@ -284,6 +298,8 @@ def update_user(
 
 
 def reset_password(db: Session, user: User, password: str) -> dict:
+    if getattr(user, "auth_source", "local") == "oa":
+        raise SystemError("OA 账号不支持本地重置密码，请前往行内 OA 修改")
     user.password_hash = hash_password(password)
     # 重置密码后旧令牌必须失效，防止密码泄露后旧会话继续可用
     user.token_version = int(user.token_version or 0) + 1

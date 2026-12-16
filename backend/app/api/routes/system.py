@@ -600,7 +600,10 @@ def reset_password(
     target = db.get(User, user_id)
     if not target:
         raise HTTPException(404, "用户不存在")
-    system_service.reset_password(db, target, payload.password)
+    try:
+        system_service.reset_password(db, target, payload.password)
+    except system_service.SystemError as exc:
+        raise error_response(exc) from exc
     audit.log_audit(
         db,
         "user.reset_password",

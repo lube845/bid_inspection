@@ -194,6 +194,15 @@ button { cursor: pointer; }
   border: 1px solid rgba(255, 255, 255, 0.6);
 }
 .login-card h1 { margin: 0 0 20px; font-size: 22px; letter-spacing: -0.01em; }
+.login-hint {
+  margin: -8px 0 16px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--primary-ink);
+  background: var(--primary-soft);
+  border: 1px solid var(--low-line);
+  border-radius: var(--radius-sm);
+}
 .login-card .form-row { margin-bottom: 16px; }
 .login-card .btn { margin-top: 8px; }
 .login-card input {
@@ -599,6 +608,8 @@ th.num { text-align: right; }
 .pill.viewer { background: var(--none-bg); color: var(--none); }
 .pill.reviewer { background: var(--low-bg); color: var(--low); border-color: var(--low-line); }
 .pill.manager { background: var(--primary-soft); color: var(--primary-ink); border-color: var(--low-line); }
+.pill.oa { background: var(--primary-soft); color: var(--primary-ink); border-color: var(--low-line); }
+.pill.local { background: var(--none-bg); color: var(--none); }
 /* 权限页里就地改权限的下拉：保持行高一致 */
 .perm-role-select { width: auto; min-width: 96px; height: 32px; padding: 0 8px; }
 

@@ -4,10 +4,23 @@ const API = "/api/v1";
 const state = {
   authenticated: false,
   user: null,
+  // 行内 OA 登录是否启用（来自 GET /auth/config，失败时静默降级为 false）
+  oaAuthEnabled: false,
   lastProjectId: localStorage.getItem("bid_last_project") || "",
   // 当前项目的权限级别（viewer / reviewer / manager），由项目页加载时写入
   projectRole: null,
 };
+
+async function loadAuthConfig() {
+  try {
+    const config = await api("/auth/config", { allow401: true });
+    state.oaAuthEnabled = Boolean(config && config.oa_auth_enabled);
+  } catch (_) {
+    state.oaAuthEnabled = false;
+  }
+  const hint = $("#login-oa-hint");
+  if (hint) hint.hidden = !state.oaAuthEnabled;
+}
 /* 清理历史版本留在 localStorage 中的明文令牌，统一使用 HttpOnly Cookie 认证 */
 try { localStorage.removeItem("bid_token"); } catch (_) { /* ignore */ }
 
@@ -435,6 +448,11 @@ function showApp() {
   }
   const mobile = $("#mobile-user");
   if (mobile) mobile.textContent = name;
+  const changePasswordBtn = $("#change-password-btn");
+  if (changePasswordBtn) {
+    /* OA 账号密码由行内 OA 管理，隐藏本地修改密码入口 */
+    changePasswordBtn.classList.toggle("hidden", state.user?.auth_source === "oa");
+  }
   const isAdmin = Boolean(state.user && state.user.role === "admin");
   $$("[data-admin-only]").forEach((el) => el.classList.toggle("hidden", !isAdmin));
 }
@@ -5312,20 +5330,25 @@ async function renderSystemUsers(container, isAdmin) {
   if (userListState.q) userQuery.set("q", userListState.q);
   const data = await api(`/system/users${userQuery.toString() ? `?${userQuery}` : ""}`);
   const hasUserFilters = Boolean(userListState.q);
-  const rows = (data.items || []).map((user) => `
+  const rows = (data.items || []).map((user) => {
+    const isOa = user.auth_source === "oa";
+    return `
     <tr>
       <td>${esc(user.username)}${user.employee_no ? `<div class="small muted mono">${esc(user.employee_no)}</div>` : ""}</td>
       <td class="col-secondary">${esc(user.email || "—")}</td>
       <td>${esc(user.display_name || "—")}</td>
+      <td>${esc(user.department || "—")}</td>
+      <td>${pill(isOa ? "oa" : "local", isOa ? "OA 账号" : "本地账号")}</td>
       <td>${pill(user.role, user.role_label)}</td>
       <td>${pill(user.is_active ? "ok" : "bad", user.is_active ? "启用" : "禁用")}</td>
       <td>${fmtDate(user.created_at)}</td>
       <td class="row" style="gap:6px">
-        <button class="btn small" data-edit-user="${esc(user.id)}" data-username="${esc(user.username)}" data-employee="${esc(user.employee_no || "")}" data-email="${esc(user.email || "")}" data-display="${esc(user.display_name || "")}" data-role="${esc(user.role)}">编辑</button>
+        <button class="btn small" data-edit-user="${esc(user.id)}" data-username="${esc(user.username)}" data-employee="${esc(user.employee_no || "")}" data-email="${esc(user.email || "")}" data-display="${esc(user.display_name || "")}" data-department="${esc(user.department || "")}" data-auth-source="${esc(user.auth_source || "local")}" data-role="${esc(user.role)}">编辑</button>
         <button class="btn small" data-toggle-user="${esc(user.id)}" data-active="${user.is_active}">${user.is_active ? "禁用" : "启用"}</button>
-        <button class="btn small" data-reset-user="${esc(user.id)}" data-name="${esc(user.username)}">重置密码</button>
+        ${isOa ? "" : `<button class="btn small" data-reset-user="${esc(user.id)}" data-name="${esc(user.username)}">重置密码</button>`}
       </td>
-    </tr>`).join("");
+    </tr>`;
+  }).join("");
   container.innerHTML = `
     <div class="card">
       <div class="row" style="margin-bottom:12px">
@@ -5340,7 +5363,7 @@ async function renderSystemUsers(container, isAdmin) {
         </div>
         ${hasUserFilters ? `<div class="filter-actions"><button type="button" class="btn small" id="user-filter-reset">${icon("refresh")}重置筛选</button></div>` : ""}
       </div>
-      ${rows ? `<table><thead><tr><th>用户名 / 工号</th><th class="col-secondary">邮箱</th><th>显示名</th><th>角色</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`
+      ${rows ? `<table><thead><tr><th>用户名 / 工号</th><th class="col-secondary">邮箱</th><th>显示名</th><th>部门</th><th>来源</th><th>角色</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`
         : hasUserFilters
           ? `<div class="empty">没有符合当前筛选条件的用户。</div>`
           : `<div class="empty">暂无用户。</div>`}
@@ -5373,9 +5396,7 @@ async function renderSystemUsers(container, isAdmin) {
         <label class="small">邮箱<input type="email" id="new-email" autocomplete="off"></label>
         <label class="small">显示名<input type="text" id="new-display"></label>
         <label class="small">初始密码<input type="password" id="new-password" required autocomplete="new-password"></label>
-        <label class="small">角色<select id="new-role">
-          ${Object.entries(USER_ROLE).map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}
-        </select></label>
+        <label class="small">角色<input type="text" value="普通用户（本地账号）" readonly disabled></label>
       </form>`,
       footer: `<button class="btn" data-close>取消</button><button class="btn primary" id="save-user">创建</button>`,
     });
@@ -5390,7 +5411,7 @@ async function renderSystemUsers(container, isAdmin) {
             email: $("#new-email", modal.root).value.trim() || null,
             display_name: $("#new-display", modal.root).value,
             password: $("#new-password", modal.root).value,
-            role: $("#new-role", modal.root).value,
+            role: "user",
           },
         });
         toast("用户已创建", "success");
@@ -5401,6 +5422,22 @@ async function renderSystemUsers(container, isAdmin) {
   });
 
   $$("[data-edit-user]").forEach((button) => button.addEventListener("click", () => {
+    const isOa = button.dataset.authSource === "oa";
+    if (isOa) {
+      openModal({
+        title: `编辑用户 · ${button.dataset.username}`,
+        body: `<div class="info-box small">该账号为行内 OA 账号，姓名、工号、邮箱与部门由行内 OA 自动同步，此处仅支持启用/停用。</div>
+          <label class="small">用户名<input type="text" value="${esc(button.dataset.username)}" readonly></label>
+          <label class="small">工号<input type="text" value="${esc(button.dataset.employee || "—")}" readonly></label>
+          <label class="small">邮箱<input type="text" value="${esc(button.dataset.email || "—")}" readonly></label>
+          <label class="small">显示名<input type="text" value="${esc(button.dataset.display || "—")}" readonly></label>
+          <label class="small">部门<input type="text" value="${esc(button.dataset.department || "—")}" readonly></label>
+          <label class="small">来源<input type="text" value="OA 账号" readonly></label>`,
+        footer: `<button class="btn" data-close>关闭</button>`,
+      });
+      return;
+    }
+    const roleValue = button.dataset.role === "admin" ? "admin" : "user";
     const modal = openModal({
       title: `编辑用户 · ${button.dataset.username}`,
       body: `<form id="edit-user-form">
@@ -5409,7 +5446,7 @@ async function renderSystemUsers(container, isAdmin) {
         <label class="small">邮箱<input type="email" id="edit-email" value="${esc(button.dataset.email)}"></label>
         <label class="small">显示名<input type="text" id="edit-display" value="${esc(button.dataset.display)}"></label>
         <label class="small">角色<select id="edit-role">
-          ${Object.entries(USER_ROLE).map(([value, label]) => `<option value="${value}" ${button.dataset.role === value ? "selected" : ""}>${label}</option>`).join("")}
+          <option value="${roleValue}" selected>${esc(USER_ROLE[roleValue] || roleValue)}</option>
         </select></label>
       </form>`,
       footer: `<button class="btn" data-close>取消</button><button class="btn primary" id="save-user-edit">保存</button>`,
@@ -5424,7 +5461,7 @@ async function renderSystemUsers(container, isAdmin) {
             employee_no: $("#edit-employee", modal.root).value.trim() || null,
             email: $("#edit-email", modal.root).value.trim() || null,
             display_name: $("#edit-display", modal.root).value,
-            role: $("#edit-role", modal.root).value,
+            role: roleValue,
           },
         });
         toast("用户已更新", "success");
@@ -5493,6 +5530,10 @@ function enhanceRendered() {
 /* ---------- 修改密码 ---------- */
 /* 自己改自己的密码：管理员重置密码只能由他人操作，初始口令必须由本人改掉。 */
 function openChangePassword({ forced = false, username = "" } = {}) {
+  if (state.user?.auth_source === "oa") {
+    toast("OA 账号请前往行内 OA 系统修改密码", "error");
+    return;
+  }
   const modal = openModal({
     title: forced ? "请先修改初始密码" : "修改密码",
     body: `${forced ? `<div class="warn-box small" style="margin-bottom:12px" role="alert">
@@ -5640,6 +5681,7 @@ if (mainEl && typeof MutationObserver !== "undefined") {
 
 (async function boot() {
   try {
+    await loadAuthConfig();
     const me = await api("/auth/me", { allow401: true });
     state.authenticated = true;
     state.user = me;

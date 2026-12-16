@@ -63,6 +63,12 @@ services:
       SEED_DEMO: ${SEED_DEMO:-false}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+      # 行内泛微 OA 登录（OA_BASE_URL 留空则不启用）
+      OA_BASE_URL: ${OA_BASE_URL:-}
+      OA_SECRET_KEY: ${OA_SECRET_KEY:-}
+      OA_API_IDENTIFIER: ${OA_API_IDENTIFIER:-}
+      OA_TOKEN_EXPIRE_MINUTES: ${OA_TOKEN_EXPIRE_MINUTES:-5}
+      OA_TIME_OFFSET_SECONDS: ${OA_TIME_OFFSET_SECONDS:-0}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8888}
       # 纯内网 HTTP：Cookie 默认不要求 Secure；上线 HTTPS 后改为 true
       AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-bid_access_token}
