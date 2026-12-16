@@ -2996,23 +2996,238 @@ function sideSourceLine(payload, fallbackName) {
   const file = payload?.file_name || "—";
   const pageStart = payload?.page_start || payload?.page_index;
   const pageEnd = payload?.page_end || payload?.page_index;
-  const pageLabel = pageStart && pageEnd && pageEnd !== pageStart
-    ? `第 ${pageStart}-${pageEnd} 页`
-    : `第 ${pageStart ?? "—"} 页`;
+  // 文件级证据定位到整份文件，没有具体页码，不显示「第 — 页」
+  const pageLabel = payload?.locator_precision === "file"
+    ? ""
+    : pageStart && pageEnd && pageEnd !== pageStart
+      ? `第 ${pageStart}-${pageEnd} 页`
+      : `第 ${pageStart ?? "—"} 页`;
   const printed = payload?.printed_page_number ? `（印刷页码 ${esc(payload.printed_page_number)}）` : "";
-  const version = payload?.file_version > 1 ? ` · 第 ${payload.file_version} 版` : "";
   // 解析期 section_path 更准确；没有时才退回分块阶段推断的 chapter/section，
   // 避免同一章节路径在定位行里重复出现两次。
   const chapter = payload?.section_path
     ? ""
     : [payload?.chapter, payload?.section].filter(Boolean).join(" / ");
-  const sheet = payload?.sheet_name ? `Sheet: ${esc(payload.sheet_name)} · ` : "";
-  const sectionPath = payload?.section_path ? ` · ${esc(payload.section_path)}` : "";
-  return `${esc(name)} · ${esc(file)} · ${sheet}${pageLabel}${printed}${version}${chapter ? ` · ${esc(chapter)}` : ""}${sectionPath}`;
+  const parts = [esc(name), esc(file)];
+  if (payload?.sheet_name) parts.push(`Sheet: ${esc(payload.sheet_name)}`);
+  if (pageLabel || printed) parts.push(`${pageLabel}${printed}`);
+  if (payload?.file_version > 1) parts.push(`第 ${payload.file_version} 版`);
+  if (chapter) parts.push(esc(chapter));
+  if (payload?.section_path) parts.push(esc(payload.section_path));
+  return parts.join(" · ");
+}
+
+/* ---------- 文件级取证证据：元数据 / 文件指纹 / 图片 / 修订标识 ---------- */
+
+/* 文档元数据的统一展示顺序：A/B 两侧按同一顺序排列，审核员可横向对照。
+   只展示供人阅读的属性，图片指纹、修订标识数组属于内部取证数据，不在属性清单里展开。 */
+const META_FIELD_ORDER = [
+  "author", "last_modified_by", "company",
+  "pdf_id", "xmp_document_id", "xmp_instance_id",
+  "creator", "producer", "creation_date", "modification_date",
+  "title", "subject",
+];
+const META_FIELD_LABELS = {
+  author: "作者",
+  last_modified_by: "最后修改人",
+  company: "公司/单位",
+  pdf_id: "PDF 文档 ID",
+  xmp_document_id: "XMP 文档 ID",
+  xmp_instance_id: "XMP 实例 ID",
+  creator: "创建工具（Creator）",
+  producer: "生成工具（Producer）",
+  creation_date: "创建时间",
+  modification_date: "修改时间",
+  title: "文档标题",
+  subject: "主题",
+};
+const META_FIELD_WEIGHTS = {
+  pdf_id: 3, xmp_document_id: 3, xmp_instance_id: 3,
+  author: 2, last_modified_by: 2, company: 2,
+  producer: 1, creator: 1,
+};
+const META_FIELD_EXPLAIN = {
+  pdf_id: "导出 PDF 时生成的唯一内部编号，仅从同一底稿导出才会相同。",
+  xmp_document_id: "写入 PDF 扩展信息（XMP）的文档唯一编号，通常随文件另存保留。",
+  xmp_instance_id: "XMP 记录的实例编号，同一底稿反复另存或导出时可能保留。",
+  author: "Word/WPS 记录的文档创建者名称。",
+  last_modified_by: "最后一次保存文档的编辑者名称。",
+  company: "文档属性中填写的公司/单位名称。",
+  creator: "创建原文档所用的软件环境（Creator）。",
+  producer: "导出 PDF 所用的软件或库（Producer）。",
+};
+const META_MONO_FIELDS = new Set([
+  "pdf_id", "xmp_document_id", "xmp_instance_id", "creation_date", "modification_date",
+]);
+const META_INTERNAL_KEYS = new Set(["images", "image_count", "rsid_ids", "rsid_trace_ids"]);
+
+function metaFieldText(value) {
+  if (value === null || value === undefined || typeof value === "object") return "";
+  return String(value).trim();
+}
+
+function metaVisibleKeys(metaA, metaB) {
+  const keys = [...META_FIELD_ORDER];
+  [metaA, metaB].forEach((meta) => {
+    Object.keys(meta || {}).forEach((key) => {
+      if (META_INTERNAL_KEYS.has(key) || keys.includes(key)) return;
+      keys.push(key);
+    });
+  });
+  return keys.filter((key) => metaFieldText(metaA?.[key]) || metaFieldText(metaB?.[key]));
+}
+
+/* 单侧元数据属性清单：命中共同字段的行高亮并带「一致」徽章 */
+function metadataCompareListHtml(metaA, metaB, side, sharedFields) {
+  const sharedKeys = new Set(Object.keys(sharedFields || {}));
+  const keys = metaVisibleKeys(metaA, metaB);
+  if (!keys.length) {
+    return `<div class="meta-empty small muted">该文件未提取到可供对照的文档元数据属性。</div>`;
+  }
+  const meta = side === "a" ? metaA : metaB;
+  let matchedCount = 0;
+  const rows = keys.map((key) => {
+    const value = metaFieldText(meta?.[key]);
+    const matched = sharedKeys.has(key) && Boolean(value);
+    if (matched) matchedCount += 1;
+    const label = META_FIELD_LABELS[key] || key;
+    const valueClass = [
+      "meta-row-value",
+      META_MONO_FIELDS.has(key) ? "mono meta-break" : "",
+      matched ? "meta-row-value--match" : "",
+      value ? "" : "is-empty",
+    ].filter(Boolean).join(" ");
+    return `<li class="meta-row${matched ? " meta-row--match" : ""}">
+      <div class="meta-row-label">
+        <span>${esc(label)}</span>
+        ${matched ? `<span class="meta-badge">一致</span>` : ""}
+      </div>
+      <div class="${valueClass}">${value ? esc(value) : "—"}</div>
+    </li>`;
+  }).join("");
+  return `<ul class="meta-compare-list">${rows}</ul>
+    <div class="meta-compare-foot small muted">共 ${keys.length} 项属性${matchedCount ? `，<strong>${matchedCount} 项与对方一致</strong>` : "，本侧无一致属性"}</div>`;
+}
+
+function metaCompareHeadHtml(payload, fallbackName, extra = "") {
+  const fileName = payload?.file_name || fallbackName || "—";
+  return `<div class="meta-compare-head">
+    <span class="meta-compare-file">${icon("file")}${esc(fileName)}</span>
+    ${extra}
+  </div>`;
+}
+
+/* 其余 metadata 子类型：没有原文片段时展示核心结构化摘要，避免只剩一句「文件级证据」 */
+function forensicFallbackHtml(item, payload, info, side) {
+  const subtype = item.subtype || item.evidence_subtype || "";
+  const fileName = payload?.file_name || (side === "a" ? info.file_a_name : info.file_b_name) || "—";
+  const lines = [];
+  if (subtype === "shared_contact") {
+    lines.push(`共用联系方式：<span class="mono meta-break">${esc(info.value || "—")}</span>`);
+  } else if (subtype === "unusual_duration_match") {
+    lines.push(`相同工期：<strong>${esc(info.value || "—")}</strong>`);
+  } else if (subtype === "role_roster_match") {
+    const roster = info.roster || {};
+    const pairs = Object.entries(roster).map(([role, name]) => `${esc(role)}：${esc(name)}`);
+    lines.push(pairs.length ? `一致岗位：${pairs.join("；")}` : "一致岗位：—");
+  } else if (subtype === "structure_similarity") {
+    const comparison = info.comparison || {};
+    lines.push(`章节标题同序 ${num(comparison.title_common)} 个 · 表格骨架一致 ${num(comparison.table_pairs)} 张 · 图片顺序一致 ${num(comparison.image_run)} 张`);
+  } else if (subtype === "shared_anomaly") {
+    lines.push(`非规范写法：<strong>${esc(info.term || "—")}</strong>（应为「${esc(info.correction || "")}」）`);
+  } else if (subtype === "identical_file") {
+    lines.push(`字节内容 100% 一致 · SHA-256 <span class="mono meta-break">${esc(info.file_hash || "—")}</span>`);
+  } else {
+    const summary = info.summary || item.summary || "";
+    lines.push(summary ? esc(summary) : `<span class="muted">${esc(subtypeLabel(subtype) || "文件级证据")}</span>`);
+  }
+  return `<div class="meta-compare-card">
+    ${metaCompareHeadHtml(payload, fileName)}
+    ${lines.map((line) => `<div class="meta-row-value small">${line}</div>`).join("")}
+  </div>`;
+}
+
+/* 文件级取证证据在某一侧的对照展示 */
+function forensicSideBodyHtml(item, side, payload, data) {
+  const subtype = item.subtype || item.evidence_subtype || "";
+  const info = data || {};
+  if (item.evidence_type === "metadata" && subtype === "shared_metadata") {
+    const metaA = info.metadata_a || {};
+    const metaB = info.metadata_b || {};
+    if (Object.keys(metaA).length || Object.keys(metaB).length) {
+      const fileFallback = side === "a" ? info.file_a_name : info.file_b_name;
+      return `<div class="meta-compare-card">
+        ${metaCompareHeadHtml(payload, fileFallback)}
+        ${metadataCompareListHtml(metaA, metaB, side, info.shared_fields || {})}
+      </div>`;
+    }
+    return forensicFallbackHtml(item, payload, info, side);
+  }
+  if (item.evidence_type === "file" || subtype === "identical_file") {
+    const fileName = payload?.file_name || (side === "a" ? info.file_a_name : info.file_b_name) || "—";
+    const hash = info.file_hash || payload?.file_hash || "";
+    return `<div class="meta-compare-card meta-file-card">
+      ${metaCompareHeadHtml(payload, fileName)}
+      <div class="meta-hash-line">
+        <span class="pill high">字节内容 100% 一致</span>
+        <span class="meta-hash-tag">SHA-256</span>
+        <span class="mono meta-hash">${esc(hash || "—")}</span>
+      </div>
+      <div class="meta-compare-foot small muted">两份文件的原始字节完全相同，文件指纹一致。</div>
+    </div>`;
+  }
+  if (item.evidence_type === "metadata" && subtype === "shared_image") {
+    const fileFallback = side === "a" ? info.file_a_name : info.file_b_name;
+    const images = info.images || [];
+    const rows = images.map((match, index) => {
+      const img = side === "a" ? match.image_a : match.image_b;
+      if (!img) return "";
+      const identical = Boolean(match.identical);
+      const width = num(img.width);
+      const height = num(img.height);
+      const hash = img.sha256 || "";
+      const shortHash = hash ? `${hash.slice(0, 24)}${hash.length > 24 ? "…" : ""}` : "—";
+      return `<li class="meta-image-row">
+        <div class="meta-row-label">
+          <span>命中图片 ${index + 1}</span>
+          <span class="pill ${identical ? "high" : "medium"}">${identical ? "完全相同" : "高度相似"}</span>
+        </div>
+        <div class="meta-row-value small">
+          ${width && height ? `${width}×${height} 像素 · ` : ""}SHA-256
+          <span class="mono meta-break" title="${esc(hash)}">${esc(shortHash)}</span>
+        </div>
+      </li>`;
+    }).join("");
+    return `<div class="meta-compare-card">
+      ${metaCompareHeadHtml(payload, fileFallback, `<span class="small muted">命中 ${num(info.match_count, images.length)} 张</span>`)}
+      ${rows ? `<ul class="meta-compare-list">${rows}</ul>` : `<div class="meta-empty small muted">本侧未提供图片指纹明细。</div>`}
+      <div class="meta-compare-foot small muted">同一张图片出现在两份文件中，可能是公章、证书扫描件或业绩截图被直接复用。</div>
+    </div>`;
+  }
+  if (item.evidence_type === "metadata" && subtype === "shared_rsid") {
+    const fileFallback = side === "a" ? info.file_a_name : info.file_b_name;
+    const count = num(info.shared_count);
+    const trace = num(info.shared_trace_count);
+    const overlap = num(info.overlap_ratio) * 100;
+    return `<div class="meta-compare-card">
+      ${metaCompareHeadHtml(payload, fileFallback)}
+      <div class="meta-stats-row">
+        <span class="meta-stat">共有编辑会话标识 <strong>${count}</strong> 个</span>
+        <span class="meta-stat">其中真实编辑痕迹 <strong>${trace}</strong> 个</span>
+        ${info.overlap_ratio != null ? `<span class="meta-stat">重合率 <strong>${overlap.toFixed(1)}%</strong></span>` : ""}
+      </div>
+      <div class="meta-compare-note small muted">两份 Word 文档保留了相同的内部编辑会话编号，通常来自同一份底稿另存改名。</div>
+    </div>`;
+  }
+  // 其余 metadata 子类型：有原文片段时仍保留片段对照
+  if ((payload?.segments || []).length || payload?.snippet) {
+    return sideSegmentsHtml(payload);
+  }
+  return forensicFallbackHtml(item, payload, info, side);
 }
 
 /* 一条证据在某一侧的对照卡片 */
-function evidenceCardHtml(item, side, index, fallbackName, activeId) {
+function evidenceCardHtml(item, side, index, fallbackName, activeId, forensicData) {
   const payload = item.sides?.[side];
   const group = item.group_size > 1
     ? `<span class="ev-group">第 ${item.group_index}/${item.group_size} 处相似片段</span>`
@@ -3020,11 +3235,11 @@ function evidenceCardHtml(item, side, index, fallbackName, activeId) {
   const contextState = item.context_state?.[side] || {};
   const expanded = (contextState.before || CONTEXT_DEFAULT.before) > CONTEXT_DEFAULT.before
     || (contextState.after || CONTEXT_DEFAULT.after) > CONTEXT_DEFAULT.after;
-  // 文件指纹与元数据证据只描述文件本身，没有「片段」可对照。
-  // 这里换一句说明，避免右侧明明是「完全相同」，左中两列却写「没有提供原文位置」。
+  // 文件指纹与元数据证据只描述文件本身，没有「片段」可对照，
+  // 改为展示两侧各自的文件属性、指纹或匹配明细，便于横向比较。
   const fileLevel = item.evidence_type === "file" || item.evidence_type === "metadata";
   const bodyHtml = fileLevel
-    ? `<div class="muted small">文件级证据</div>`
+    ? forensicSideBodyHtml(item, side, payload, forensicData)
     : sideSegmentsHtml(payload);
   /* 仅 PDF 原件支持同源内嵌预览；页码取证据定位到的页。 */
   const pdfPage = payload?.file_type === "pdf"
@@ -3172,6 +3387,24 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
   const bodyA = $("#side-a-body", container);
   const bodyB = $("#side-b-body", container);
   let batchCtrl = null;
+  /* 文件级证据的两侧明细（metadata_a / metadata_b / images 等）只随详情接口返回，
+     三栏左/中列需要这些字段，因此进入视图时按需补取一次并缓存。 */
+  const forensicDataCache = new Map();
+  const hydrateForensicData = async (items) => {
+    const targets = items.filter((item) => (
+      (item.evidence_type === "file" || item.evidence_type === "metadata")
+      && !forensicDataCache.has(item.id)
+    ));
+    if (!targets.length) return;
+    await Promise.all(targets.map(async (item) => {
+      try {
+        const detail = await api(`/evidences/${item.id}`);
+        forensicDataCache.set(item.id, detail.evidence_data || {});
+      } catch (_) {
+        forensicDataCache.set(item.id, {});
+      }
+    }));
+  };
 
   const renderTabs = () => {
     $$("#evidence-tabs [data-type]", container).forEach((tab) => {
@@ -3246,7 +3479,7 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
     const fallbackName = side === "a" ? pair.company_a : pair.company_b;
     const keepScroll = body.scrollTop;
     body.innerHTML = view.items.map((item, index) =>
-      evidenceCardHtml(item, side, index, fallbackName, view.currentId)).join("")
+      evidenceCardHtml(item, side, index, fallbackName, view.currentId, forensicDataCache.get(item.id))).join("")
       || `<div class="empty">该类型暂无符合条件的证据</div>`;
     $$(`[data-evidence-id]`, body).forEach((card) => {
       card.addEventListener("click", (event) => {
@@ -3313,6 +3546,12 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
     detailEl.innerHTML = skeletonBlock(4);
     try {
       const evidence = await api(`/evidences/${id}`);
+      const cached = forensicDataCache.get(id);
+      if (evidence.evidence_data && (!cached || !Object.keys(cached).length)) {
+        forensicDataCache.set(id, evidence.evidence_data);
+        renderColumns();
+        highlightActive();
+      }
       renderDetail(evidence);
     } catch (error) {
       detailEl.innerHTML = `<div class="error-box">${esc(error.message)}</div>
@@ -3525,6 +3764,7 @@ async function mountPairViewer(container, pairId, evidenceId, options = {}) {
       view.counts = data.counts || view.counts;
       view.total = data.total || 0;
       view.items = reset ? (data.items || []) : [...view.items, ...(data.items || [])];
+      await hydrateForensicData(view.items);
       const note = $("#count-note", container);
       if (note) {
         const breakdown = view.breakdown?.[view.type];
@@ -3734,6 +3974,8 @@ function evidenceDetailHtml(evidence) {
   const sides = evidence.sides || {};
   const sideA = sidePayloadOf(evidence, "a");
   const sideB = sidePayloadOf(evidence, "b");
+  /* 详情接口返回 evidence_subtype，列表接口返回 subtype；两者都兼容 */
+  const subtype = evidence.evidence_subtype || evidence.subtype || "";
   let fields = "";
   if (evidence.evidence_type === "text") {
     const local = data.local_similarity_percent != null ? num(data.local_similarity_percent) : num(data.local_ratio) * 100;
@@ -3773,39 +4015,109 @@ function evidenceDetailHtml(evidence) {
     fields = priceEvidenceFields(evidence);
   } else if (evidence.evidence_type === "file") {
     fields = `
-      <dt>文件指纹</dt><dd class="mono small">${esc(data.file_hash || "—")}</dd>
+      <dt>文件指纹</dt><dd><span class="pill high">字节内容 100% 一致</span> <span class="mono meta-break">${esc(data.file_hash || "—")}</span></dd>
       <dt>完全相同</dt><dd>A：${esc(data.file_a_name || "—")}<br>B：${esc(data.file_b_name || "—")}</dd>
+      <dt>通俗解读</dt><dd><div class="meta-explain"><div class="meta-explain-text">两家投标人提交的原始文件字节完全一致（SHA-256 指纹相同），相当于同一份文件被当作两家标书提交，通常不存在「独立编写」的解释空间。</div></div></dd>
       <dt>说明</dt><dd class="small muted">${esc(data.note || "")}</dd>`;
-  } else if (evidence.evidence_type === "metadata" || evidence.subtype === "shared_anomaly") {
+  } else if (evidence.evidence_type === "metadata" || subtype === "shared_anomaly") {
     const shared = data.shared_fields || {};
     const labels = data.shared_field_labels || {};
     const keys = Object.keys(shared);
     /* 取证类证据的 subtype 不同，展示的重点也不同：
-       shared_metadata 看共同字段；shared_image 看图片；shared_rsid 看修订标识；
+       shared_metadata 看共同字段与计分依据；shared_image 看图片；shared_rsid 看修订标识；
        shared_contact / unusual_duration_match / role_roster_match 看具体事实值。 */
     let detailBlock = "";
-    if (keys.length) {
+    if (subtype === "shared_metadata" && keys.length) {
+      const weightTotal = data.weight != null
+        ? num(data.weight)
+        : keys.reduce((sum, key) => sum + (META_FIELD_WEIGHTS[key] || 0), 0);
+      const riskText = weightTotal >= 4 ? "高风险" : weightTotal >= 2 ? "中风险" : "不足以单独构成异常";
+      const scoreRows = keys.map((key) => {
+        const label = labels[key] || META_FIELD_LABELS[key] || key;
+        const weight = META_FIELD_WEIGHTS[key] ?? 0;
+        return `<li class="meta-score-row">
+          <span class="meta-score-field">${esc(label)} <span class="meta-score-weight">${weight} 分</span></span>
+          <span class="meta-score-value mono meta-break">${esc(shared[key])}</span>
+        </li>`;
+      }).join("");
+      const hitRows = keys.map((key) => {
+        const label = labels[key] || META_FIELD_LABELS[key] || key;
+        const weight = META_FIELD_WEIGHTS[key] ?? 0;
+        const explain = META_FIELD_EXPLAIN[key] || "该属性在双方文件中完全一致。";
+        return `<div class="meta-hit-item">
+          <div class="meta-hit-head">
+            <strong>${esc(label)}</strong>
+            <span class="pill">${weight} 分</span>
+          </div>
+          <div class="meta-hit-value mono">${esc(shared[key])}</div>
+          <div class="meta-hit-explain small muted">${esc(explain)}</div>
+        </div>`;
+      }).join("");
+      detailBlock = `
+        <dt>判定依据</dt><dd>
+          <div class="meta-explain">
+            <div class="meta-explain-title">为什么判为${esc(riskText)}</div>
+            <div class="meta-explain-text">系统按共同属性的辨识强度累计计分，命中的属性如下：</div>
+            <ul class="meta-score-list">${scoreRows}</ul>
+            <div class="meta-score-total">合计 <strong>${weightTotal} 分</strong> → <span class="pill ${esc(evidence.severity)}">${esc(riskText)}</span></div>
+            <div class="meta-explain-text small">计分规则：文档 ID / XMP ID 各 3 分；作者 / 最后修改人 / 公司名各 2 分；创建 / 生成工具各 1 分。合计 ≥ 4 分判高风险，2~3 分判中风险；仅软件工具相同（合计不足 2 分）不构成异常。</div>
+          </div>
+        </dd>
+        <dt>命中属性解读</dt><dd>
+          <div class="meta-hit-list">${hitRows}</div>
+        </dd>
+        <dt>核查指引</dt><dd class="small muted">${esc(data.note || "元数据一致提示两份文件可能出自同一编写者或设备。")} 建议核对作者/修改人是否为同一人员或同一代做机构，并结合文件内容与其他证据综合判断。</dd>`;
+    } else if (keys.length) {
       detailBlock = `<dt>共同字段</dt><dd><table class="small"><thead><tr><th>字段</th><th>值</th></tr></thead><tbody>
         ${keys.map((key) => `<tr><td>${esc(labels[key] || key)}</td><td class="mono">${esc(shared[key])}</td></tr>`).join("")}
         </tbody></table></dd>`;
-    } else if (evidence.subtype === "shared_image") {
-      detailBlock = `<dt>匹配图片</dt><dd>${num(data.match_count)} 张（其中完全相同 ${num(data.identical_count)} 张）</dd>`;
-    } else if (evidence.subtype === "shared_rsid") {
-      detailBlock = `<dt>修订标识</dt><dd>共同 ${num(data.shared_count)} 个，其中真实编辑痕迹 ${num(data.shared_trace_count)} 个</dd>`;
-    } else if (evidence.subtype === "shared_contact") {
+    } else if (subtype === "shared_image") {
+      const images = data.images || [];
+      const matchCount = num(data.match_count, images.length);
+      const identicalCount = num(data.identical_count);
+      const imageRows = images.map((match, index) => {
+        const identical = Boolean(match.identical);
+        const imageA = match.image_a || {};
+        const imageB = match.image_b || {};
+        const sizeA = imageA.width && imageA.height ? `${num(imageA.width)}×${num(imageA.height)} 像素 · ` : "";
+        const sizeB = imageB.width && imageB.height ? `${num(imageB.width)}×${num(imageB.height)} 像素 · ` : "";
+        return `<div class="meta-hit-item">
+          <div class="meta-hit-head">
+            <strong>匹配图片 ${index + 1}</strong>
+            <span class="pill ${identical ? "high" : "medium"}">${identical ? "完全相同" : "高度相似"}</span>
+          </div>
+          <div class="small">A 侧：${sizeA}SHA-256 <span class="mono meta-break">${esc(imageA.sha256 || "—")}</span></div>
+          <div class="small">B 侧：${sizeB}SHA-256 <span class="mono meta-break">${esc(imageB.sha256 || "—")}</span></div>
+          <div class="small muted">感知哈希差异：dHash ${num(match.hamming_distance)} / aHash ${num(match.ahash_distance)}（数值越小越相似，字节完全相同则为 0）</div>
+        </div>`;
+      }).join("");
+      detailBlock = `
+        <dt>匹配图片</dt><dd>共 <strong>${matchCount}</strong> 张匹配，其中完全相同 <strong>${identicalCount}</strong> 张</dd>
+        <dt>通俗解读</dt><dd><div class="meta-explain"><div class="meta-explain-text">同一张图片同时出现在两家企业的标书中，常见于公章、资质证书扫描件、业绩截图等素材被直接复用。字节完全相同属于强关联；高度相似通常是同一张图被重新压缩、裁剪或截图。</div></div></dd>
+        <dt>核查指引</dt><dd class="small muted">${esc(data.note || "图片相同通常说明双方共用了同一份素材。")} 建议核对图片所在页码与业务归属，排除公开图库、通用公章样式或招标代理统一发放的模板素材；若为印章或证书扫描件且双方无法说明来源，可确认异常。</dd>
+        <dt>图片明细</dt><dd><div class="meta-hit-list">${imageRows || '<div class="small muted">未提供图片明细</div>'}</div></dd>`;
+    } else if (subtype === "shared_rsid") {
+      const sharedIds = data.shared_ids || [];
+      const overlap = data.overlap_ratio != null ? `${(num(data.overlap_ratio) * 100).toFixed(1)}%` : "—";
+      detailBlock = `
+        <dt>修订标识</dt><dd>共同 <strong>${num(data.shared_count)}</strong> 个，其中真实编辑痕迹 <strong>${num(data.shared_trace_count)}</strong> 个（标识重合率 ${esc(overlap)}）</dd>
+        <dt>通俗解读</dt><dd><div class="meta-explain"><div class="meta-explain-text">Word 每次编辑会话都会随机生成内部修订标识（RSID）。正常独立编写的文档不会得到同一批随机编号；只有从同一份底稿另存、改名或继续修改时，这些编号才会成批保留，改抬头、换措辞都清不掉。</div></div></dd>
+        <dt>核查指引</dt><dd class="small muted">${esc(data.note || "Word 修订标识由编辑会话随机生成，成批相同通常来自同一份底稿。")} 建议结合两份文档的正文、提交时间与制作人员核实是否共用底稿；真实编辑痕迹达到门槛时，线索强度更高。</dd>
+        ${sharedIds.length ? `<dt>共有标识示例</dt><dd><div class="meta-id-chips">${sharedIds.slice(0, 20).map((id) => `<span class="meta-id-chip mono">${esc(id)}</span>`).join("")}</div></dd>` : ""}`;
+    } else if (subtype === "shared_contact") {
       detailBlock = `<dt>共用${esc(data.fact === "email" ? "邮箱" : "联系方式")}</dt><dd class="mono">${esc(data.value || "—")}</dd>`;
-    } else if (evidence.subtype === "unusual_duration_match") {
+    } else if (subtype === "unusual_duration_match") {
       detailBlock = `<dt>相同工期</dt><dd class="mono">${esc(data.value || "—")}</dd>`;
-    } else if (evidence.subtype === "role_roster_match") {
+    } else if (subtype === "role_roster_match") {
       const roster = data.roster || {};
       detailBlock = `<dt>一致岗位</dt><dd>${Object.entries(roster).map(([role, name]) => `${esc(role)}：${esc(name)}`).join("<br>") || "—"}</dd>`;
-    } else if (evidence.subtype === "shared_anomaly") {
+    } else if (subtype === "shared_anomaly") {
       detailBlock = `
         <dt>非规范写法</dt><dd><strong>${esc(data.term || "—")}</strong> <span class="muted">（应为「${esc(data.correction || "")}」）</span></dd>
         <dt>相同上下文</dt><dd class="mono small">${esc(data.context || "—")}</dd>
         <dt>出现次数</dt><dd>A 侧 ${num(data.occurrences_a)} 处 · B 侧 ${num(data.occurrences_b)} 处</dd>
         ${data.batch_common ? `<dt>批次共性</dt><dd class="small">该写法在本批次多家文件中出现，按行业通病处理，不计入风险</dd>` : ""}`;
-    } else if (evidence.subtype === "structure_similarity") {
+    } else if (subtype === "structure_similarity") {
       const comparison = data.comparison || {};
       const samples = (comparison.title_samples || []).map((title) => `<li>${esc(title)}</li>`).join("");
       detailBlock = `
@@ -3816,7 +4128,7 @@ function evidenceDetailHtml(evidence) {
     }
     fields = `
       ${detailBlock}
-      ${evidence.subtype === "shared_anomaly" ? "" : `<dt>涉及文件</dt><dd class="small">A：${esc(data.file_a_name || "—")}<br>B：${esc(data.file_b_name || "—")}</dd>`}
+      ${subtype === "shared_anomaly" ? "" : `<dt>涉及文件</dt><dd class="small">A：${esc(data.file_a_name || "—")}<br>B：${esc(data.file_b_name || "—")}</dd>`}
       <dt>说明</dt><dd class="small muted">${esc(data.note || "")}</dd>`;
   }
 
