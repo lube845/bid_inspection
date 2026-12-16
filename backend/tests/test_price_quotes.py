@@ -88,6 +88,20 @@ def test_import_matches_by_credit_code_and_commits(db):
     assert quote.source_ref["batch_id"]
 
 
+def test_import_prefers_company_name_over_credit_code(db):
+    project = _project(db)
+    by_name = _company(db, project, "甲公司", "91310000AAA")
+    _company(db, project, "乙公司", "91310000BBB")
+    # 名称与信用代码分别指向不同企业时，应以企业名称为准
+    data = _xlsx([HEADER, ["甲公司", "91310000BBB", 7_770_000, "", ""]])
+
+    result = quote_service.import_quotes(db, project, "quotes.xlsx", data, dry_run=False)
+
+    assert result["summary"]["total"] == 1
+    quote = db.query(PriceQuote).filter(PriceQuote.company_id == by_name.id).one()
+    assert float(quote.amount) == 7_770_000
+
+
 def test_import_reports_row_errors(db):
     project = _project(db)
     _company(db, project, "甲公司")

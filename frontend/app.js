@@ -1415,7 +1415,7 @@ function companyDetailHtml(company, project) {
       ${canEditProject() ? `
       <button class="btn small" data-move-up="${file.id}" aria-label="上移文件：${esc(file.file_name)}" ${index === 0 ? "disabled" : ""}>${icon("arrow-up")}</button>
       <button class="btn small" data-move-down="${file.id}" aria-label="下移文件：${esc(file.file_name)}" ${index === files.length - 1 ? "disabled" : ""}>${icon("arrow-down")}</button>` : ""}
-      <button type="button" class="btn small" data-open-file="${esc(file.id)}">${icon("external")}查看</button>
+      <button type="button" class="btn small" data-open-file="${esc(file.id)}">${icon("eye")}查看</button>
       ${canEditProject() ? `<button class="btn small" data-parse="${file.id}">${file.parse_status === "success" ? "重新解析" : "解析"}</button>
       <button class="btn small danger" data-delete-file="${file.id}" data-file-name="${esc(file.file_name)}" aria-label="删除文件：${esc(file.file_name)}">${icon("trash")}删除</button>` : ""}
     </div>`).join("");
@@ -2491,25 +2491,34 @@ function openControlPriceModal(project, current, onSaved) {
     </form>`,
     footer: `<button class="btn" data-close>取消</button><button class="btn primary" id="control-price-submit">保存</button>`,
   });
+  const form = $("#control-price-form", modal.root);
   const submit = $("#control-price-submit", modal.root);
-  submit.addEventListener("click", () => withBusy(submit, async () => {
-    const raw = $("#control-price-value", modal.root).value.trim();
-    let value = null;
-    if (raw !== "") {
-      value = Number(raw);
-      if (!Number.isFinite(value) || value < 0) {
-        toast("招标控制价需为不小于 0 的数字", "error");
-        return;
+  const saveControlPrice = () => {
+    if (submit.disabled) return;
+    return withBusy(submit, async () => {
+      const raw = $("#control-price-value", modal.root).value.trim();
+      let value = null;
+      if (raw !== "") {
+        value = Number(raw);
+        if (!Number.isFinite(value) || value < 0) {
+          toast("招标控制价需为不小于 0 的数字", "error");
+          return;
+        }
       }
-    }
-    try {
-      await api(`/projects/${project.id}`, { method: "PATCH", body: { control_price: value } });
-      project.control_price = value;
-      modal.close();
-      toast(value == null ? "已清除招标控制价" : "招标控制价已保存", "success");
-      onSaved?.();
-    } catch (error) { toast(error.message, "error"); }
-  }, "保存中…"));
+      try {
+        await api(`/projects/${project.id}`, { method: "PATCH", body: { control_price: value } });
+        project.control_price = value;
+        modal.close();
+        toast(value == null ? "已清除招标控制价" : "招标控制价已保存", "success");
+        onSaved?.();
+      } catch (error) { toast(error.message, "error"); }
+    }, "保存中…");
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveControlPrice();
+  });
+  submit.addEventListener("click", saveControlPrice);
 }
 
 async function renderPriceMatrix(container, project) {
@@ -2652,7 +2661,7 @@ async function renderPriceMatrix(container, project) {
     const badges = [
       controlPrice != null && hasAmount && over ? `<span class="pill bad">超控制价</span>` : "",
       controlPrice != null && hasAmount && !over ? `<span class="pill ok">未超控制价</span>` : "",
-      controlPrice != null && hasAmount && company.in_close_band ? `<span class="pill low">接近均值</span>` : "",
+      hasAmount && company.in_close_band ? `<span class="pill low">接近均值</span>` : "",
     ].join("");
     const barTitle = hasAmount
       ? `${company.name}：${money(amount)} 元${controlPrice != null && rate != null ? ` · ${rate > 0 ? "上浮" : rate < 0 ? "下浮" : "持平"} ${Math.abs(rate * 100).toFixed(2)}%` : ""}`

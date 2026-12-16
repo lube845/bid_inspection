@@ -338,9 +338,9 @@ def import_quotes(
         amount_upper = cell("大写金额")
         remark = cell("备注")
 
-        company = by_code.get(code) if code else None
-        if company is None and name:
-            company = by_name.get(name)
+        company = by_name.get(name) if name else None
+        if company is None and code:
+            company = by_code.get(code)
         if company is None:
             errors.append(
                 {"row": offset, "field": "company", "message": f"未找到企业：{name or code or '（空）'}"}

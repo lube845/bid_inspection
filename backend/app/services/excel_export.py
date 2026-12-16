@@ -643,12 +643,16 @@ def export_excel(
             ["投标人名称", "投标总报价（元）", "控制价差额（元）", "是否超控制价"],
             start=1,
         ):
-            cell = overview_ws.cell(row=status_row, column=column, value=title)
+            cell = overview_ws.cell(
+                row=status_row, column=column, value=safe_cell(clip(title))
+            )
             cell.font = Font(bold=True)
-        for index, row in enumerate(quote_rows, start=1):
+        row_offset = 0
+        for row in quote_rows:
             amount = row[2]
             if amount in (None, ""):
                 continue
+            row_offset += 1
             numeric = float(amount)
             diff = numeric - control_price
             cells = [
@@ -658,7 +662,11 @@ def export_excel(
                 ("control_over", "是" if diff > 0.005 else "否"),
             ]
             for column, (_, value) in enumerate(cells, start=1):
-                target = overview_ws.cell(row=status_row + index, column=column, value=value)
+                target = overview_ws.cell(
+                    row=status_row + row_offset,
+                    column=column,
+                    value=safe_cell(clip(value)),
+                )
                 if column == 2:
                     target.number_format = "#,##0.00"
                 if column == 3:

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.models import (
     AnalysisTask,
     AuditLog,
@@ -161,7 +162,7 @@ def project_stats(db: Session, project: Project) -> dict:
 
     return {
         "company_count": len(companies),
-        "company_limit": 20,
+        "company_limit": settings.max_companies_per_project,
         "file_count": len(bid_files),
         "parsed_file_count": len(parsed_files),
         "analyzable_company_count": len(analyzable_companies),

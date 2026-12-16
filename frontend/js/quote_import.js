@@ -33,7 +33,7 @@
       wide: true,
       body: `
         <div class="row" style="justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-          <div class="small muted">按「企业名称」或「统一社会信用代码」匹配本项目企业；先预览校验，确认后才会写入。</div>
+          <div class="small muted">优先按「企业名称」匹配本项目企业（统一社会信用代码选填）；先预览校验，确认后才会写入。</div>
           <button type="button" class="btn small" id="quote-template-download">${icon("download")}下载导入模板</button>
         </div>
         <div class="upload-dropzone" id="quote-dropzone" role="button" tabindex="0" aria-label="选择 Excel 或 CSV 报价单">
