@@ -369,26 +369,44 @@ def build_price_matrix(db: Session, project: Project) -> dict:
     for company_id, rows in imported_by_company.items():
         if company_id not in names:
             continue
-        cells_source[company_id] = {
-            row["key"]: _Cell(
+        company_cells: dict[str, _Cell] = {}
+        for row in rows:
+            ref = row.get("source_ref") or {}
+            source_kind = row.get("source_kind") or "import"
+            is_price_file = source_kind in {"import", "manual"}
+            source = {
+                "locator_precision": (
+                    "price_file"
+                    if is_price_file
+                    else (ref.get("locator_precision") or "block")
+                ),
+                "source_kind": source_kind,
+                "file_id": ref.get("file_id"),
+                "file_name": (
+                    ref.get("filename")
+                    or ref.get("file_name")
+                    or ("价格文件" if is_price_file else "投标文件")
+                ),
+                "page_index": ref.get("page_index") or 1,
+                "raw_name": row["name"],
+            }
+            for extra_key in (
+                "block_id",
+                "block_index",
+                "start_offset",
+                "end_offset",
+                "snippet",
+                "extraction_method",
+            ):
+                if extra_key in ref:
+                    source[extra_key] = ref[extra_key]
+            company_cells[row["key"]] = _Cell(
                 company_id=company_id,
                 amount=float(row["unit_price"]),
-                source={
-                    "locator_precision": "price_file",
-                    "source_kind": "import",
-                    "file_id": (row.get("source_ref") or {}).get("file_id"),
-                    "file_name": (
-                        (row.get("source_ref") or {}).get("filename")
-                        or (row.get("source_ref") or {}).get("file_name")
-                        or "价格文件"
-                    ),
-                    "page_index": (row.get("source_ref") or {}).get("page_index") or 1,
-                    "raw_name": row["name"],
-                },
+                source=source,
                 raw_name=row["name"],
             )
-            for row in rows
-        }
+        cells_source[company_id] = company_cells
     for entry in _task_blocks(db, task) if task is not None else []:
         company_id = entry["company_id"]
         if company_id not in names or company_id in cells_source:
@@ -586,7 +604,7 @@ def _company_payload(
     db: Session, company: Company, task: AnalysisTask | None
 ) -> dict:
     """企业的总价信息（与报价速览同口径：人工/导入 > 自动识别）。"""
-    from app.services.quote_service import _active_quote
+    from app.services.quote_service import _active_authoritative_quote
 
     entries = (
         ((task.analysis_config or {}).get("price_snapshot") or {}).get("entries") or {}
@@ -594,7 +612,7 @@ def _company_payload(
         else {}
     )
     entry = entries.get(company.id) or {}
-    manual = _active_quote(db, company.project_id, company.id)
+    manual = _active_authoritative_quote(db, company.project_id, company.id)
     amount = float(manual.amount) if manual else entry.get("amount")
     return {
         "id": company.id,

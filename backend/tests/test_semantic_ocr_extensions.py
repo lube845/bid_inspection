@@ -34,7 +34,9 @@ class _FakeResponse:
         return False
 
 
-def _block(text: str, company_id: str = "c1") -> BlockRef:
+def _block(
+    text: str, company_id: str = "c1", block_type: str = "paragraph"
+) -> BlockRef:
     return BlockRef(
         company_id=company_id,
         company_name="甲公司" if company_id == "c1" else "乙公司",
@@ -48,7 +50,7 @@ def _block(text: str, company_id: str = "c1") -> BlockRef:
         block_index=0,
         content=text,
         normalized=text,
-        block_type="paragraph",
+        block_type=block_type,
     )
 
 
@@ -111,9 +113,10 @@ def test_unknown_semantic_provider_falls_back_to_null():
 
 def test_semantic_supplement_returns_explainable_matches():
     provider = _RecordingProvider()
+    text = "技术方案正文：本方案涵盖系统架构设计、实施计划、质量保障与运维服务等完整内容。"
     matches = supplement_semantic_matches(
-        [_block("技术方案正文")],
-        [_block("技术方案正文", "c2")],
+        [_block(text)],
+        [_block(text, "c2")],
         provider=provider,
         enabled=True,
     )
@@ -125,6 +128,51 @@ def test_semantic_supplement_returns_explainable_matches():
     assert match.source_a["file_name"] == "标书.pdf"
     assert match.source_b["company_name"] == "乙公司"
     assert match.as_evidence_data()["semantic_score"] == 0.91
+
+
+def test_semantic_supplement_filters_headings_and_short_fragments():
+    """短标题/过短正文不能占用语义召回 top_k（实测 12 字标题被当成查重证据）。"""
+    provider = _RecordingProvider()
+    heading = _block("二、售后服务与应急响应承诺", block_type="heading")
+    long_heading = _block(
+        "二、售后服务与应急响应承诺及质保期维护故障处理专项说明", block_type="heading"
+    )
+    short_body = _block("质保期维护")
+    matches = supplement_semantic_matches(
+        [heading, long_heading, short_body],
+        [_block("二、质保期维护与故障处理承诺", "c2", block_type="heading")],
+        provider=provider,
+        enabled=True,
+    )
+    assert matches == []
+    assert provider.calls == 0
+
+    # 正文达到默认 30 字才参与召回；提高 min_chars 时同样生效
+    body = _block("二、质保期维护与故障处理承诺。我方提供全天候响应服务，确保故障及时处理。")
+    matches = supplement_semantic_matches(
+        [heading, short_body, body],
+        [heading, body],
+        provider=provider,
+        enabled=True,
+        min_chars=30,
+    )
+    assert provider.calls == 1
+    assert len(matches) == 1
+    assert matches[0].fragment_a.fragment_id == "b1"
+    assert len(matches[0].fragment_a.text) >= 30
+
+    provider_strict = _RecordingProvider()
+    assert (
+        supplement_semantic_matches(
+            [body],
+            [body],
+            provider=provider_strict,
+            enabled=True,
+            min_chars=len(body.content) + 1,
+        )
+        == []
+    )
+    assert provider_strict.calls == 0
 
 
 # --- 通用 OCR ---------------------------------------------------------------

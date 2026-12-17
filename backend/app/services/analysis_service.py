@@ -951,6 +951,8 @@ def run_task(db: Session, task_id: str) -> AnalysisTask:
                 task,
                 f"已加载 {company['company_name']} 的 {len(blocks)} 个文本文块",
             )
+        if project is not None and Dimension.PRICE.value in dimensions:
+            _persist_auto_price_items(db, project, companies, blocks_by_company)
         db.commit()
         if _cancelled(db, task):
             return task
@@ -1845,6 +1847,48 @@ def _run_file_forensics(
     return highest
 
 
+def _persist_auto_price_items(
+    db: Session,
+    project: Project,
+    companies: list[dict],
+    blocks_by_company: dict[str, list[BlockRef]],
+) -> None:
+    """把正文/OCR 识别到的清单分项持久化为 ``PriceItem(source_kind="auto")``。
+
+    ``quote_service`` 内保证人工导入/补录优先、自动结果幂等；这里只负责把
+    文本块抽出的分项连同原件定位（文件/页码/块/偏移/合价）整理成行。
+    """
+    for company in companies:
+        company_id = company.get("company_id")
+        blocks = blocks_by_company.get(company_id, [])
+        items = extract_line_items(blocks)
+        if not items:
+            continue
+        company_obj = db.get(Company, company_id)
+        if company_obj is None:
+            continue
+        rows: list[dict] = []
+        for item in items.values():
+            source_ref = dict(item.source or {})
+            if item.line_total is not None:
+                source_ref["line_total"] = round(float(item.line_total), 4)
+            rows.append(
+                {
+                    "key": item.key,
+                    "name": item.raw_name,
+                    "unit_price": item.unit_price,
+                    "unit": item.unit,
+                    "quantity": item.quantity,
+                    "line_total": item.line_total,
+                    "source_ref": source_ref,
+                }
+            )
+        quote_service.save_auto_price_items(
+            db, project, company_obj, rows, commit=False
+        )
+    db.flush()
+
+
 def _build_manual_price_snapshot(db: Session, project_id: str, companies: list[Company]) -> dict:
     """把当前有效的人工报价固化成任务快照的一份拷贝。"""
     if not companies:
@@ -1856,6 +1900,7 @@ def _build_manual_price_snapshot(db: Session, project_id: str, companies: list[C
             PriceQuote.project_id == project_id,
             PriceQuote.company_id.in_(ids),
             PriceQuote.is_active.is_(True),
+            PriceQuote.source_kind != "auto",
         )
     )
     entries: dict[str, dict] = {}
@@ -1924,6 +1969,19 @@ def _ensure_price_snapshot(
             if quote.inconsistent
             else [],
         }
+        project_obj = db.get(Project, task.project_id)
+        company_obj = db.get(Company, company_id)
+        if project_obj is not None and company_obj is not None:
+            quote_service.save_auto_quote(
+                db,
+                project_obj,
+                company_obj,
+                quote.amount,
+                amount_upper=quote.upper,
+                raw_text=quote.raw,
+                source_ref=quote.source,
+                commit=False,
+            )
         changed = True
 
     if changed:
@@ -1948,6 +2006,7 @@ def _stale_price_quotes(db: Session, task: AnalysisTask) -> list[dict]:
             select(PriceQuote).where(
                 PriceQuote.project_id == task.project_id,
                 PriceQuote.is_active.is_(True),
+                PriceQuote.source_kind != "auto",
             )
         )
     }
@@ -2210,6 +2269,13 @@ def retry_pair(db: Session, task: AnalysisTask, pair: ComparisonPair) -> Compari
 
     # 结构/错字取证依赖批次上下文（招标标题、批次共性错字），重试单条也要重建
     forensic_context = _prepare_forensic_context(db, task, blocks_by_company, snapshot)
+
+    project = db.get(Project, task.project_id)
+    if (
+        project is not None
+        and Dimension.PRICE.value in task.analysis_config.get("dimensions", ALL_DIMENSIONS)
+    ):
+        _persist_auto_price_items(db, project, companies, blocks_by_company)
 
     # 保留历史证据与执行记录，只将旧证据标记为非当前，避免直接覆盖历史
     for evidence in list(pair.evidences):

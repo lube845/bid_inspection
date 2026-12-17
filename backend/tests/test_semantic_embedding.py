@@ -18,7 +18,10 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app.analysis.text_similarity import build_semantic_evidences
+from app.analysis.chunking import ChunkSegment, TextChunk
+from app.analysis.sources import BlockRef
+from app.analysis.text_similarity import TextMatch, build_semantic_evidences
+from app.utils.text import normalize_with_map
 from app.main import app
 from app.models import AnalysisTask, AnalysisTaskLog, AuditLog, ComparisonEvidence
 from app.seed import seed_demo
@@ -390,6 +393,169 @@ def test_build_semantic_evidences_skips_character_level_block_pairs():
     assert draft.evidence_data["block_a_id"] == "b3"
     assert draft.source_a["block_id"] == "b3"
     assert draft.source_b["block_id"] == "b4"
+
+
+def _chunk_with_blocks(
+    chunk_id: str, company_id: str, company_name: str, entries: list[tuple[str, str]]
+) -> TextChunk:
+    segments = []
+    normalized_parts: list[str] = []
+    for block_id, content in entries:
+        normalized, index_map = normalize_with_map(content)
+        block = BlockRef(
+            company_id=company_id,
+            company_name=company_name,
+            file_id=f"f-{company_id}",
+            file_name=f"{company_name}.pdf",
+            file_type="pdf",
+            file_version=1,
+            page_index=1,
+            printed_page_number=None,
+            block_id=block_id,
+            block_index=len(segments),
+            content=content,
+            normalized=normalized,
+            block_type="paragraph",
+        )
+        segments.append(
+            ChunkSegment(
+                block=block,
+                start=0,
+                end=len(content),
+                normalized=normalized,
+                index_map=index_map,
+            )
+        )
+        normalized_parts.append(normalized)
+    return TextChunk(
+        chunk_id=chunk_id,
+        company_id=company_id,
+        company_name=company_name,
+        file_id=f"f-{company_id}",
+        file_name=f"{company_name}.pdf",
+        file_type="pdf",
+        file_version=1,
+        chunk_index=0,
+        content_type="technical",
+        chapter="",
+        section="",
+        segments=segments,
+        text="\n".join(content for _, content in entries),
+        normalized="".join(normalized_parts),
+    )
+
+
+def _text_match(chunk_a: TextChunk, chunk_b: TextChunk, a_end: int, b_end: int):
+    return TextMatch(
+        chunk_a=chunk_a,
+        chunk_b=chunk_b,
+        a_start=0,
+        a_end=a_end,
+        b_start=0,
+        b_end=b_end,
+        matched_chars=min(a_end, b_end),
+        similarity=0.9,
+        local_ratio=0.9,
+        chunk_similarity=0.9,
+        effective_chars=min(a_end, b_end),
+        repetition=0.0,
+        low_information=False,
+        excluded_by_tender=False,
+        public_ratio=0.0,
+        text=chunk_a.normalized[:a_end],
+        text_b=chunk_b.normalized[:b_end],
+    )
+
+
+def test_semantic_dedup_only_covers_matched_block_not_whole_chunk():
+    """同一 chunk 内：逐字照抄段已被文本命中，相邻独立洗稿段仍须保留语义证据。"""
+    copy_text = (
+        "我方承诺严格按照招标文件要求组织项目实施，配备经验丰富的项目管理团队，"
+        "并在合同签订后十日内在项目现场完成全部部署准备工作，确保按期交付使用。"
+    )
+    wash_text = (
+        "本公司将依据采购方提出的建设目标制定详尽的实施方案，安排资深技术人员常驻现场，"
+        "在协议生效后的规定期限内完成系统上线与联调测试，并提交完整验收资料供审阅确认。"
+    )
+    chunk_a = _chunk_with_blocks(
+        "chunk-a",
+        "c1",
+        "甲公司",
+        [("copy-a", copy_text), ("wash-a", wash_text)],
+    )
+    chunk_b = _chunk_with_blocks(
+        "chunk-b",
+        "c2",
+        "乙公司",
+        [("copy-b", copy_text), ("wash-b", wash_text)],
+    )
+    assert chunk_a.block_ids == ["copy-a", "wash-a"]
+    copy_len_a = len(chunk_a.segments[0].normalized)
+    copy_len_b = len(chunk_b.segments[0].normalized)
+    text_match = _text_match(chunk_a, chunk_b, copy_len_a, copy_len_b)
+
+    copy_match = semantic.SemanticMatch(
+        score=0.99,
+        source_a=chunk_a.segments[0].block.source(),
+        source_b=chunk_b.segments[0].block.source(),
+        reason="逐字相同",
+        text_a=copy_text,
+        text_b=copy_text,
+        fragment_a=_fragment("copy-a", copy_text, "c1"),
+        fragment_b=_fragment("copy-b", copy_text, "c2"),
+    )
+    wash_match = semantic.SemanticMatch(
+        score=0.74,
+        source_a=chunk_a.segments[1].block.source(),
+        source_b=chunk_b.segments[1].block.source(),
+        reason="语义向量余弦相似度 74.0%",
+        text_a=wash_text,
+        text_b=wash_text,
+        fragment_a=_fragment("wash-a", wash_text, "c1"),
+        fragment_b=_fragment("wash-b", wash_text, "c2"),
+    )
+
+    drafts = build_semantic_evidences([copy_match, wash_match], [text_match])
+
+    assert len(drafts) == 1
+    draft = drafts[0]
+    assert draft.evidence_data["block_a_id"] == "wash-a"
+    assert draft.evidence_data["block_b_id"] == "wash-b"
+    assert draft.evidence_data["semantic_score"] == 0.74
+    assert "本公司将依据采购方" in draft.evidence_data["matched_text"]
+
+
+def test_semantic_dedup_same_block_partial_text_is_not_swallowed():
+    """同一块里只被文本命中了前半段时，整块的语义复查仍可产出证据。"""
+    copy_text = (
+        "我方承诺严格按照招标文件要求组织项目实施，配备经验丰富的项目管理团队，"
+        "并在合同签订后十日内在项目现场完成全部部署准备工作，确保按期交付使用。"
+    )
+    wash_text = (
+        "本公司将依据采购方提出的建设目标制定详尽的实施方案，安排资深技术人员常驻现场，"
+        "在协议生效后的规定期限内完成系统上线与联调测试，并提交完整验收资料供审阅确认。"
+    )
+    combined = copy_text + "。\n" + wash_text
+    chunk_a = _chunk_with_blocks("chunk-a", "c1", "甲公司", [("mixed-a", combined)])
+    chunk_b = _chunk_with_blocks("chunk-b", "c2", "乙公司", [("mixed-b", combined)])
+    copy_len = len(normalize_with_map(copy_text)[0])
+    text_match = _text_match(chunk_a, chunk_b, copy_len, copy_len)
+    semantic_match = semantic.SemanticMatch(
+        score=0.71,
+        source_a=chunk_a.segments[0].block.source(),
+        source_b=chunk_b.segments[0].block.source(),
+        reason="语义向量余弦相似度 71.0%",
+        text_a=combined,
+        text_b=combined,
+        fragment_a=_fragment("mixed-a", combined, "c1"),
+        fragment_b=_fragment("mixed-b", combined, "c2"),
+    )
+
+    drafts = build_semantic_evidences([semantic_match], [text_match])
+
+    assert len(drafts) == 1
+    assert drafts[0].evidence_data["block_a_id"] == "mixed-a"
+    assert drafts[0].evidence_data["semantic_score"] == 0.71
 
 
 class _LastFragmentProvider(semantic.SemanticProvider):

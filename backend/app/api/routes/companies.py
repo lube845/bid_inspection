@@ -103,7 +103,12 @@ def get_company_detail(
         "total_updated_at": quote.updated_at if quote else None,
         "item_count": len(items),
         "item_source": items[0]["source_kind"] if items else None,
-        "item_file": (items[0].get("source_ref") or {}).get("filename") if items else None,
+        "item_file": (
+            (items[0].get("source_ref") or {}).get("filename")
+            or (items[0].get("source_ref") or {}).get("file_name")
+            if items
+            else None
+        ),
     }
     return payload
 

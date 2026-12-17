@@ -50,8 +50,27 @@ _TABLE_TOTAL_KEYWORDS = r"(?:" + "|".join(
 _UNIT_PATTERN = r"亿元|百万元|万元|千元|万|亿|元"
 # 数字：支持千分位、全角数字（NFKC 前的原文里可能出现）
 _NUMBER_PATTERN = r"[0-9０-９][0-9０-９,，]*(?:\.[0-9０-９]{1,2})?"
+# 标签后的括号说明（含税 / 人民币 / 大写 / 单位）。OCR 常把左右括号识别成
+# 不同全半角（如「（含税):」），所以左右括号分别匹配，且只要括号内是短说明。
+_BRACKET_NOTE = r"\s*[（(][^（）()\r\n]{0,24}[）)]"
+_BRACKET_NOTES = rf"(?:{_BRACKET_NOTE}){{0,2}}"
 # 标签与数字之间允许插入的填充：为、是、冒号、括号说明、货币符号、空白
 _LABEL_TO_NUMBER = r"\s*(?:为|是)?\s*[:：]?\s*(?:人民币|RMB|￥|¥)?\s*"
+# 表格表头/列名：表格汇总行正则不能在「合价（元）\n1\t」这类表头上误命中
+_TABLE_HEADER_WORDS = (
+    "序号",
+    "项目名称",
+    "分项名称",
+    "清单项目",
+    "名称",
+    "单位",
+    "数量",
+    "单价",
+    "合价",
+    "规格",
+    "型号",
+    "备注",
+)
 # 兼容：
 #   投标总报价：10,000,000.00 元
 #   投标总报价（人民币元）：9986000
@@ -61,11 +80,9 @@ _LABEL_TO_NUMBER = r"\s*(?:为|是)?\s*[:：]?\s*(?:人民币|RMB|￥|¥)?\s*"
 #   投标总报价（大写）：壹仟万元整            ← 纯大写金额走 _UPPER_TOTAL_PATTERN
 _TOTAL_PATTERN = re.compile(
     rf"(?:{_TOTAL_KEYWORDS})"
-    rf"(?:\s*[（(]\s*(?:人民币|大写)?\s*({_UNIT_PATTERN})\s*[）)])?"
-    # 括号里只有币种、没有单位：投标总价（人民币）：1,400,000.00 元
-    rf"(?:\s*[（(]\s*(?:人民币|RMB|￥|¥)\s*[）)])?"
+    rf"(?P<notes>{_BRACKET_NOTES})"
     rf"{_LABEL_TO_NUMBER}"
-    rf"({_NUMBER_PATTERN})\s*({_UNIT_PATTERN})?"
+    rf"(?P<number>{_NUMBER_PATTERN})\s*(?P<unit>{_UNIT_PATTERN})?"
 )
 # 表格汇总行（标签在前）：兼容竖线/制表符分隔、"合计（元）"、标签与数字换行分隔
 #   合计 | 1,400,000.00 元
@@ -91,11 +108,9 @@ _TABLE_TOTAL_AFTER_PATTERN = re.compile(
 # 只有大写金额的写法：投标总报价：壹仟万元整
 _UPPER_TOTAL_PATTERN = re.compile(
     rf"(?:{_TOTAL_KEYWORDS})"
-    rf"(?:\s*[（(]\s*(?:人民币|大写)?\s*(?:{_UNIT_PATTERN})\s*[）)])?"
-    # 括号里只有「人民币 / 大写」的写法：投标总报价（大写）：壹仟万元整
-    rf"(?:\s*[（(]\s*(?:人民币|大写|RMB)\s*[）)])?"
+    rf"(?P<notes>{_BRACKET_NOTES})"
     rf"{_LABEL_TO_NUMBER}"
-    r"([零壹贰叁肆伍陆柒捌玖拾佰仟万亿兆圆元角分整]{3,})"
+    rf"(?P<upper>[零壹贰叁肆伍陆柒捌玖拾佰仟万亿兆圆元角分整]{{3,}})"
 )
 _UPPER_PATTERN = re.compile(
     r"(?:大写金额|金额大写|大写|人民币)\s*[:：]?\s*(?:人民币)?\s*"
@@ -348,6 +363,37 @@ def _to_amount(number_text: str, unit: str | None) -> float | None:
     return amount if amount > 0 else None
 
 
+def _note_unit(notes: str | None) -> str | None:
+    """从标签后的括号说明里取金额单位，如「（含税，万元）」「(元整)」。"""
+    if not notes:
+        return None
+    for match in re.finditer(_UNIT_PATTERN, notes):
+        return match.group(0)
+    return None
+
+
+def _line_containing(text: str, index: int) -> str:
+    start = text.rfind("\n", 0, index) + 1
+    end = text.find("\n", index)
+    if end < 0:
+        end = len(text)
+    return text[start:end]
+
+
+def _table_header_context(text: str, match: re.Match) -> bool:
+    """表格汇总行是否其实命中了表头行（如「合价（元）\n1」）。"""
+    line = _line_containing(text, match.start())
+    if sum(1 for word in _TABLE_HEADER_WORDS if word in line) >= 2:
+        return True
+    # 窄表/按键识别的表头可能单独成行（只有「合价（元）」一列），随后换行
+    # 紧跟数据行序号「1	」；匹配跨行且表头行含列名时同样不能当金额。
+    if "\n" in text[match.start() : match.end()] and any(
+        word in line for word in _TABLE_HEADER_WORDS
+    ):
+        return True
+    return False
+
+
 def extract_quote(company_id: str, company_name: str, blocks: list[BlockRef]) -> Quote | None:
     """提取投标总报价。
 
@@ -371,24 +417,34 @@ def extract_quote(company_id: str, company_name: str, blocks: list[BlockRef]) ->
 
         # 先收集本块中所有「合计类」命中的金额：单个候选与多个候选不一致时，
         # 说明表格结构没有按预期解析，该块的所有候选都标记为待确认。
+        table_matches = [
+            match
+            for match in _TABLE_TOTAL_PATTERN.finditer(text)
+            if not _table_header_context(text, match)
+        ]
+        table_after_matches = [
+            match
+            for match in _TABLE_TOTAL_AFTER_PATTERN.finditer(text)
+            if not _table_header_context(text, match)
+        ]
         table_amounts = [
             amount
-            for match in _TABLE_TOTAL_PATTERN.finditer(text)
+            for match in table_matches
             for amount in [_to_amount(match.group(1), match.group(2) or "元")]
             if amount is not None
         ]
         table_amounts.extend(
             amount
-            for match in _TABLE_TOTAL_AFTER_PATTERN.finditer(text)
+            for match in table_after_matches
             for amount in [_to_amount(match.group(1), match.group(2) or "元")]
             if amount is not None
         )
 
         for match in _TOTAL_PATTERN.finditer(text):
             keyword = match.group(0)
-            # 单位可能写在括号里（人民币元）、数字后面（万元），也可能省略（按元）
-            unit = match.group(3) or match.group(1) or "元"
-            amount = _to_amount(match.group(2), unit)
+            # 单位可能写在括号说明里（含税、万元）、数字后面（万元），也可能省略（按元）
+            unit = match.group("unit") or _note_unit(match.group("notes")) or "元"
+            amount = _to_amount(match.group("number"), unit)
             if amount is None:
                 continue
             score = _keyword_weight(keyword) * 10 + has_upper * 5
@@ -399,21 +455,15 @@ def extract_quote(company_id: str, company_name: str, blocks: list[BlockRef]) ->
                 raw=match.group(0),
                 upper=upper_text,
                 block=block,
-                # group(1) 是可选括号单位，未参与匹配时 start(1) 为 -1，
-                # 会被 source 钳到块首。改为从数字起点（group 2）定位。
-                start=span(match.start(2), match.end(2))[0]
-                if match.start(2) >= 0
-                else span(match.start(0), match.end(0))[0],
-                end=span(match.start(2), match.end(2))[1]
-                if match.start(2) >= 0
-                else span(match.start(0), match.end(0))[1],
+                start=span(match.start("number"), match.end("number"))[0],
+                end=span(match.start("number"), match.end("number"))[1],
                 alternatives=table_amounts or None,
             )
             candidates.append((score, -order, quote))
 
         # 表格汇总行：标签在前（合计 | 1,400,000.00 元）或数字在前（1,400,000.00 元（合计））。
         # 权重低于「投标总报价」等显式标签，只在没有更好候选时胜出。
-        for match in _TABLE_TOTAL_PATTERN.finditer(text):
+        for match in table_matches:
             amount = _to_amount(match.group(1), match.group(2) or "元")
             if amount is None:
                 continue
@@ -431,7 +481,7 @@ def extract_quote(company_id: str, company_name: str, blocks: list[BlockRef]) ->
             )
             candidates.append((score, -order, quote))
 
-        for match in _TABLE_TOTAL_AFTER_PATTERN.finditer(text):
+        for match in table_after_matches:
             amount = _to_amount(match.group(1), match.group(2) or "元")
             if amount is None:
                 continue
@@ -451,7 +501,7 @@ def extract_quote(company_id: str, company_name: str, blocks: list[BlockRef]) ->
 
         # 只有大写金额的写法（投标总报价：壹仟万元整）
         for match in _UPPER_TOTAL_PATTERN.finditer(text):
-            amount = parse_upper_amount(match.group(1))
+            amount = parse_upper_amount(match.group("upper"))
             if not amount or amount <= 0:
                 continue
             score = _keyword_weight(match.group(0)) * 10 + 5
@@ -460,10 +510,10 @@ def extract_quote(company_id: str, company_name: str, blocks: list[BlockRef]) ->
                 company_name=company_name,
                 amount=amount,
                 raw=match.group(0),
-                upper=match.group(1),
+                upper=match.group("upper"),
                 block=block,
-                start=span(match.start(1), match.end(1))[0],
-                end=span(match.start(1), match.end(1))[1],
+                start=span(match.start("upper"), match.end("upper"))[0],
+                end=span(match.start("upper"), match.end("upper"))[1],
             )
             candidates.append((score, -order, quote))
 

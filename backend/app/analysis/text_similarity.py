@@ -33,7 +33,12 @@ from app.analysis.template import TemplateProfile
 from app.analysis.thresholds import text_thresholds
 from app.core.config import settings
 from app.models.enums import EvidenceType, RiskLevel
-from app.utils.text import compact_snippet, normalize_with_map, stable_hash
+from app.utils.text import (
+    compact_snippet,
+    normalize,
+    normalize_with_map,
+    stable_hash,
+)
 
 SHINGLE_SIZE = 3
 # 单条证据的最低相似字符数：太短的雷同（如「投标人盖章」）没有举证价值
@@ -1094,6 +1099,33 @@ def build_tender_baseline(
     return TenderBaseline.from_chunks(chunks, int(rules["text_shingle_size"]))
 
 
+_SEMANTIC_SKIP_BLOCK_TYPES = {"heading", "title"}
+
+
+def _semantic_fragment(block: BlockRef, min_chars: int):
+    """构造语义召回片段；跳过标题和正文过短的块。
+
+    短标题（如「二、售后服务与应急响应承诺」）语义向量天然接近，召回后既
+    占满 ``top_k`` 又缺少举证价值，因此按规范化后的正文字符数过滤。
+    """
+    from app.services.semantic import SemanticFragment
+
+    content = block.content or ""
+    if not content.strip():
+        return None
+    block_type = str(getattr(block, "block_type", "") or "").strip().lower()
+    if block_type in _SEMANTIC_SKIP_BLOCK_TYPES:
+        return None
+    if len(normalize(content)) < max(0, int(min_chars)):
+        return None
+    return SemanticFragment(
+        text=content,
+        source=block.source(),
+        fragment_id=block.block_id,
+        company_id=block.company_id,
+    )
+
+
 def supplement_semantic_matches(
     blocks_a: list[BlockRef],
     blocks_b: list[BlockRef],
@@ -1101,6 +1133,7 @@ def supplement_semantic_matches(
     provider=None,
     enabled: bool | None = None,
     top_k: int | None = None,
+    min_chars: int = 30,
     config: dict | None = None,
 ) -> list:
     """二阶段语义召回扩展点。
@@ -1111,12 +1144,12 @@ def supplement_semantic_matches(
     带有与文本证据同构的 ``source_a`` / ``source_b``，可直接并入证据展示链路。
 
     只负责“召回”；是否转为证据由 :func:`build_semantic_evidences` 决定，避免
-    语义命中直接改变既有文本风险口径。
+    语义命中直接改变既有文本风险口径。标题块与规范化后不足 ``min_chars``
+    字的正文不参与召回。
     """
     from app.core.config import settings
     from app.services.semantic import (
         NullSemanticProvider,
-        SemanticFragment,
         build_semantic_provider,
     )
 
@@ -1136,28 +1169,140 @@ def supplement_semantic_matches(
         return []
 
     fragments_a = [
-        SemanticFragment(
-            text=block.content,
-            source=block.source(),
-            fragment_id=block.block_id,
-            company_id=block.company_id,
-        )
+        fragment
         for block in blocks_a
-        if block.content and block.content.strip()
+        for fragment in [_semantic_fragment(block, min_chars)]
+        if fragment is not None
     ]
     fragments_b = [
-        SemanticFragment(
-            text=block.content,
-            source=block.source(),
-            fragment_id=block.block_id,
-            company_id=block.company_id,
-        )
+        fragment
         for block in blocks_b
-        if block.content and block.content.strip()
+        for fragment in [_semantic_fragment(block, min_chars)]
+        if fragment is not None
     ]
     if not fragments_a or not fragments_b:
         return []
     return semantic_provider.match(fragments_a, fragments_b, top_k=limit)
+
+
+def _covered_block_pairs(
+    text_matches: list[TextMatch],
+) -> tuple[dict[tuple[str, str], tuple[str, str]], set[tuple[str, str]]]:
+    """统计字符级文本命中真正覆盖到的块对。
+
+    同一条文本命中可能跨越一个 chunk 里的多个块（块被合并进 chunk 后
+    ``block_ids`` 包含整块的所有块），不能直接把 ``chunk.block_ids`` 做笛卡尔
+    积——那样会把同一 chunk 里相邻但独立的洗稿段落也当成已覆盖。这里按每条
+    命中（含融合后的 members）的原始区间映射回实际块，记录两侧命中的规范化
+    文本；只有拿不到区间信息的轻量测试替身才退回 block_ids 全配对。
+
+    Returns ``(precise, fallback)``：
+    - ``precise[(block_a, block_b)] = (matched_a, matched_b)``（多条命中拼接）；
+    - ``fallback`` 是没有区间/分段信息时按 block_ids 全配对得到的集合。
+    """
+    precise_parts: dict[tuple[str, str], tuple[list[str], list[str]]] = {}
+    fallback: set[tuple[str, str]] = set()
+    for text_match in text_matches:
+        members = getattr(text_match, "members", None) or [text_match]
+        for member in members:
+            chunk_a = getattr(member, "chunk_a", None)
+            chunk_b = getattr(member, "chunk_b", None)
+            if chunk_a is None or chunk_b is None:
+                continue
+            ranges_a = _matched_block_ranges(chunk_a, member, "a")
+            ranges_b = _matched_block_ranges(chunk_b, member, "b")
+            if ranges_a is None or ranges_b is None:
+                for block_a in getattr(chunk_a, "block_ids", ()) or ():
+                    for block_b in getattr(chunk_b, "block_ids", ()) or ():
+                        fallback.add((str(block_a), str(block_b)))
+                continue
+            for block_a, text_a in ranges_a.items():
+                for block_b, text_b in ranges_b.items():
+                    if not text_a or not text_b:
+                        continue
+                    pair = (str(block_a), str(block_b))
+                    parts = precise_parts.setdefault(pair, ([], []))
+                    parts[0].append(text_a)
+                    parts[1].append(text_b)
+    precise = {
+        pair: ("".join(a_parts), "".join(b_parts))
+        for pair, (a_parts, b_parts) in precise_parts.items()
+    }
+    return precise, fallback
+
+
+def _matched_block_ranges(
+    chunk, member: TextMatch, side: str
+) -> dict[str, str] | None:
+    """把一条文本命中在 chunk 内的区间映射到块 id -> 命中文本。
+
+    拿不到区间/原始映射（例如只有 ``block_ids`` 的测试替身）时返回 ``None``。
+    """
+    start = getattr(member, f"{side}_start", None)
+    end = getattr(member, f"{side}_end", None)
+    if start is None or end is None or not hasattr(chunk, "_iter_original"):
+        return None
+    segments = getattr(chunk, "segments", None)
+    if not segments:
+        return None
+    parts: dict[str, list[str]] = {}
+    ordered: list[str] = []
+    for segment, orig_start, orig_end in chunk._iter_original(int(start), int(end)):
+        block = getattr(segment, "block", None)
+        if block is None:
+            return None
+        block_id = str(getattr(block, "block_id", "") or "")
+        if not block_id:
+            continue
+        raw = (block.content or "")[orig_start:orig_end]
+        piece = normalize(raw)
+        if not piece:
+            continue
+        if block_id not in parts:
+            ordered.append(block_id)
+        parts.setdefault(block_id, []).append(piece)
+    return {block_id: "".join(parts[block_id]) for block_id in ordered}
+
+
+def _semantic_coverage_ratio(fragment_text: str, matched_text: str) -> float:
+    """语义片段有多少比例已被字符级文本命中覆盖。
+
+    ``fragment_text`` 是完整块正文，``matched_text`` 是同一块内文本命中实际
+    覆盖的片段。两者规范化后用最长公共子序列估算覆盖率；相同段落接近 1，
+    同一 chunk 内相邻的独立改写段落则接近 0。
+    """
+    fragment = normalize(fragment_text or "")
+    matched = normalize(matched_text or "")
+    if not fragment or not matched:
+        return 0.0
+    if fragment in matched:
+        return 1.0
+    if matched in fragment:
+        return len(matched) / len(fragment)
+    matcher = SequenceMatcher(None, fragment, matched, autojunk=False)
+    common = sum(block.size for block in matcher.get_matching_blocks())
+    return common / len(fragment)
+
+
+def _semantic_covered_by_text(
+    key: tuple[str, str],
+    text_a: str | None,
+    text_b: str | None,
+    covered: dict[tuple[str, str], tuple[str, str]],
+    *,
+    threshold: float = 0.5,
+) -> bool:
+    """判断语义命中的这一对块是否已被文本相似度实质覆盖。"""
+    matched = covered.get(key)
+    if matched is None:
+        return False
+    matched_a, matched_b = matched
+    # 没有语义命中文本时只能保守按块对跳过，兼容既有语义提供方。
+    if not text_a or not text_b:
+        return True
+    ratio_a = _semantic_coverage_ratio(text_a, matched_a)
+    ratio_b = _semantic_coverage_ratio(text_b, matched_b)
+    return ratio_a >= threshold and ratio_b >= threshold
 
 
 def build_semantic_evidences(
@@ -1177,11 +1322,7 @@ def build_semantic_evidences(
     rules = text_thresholds(thresholds)
     limit = int(rules.get("max_matches_per_pair", _MAX_MATCHES_PER_PAIR))
 
-    covered: set[tuple[str, str]] = set()
-    for text_match in text_matches:
-        for block_a in text_match.chunk_a.block_ids:
-            for block_b in text_match.chunk_b.block_ids:
-                covered.add((block_a, block_b))
+    covered, fallback_covered = _covered_block_pairs(text_matches)
 
     drafts: list[EvidenceDraft] = []
     seen: set[tuple[str, str]] = set()
@@ -1194,17 +1335,18 @@ def build_semantic_evidences(
         block_b = fragment_b.fragment_id or str(fragment_b.source.get("block_id") or "")
         if not block_a or not block_b:
             continue
-        key = (block_a, block_b)
-        if key in covered or key in seen:
-            continue
-        seen.add(key)
-
         source_a = dict(fragment_a.source or {})
         source_b = dict(fragment_b.source or {})
         text_a = match.text_a or fragment_a.text or ""
         text_b = match.text_b or fragment_b.text or ""
         if not text_a.strip() or not text_b.strip():
             continue
+        key = (block_a, block_b)
+        if key in fallback_covered or key in seen:
+            continue
+        if _semantic_covered_by_text(key, text_a, text_b, covered):
+            continue
+        seen.add(key)
 
         score = max(0.0, min(1.0, float(match.score)))
         percent = round(score * 100, 1)

@@ -31,7 +31,21 @@ from app.utils.text import fold_for_match, normalize_item_name
 _PRICE_TOKEN = re.compile(r"(?:^|[\t\s|])(\d{1,9}(?:\.\d{1,4})?)(?=$|[\t\s|元])")
 _ROW_SPLIT = re.compile(r"[\t|]+|\s{2,}")
 # 这些词出现在行里说明是表头或合计行，不做单品比价
-_HEADER_WORDS = ("序号", "项目名称", "单位", "数量", "单价", "合价", "合计", "小计", "备注")
+_HEADER_WORDS = (
+    "序号",
+    "项目名称",
+    "分项名称",
+    "清单项目",
+    "单位",
+    "数量",
+    "单价",
+    "合价",
+    "合计",
+    "小计",
+    "备注",
+    "规格",
+    "型号",
+)
 
 
 @dataclass
@@ -46,6 +60,9 @@ class LineItem(BlockSpan):
     block: BlockRef
     start: int
     end: int
+    quantity: float | None = None
+    line_total: float | None = None
+    unit: str | None = None
 
 
 @dataclass
@@ -114,6 +131,16 @@ class ProportionalReport:
         return self.matched_count / self.shared_count if self.shared_count else 0.0
 
 
+def _optional_float(value) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
 def _as_int(value, default: int) -> int:
     try:
         return int(value)
@@ -145,6 +172,10 @@ def price_rows_to_line_items(
         ref = row.get("source_ref") or {}
         file_name = str(ref.get("filename") or ref.get("file_name") or "价格清单.xlsx")
         suffix = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else "xlsx"
+        quantity = _optional_float(row.get("quantity"))
+        line_total = _optional_float(row.get("line_total"))
+        if line_total is None:
+            line_total = _optional_float(ref.get("line_total"))
         block = BlockRef(
             company_id=company_id,
             company_name=company_name,
@@ -154,12 +185,14 @@ def price_rows_to_line_items(
             file_version=_as_int(ref.get("file_version"), 1),
             page_index=_as_int(ref.get("page_index"), 1),
             printed_page_number=ref.get("printed_page_number"),
-            block_id=str(row.get("id") or f"price-item-{key}"),
-            block_index=0,
+            block_id=str(ref.get("block_id") or row.get("block_id") or row.get("id") or f"price-item-{key}"),
+            block_index=_as_int(ref.get("block_index"), 0),
             content=name,
             normalized=name,
-            block_type="table",
+            block_type=str(ref.get("block_type") or "table"),
+            section_path=ref.get("section_path"),
             sheet_name=ref.get("sheet_name"),
+            extraction_method=str(ref.get("extraction_method") or "native"),
         )
         items[key] = LineItem(
             company_id=company_id,
@@ -168,8 +201,11 @@ def price_rows_to_line_items(
             raw_name=name,
             unit_price=unit_price,
             block=block,
-            start=0,
-            end=len(name),
+            start=_as_int(row.get("start"), 0),
+            end=_as_int(row.get("end"), len(name)),
+            quantity=quantity,
+            line_total=line_total,
+            unit=str(row.get("unit") or "").strip() or None,
         )
     return items
 
@@ -224,13 +260,13 @@ def _parse_row(
         return None
 
     name_cells = [
-        cell
+        (index, cell)
         for index, cell in enumerate(cells)
         if index < position and re.search(r"[一-鿿]{2,}", cell)
     ]
     if not name_cells:
         return None
-    raw_name = max(name_cells, key=len)
+    name_index, raw_name = max(name_cells, key=lambda pair: len(pair[1]))
     # 对齐键剥离「1. / （一）/ A1.」等序号前缀；展示名仍保留原文。
     key = normalize_item_name(raw_name)
     # 名称太短（如「其他」）无法可靠对齐，跳过
@@ -253,6 +289,30 @@ def _parse_row(
         start = block.content.find(raw_name)
         start = 0 if start < 0 else start
         end = start + len(raw_name)
+    # 数量：名称与单价之间的数字（多个时取最后一个，跳过序号在名称前的情况）
+    quantity = None
+    quantity_index = None
+    between = [
+        (index, value)
+        for index, value in tokens
+        if name_index < index < position
+    ]
+    if between:
+        quantity_index, quantity_raw = between[-1]
+        quantity = _optional_float(quantity_raw)
+    # 合价：单价之后的第一个数字
+    after = [(index, value) for index, value in tokens if index > position]
+    line_total = _optional_float(after[0][1]) if after else None
+    # 单位：名称与数量/单价之间的短文本单元格
+    unit = None
+    unit_end = quantity_index if quantity_index is not None else position
+    for index in range(name_index + 1, unit_end):
+        cell = cells[index]
+        if any(index == token_index for token_index, _ in tokens):
+            continue
+        if 0 < len(cell) <= 12:
+            unit = cell
+            break
     return LineItem(
         company_id=company_id,
         company_name=company_name,
@@ -262,6 +322,9 @@ def _parse_row(
         block=block,
         start=start,
         end=end,
+        quantity=quantity,
+        line_total=line_total,
+        unit=unit,
     )
 
 

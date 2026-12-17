@@ -8,21 +8,24 @@
 - **批量导入**：Excel/CSV 模板，按企业名称或统一社会信用代码匹配；
 - **页面补录**：单家企业单条报价。
 
-数据只落在 ``price_quote``（人工权威值），自动抽取结果不进库——它属于任务状态，
-由 ``analysis_service._ensure_price_snapshot`` 固化到任务快照，历史任务才可复现。
+自动抽取结果也会写入 ``price_quote`` / ``price_item``（``source_kind="auto"``），
+方便清单页、矩阵与导出直接复用，同时仍固化到任务快照保证历史任务可复现。
+权威优先级固定为人工导入/补录 > 自动识别：人工值存在时自动流程不会覆盖，
+重跑/重试也不会把自动结果错当成人工确认。
 """
 
 from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 import zipfile
 from datetime import datetime
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.analysis.price import parse_upper_amount
@@ -65,14 +68,64 @@ def _clean_amount(value) -> float | None:
         return None
 
 
-def _active_quote(db: Session, project_id: str, company_id: str) -> PriceQuote | None:
-    return db.scalars(
-        select(PriceQuote).where(
+_SOURCE_PRIORITY = {"import": 0, "manual": 1, "auto": 2}
+
+
+def _active_quotes(
+    db: Session, project_id: str, company_id: str
+) -> list[PriceQuote]:
+    return list(
+        db.scalars(
+            select(PriceQuote)
+            .where(
+                PriceQuote.project_id == project_id,
+                PriceQuote.company_id == company_id,
+                PriceQuote.is_active.is_(True),
+            )
+            .order_by(PriceQuote.version_no.desc())
+        )
+    )
+
+
+def _active_quote(
+    db: Session, project_id: str, company_id: str
+) -> PriceQuote | None:
+    """当前生效报价：人工权威值优先，其次自动识别。"""
+    rows = _active_quotes(db, project_id, company_id)
+    if not rows:
+        return None
+    return min(
+        rows,
+        key=lambda row: (_SOURCE_PRIORITY.get(row.source_kind, 9), -row.version_no),
+    )
+
+
+def _active_authoritative_quote(
+    db: Session, project_id: str, company_id: str
+) -> PriceQuote | None:
+    """只取人工导入/补录的当前报价，用于判断自动结果是否已被人工作答。"""
+    rows = [
+        row
+        for row in _active_quotes(db, project_id, company_id)
+        if row.source_kind != "auto"
+    ]
+    if not rows:
+        return None
+    return min(
+        rows,
+        key=lambda row: (_SOURCE_PRIORITY.get(row.source_kind, 9), -row.version_no),
+    )
+
+
+def _next_quote_version(db: Session, project_id: str, company_id: str) -> int:
+    # 版本号要对历史（含已失效）行全局递增，避免与历史自动版本的唯一约束冲突
+    current = db.scalar(
+        select(func.max(PriceQuote.version_no)).where(
             PriceQuote.project_id == project_id,
             PriceQuote.company_id == company_id,
-            PriceQuote.is_active.is_(True),
         )
-    ).first()
+    )
+    return int(current or 0) + 1
 
 
 def _auto_entries(db: Session, project_id: str) -> dict[str, dict]:
@@ -105,11 +158,13 @@ def list_quotes(db: Session, project: Project) -> list[dict]:
         quote.company_id: quote
         for quote in db.scalars(
             select(PriceQuote).where(
-                PriceQuote.project_id == project.id, PriceQuote.is_active.is_(True)
+                PriceQuote.project_id == project.id,
+                PriceQuote.is_active.is_(True),
+                PriceQuote.source_kind != "auto",
             )
         )
     }
-    # 自动识别结果只存在于任务快照里。清单页把它们以只读形式一并展示：
+    # 人工报价为空时，清单页把任务快照里的自动识别值以只读形式一并展示：
     # 否则「分析已识别 4/4、清单页全部未录入」，人工无法复核自动金额。
     auto = _auto_entries(db, project.id)
     items = []
@@ -174,11 +229,11 @@ def set_quote(
     """写入一条新的有效报价；旧版本保留为历史。"""
     if amount is None or amount <= 0:
         raise QuoteError("投标总报价必须大于 0")
-    current = _active_quote(db, project.id, company.id)
-    version = (current.version_no + 1) if current else 1
-    if current:
-        current.is_active = False
-        current.superseded_at = utcnow()
+    now = utcnow()
+    for row in _active_quotes(db, project.id, company.id):
+        row.is_active = False
+        row.superseded_at = now
+    version = _next_quote_version(db, project.id, company.id)
     quote = PriceQuote(
         project_id=project.id,
         company_id=company.id,
@@ -215,7 +270,7 @@ def set_quote(
 def delete_quote(
     db: Session, project: Project, company: Company, actor: User | None = None
 ) -> None:
-    current = _active_quote(db, project.id, company.id)
+    current = _active_authoritative_quote(db, project.id, company.id)
     if current is None:
         raise QuoteError("该企业当前没有可用报价")
     current.is_active = False
@@ -230,6 +285,66 @@ def delete_quote(
         entity_name=company.company_name,
     )
     db.commit()
+
+
+def save_auto_quote(
+    db: Session,
+    project: Project,
+    company: Company,
+    amount: float,
+    *,
+    amount_upper: str | None = None,
+    source_ref: dict | None = None,
+    raw_text: str = "",
+    commit: bool = False,
+) -> PriceQuote | None:
+    """持久化自动识别到的总报价（``source_kind="auto"``）。
+
+    - 当前已有人工导入/补录报价时直接跳过，绝不覆盖权威值；
+    - 自动结果金额与来源未变化时幂等返回，不产生无意义版本；
+    - 变化时旧自动版本置为失效、版本号全局递增；自动写入不记人工操作审计。
+    """
+    if amount is None or float(amount) <= 0:
+        return None
+    active = _active_quotes(db, project.id, company.id)
+    if any(row.source_kind != "auto" for row in active):
+        return None
+    rounded = round(float(amount), 2)
+    upper = (amount_upper or "").strip() or None
+    ref = source_ref or {}
+    raw = raw_text or ""
+    existing = [row for row in active if row.source_kind == "auto"]
+    if len(existing) == 1:
+        row = existing[0]
+        if (
+            abs(float(row.amount) - rounded) <= 0.005
+            and (row.amount_upper or None) == upper
+            and (row.raw_text or "") == raw
+            and (row.source_ref or {}) == ref
+        ):
+            return row
+    now = utcnow()
+    for row in active:
+        row.is_active = False
+        row.superseded_at = now
+    quote = PriceQuote(
+        project_id=project.id,
+        company_id=company.id,
+        amount=rounded,
+        amount_upper=upper,
+        source_kind="auto",
+        source_ref=ref,
+        raw_text=raw,
+        version_no=_next_quote_version(db, project.id, company.id),
+        is_active=True,
+        created_by=None,
+    )
+    db.add(quote)
+    db.flush()
+    if commit:
+        db.commit()
+        db.refresh(quote)
+    return quote
 
 
 # ---------------------------------------------------------------- 导入
@@ -461,6 +576,87 @@ def _active_items(db: Session, project_id: str, company_id: str) -> list[PriceIt
     )
 
 
+def _normalize_price_item_entries(
+    items: list[dict], default_source_ref: dict | None
+) -> list[dict]:
+    """清洗清单分项入参，保留行级来源与合价（PriceItem 无独立合价列）。"""
+    normalized: list[dict] = []
+    for entry in items:
+        name = str(entry.get("name") or "").strip()
+        price = entry.get("unit_price")
+        if not name or price is None or float(price) <= 0:
+            continue
+        key = str(entry.get("key") or normalize_item_name(name))
+        if len(key) < 2:
+            continue
+        ref = dict(default_source_ref or {})
+        if isinstance(entry.get("source_ref"), dict):
+            ref.update(entry["source_ref"])
+        line_total = entry.get("line_total")
+        if line_total not in (None, ""):
+            try:
+                line_total_value = round(float(line_total), 4)
+            except (TypeError, ValueError):
+                line_total_value = None
+            if line_total_value is not None:
+                ref["line_total"] = line_total_value
+        else:
+            line_total_value = ref.get("line_total")
+        quantity = entry.get("quantity")
+        quantity_value = None
+        if quantity not in (None, ""):
+            try:
+                quantity_value = round(float(quantity), 4)
+            except (TypeError, ValueError):
+                quantity_value = None
+        normalized.append(
+            {
+                "key": key,
+                "name": name,
+                "unit_price": round(float(price), 4),
+                "unit": str(entry.get("unit") or "").strip() or None,
+                "quantity": quantity_value,
+                "line_total": line_total_value,
+                "source_ref": ref,
+            }
+        )
+    return normalized
+
+
+def _json_signature(value) -> str:
+    return json.dumps(
+        value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+    )
+
+
+def _price_item_signature(
+    key: str,
+    name: str,
+    unit_price: float,
+    unit: str | None,
+    quantity: float | None,
+    source_ref: dict,
+) -> tuple:
+    return (
+        key,
+        name,
+        round(float(unit_price), 4),
+        unit or None,
+        round(float(quantity), 4) if quantity is not None else None,
+        _json_signature(source_ref or {}),
+    )
+
+
+def _next_item_version(db: Session, project_id: str, company_id: str) -> int:
+    current = db.scalar(
+        select(func.max(PriceItem.version_no)).where(
+            PriceItem.project_id == project_id,
+            PriceItem.company_id == company_id,
+        )
+    )
+    return int(current or 0) + 1
+
+
 def set_price_items(
     db: Session,
     project: Project,
@@ -474,45 +670,36 @@ def set_price_items(
 ) -> list[PriceItem]:
     """用一批分项单价替换该企业当前有效的清单。
 
-    ``items`` 里每项需含 ``name`` 与 ``unit_price``，可选 ``unit`` / ``quantity``。
-    旧版本置为无效并保留（追加式，与报价总价一致），新版本号 +1。
+    ``items`` 里每项需含 ``name`` 与 ``unit_price``，可选 ``unit`` / ``quantity`` /
+    ``line_total`` / 行级 ``source_ref``。旧版本置为无效并保留（追加式，与报价
+    总价一致），新版本号在全部历史版本之后递增。
 
     整表替换而不是逐项合并：同一份 Excel 重传应得到与文件完全一致的清单，
     残留的旧分项会污染矩阵的「同项对齐」。
     """
     if not items:
         return []
-    current = _active_items(db, project.id, company.id)
-    next_version = max((item.version_no for item in current), default=0) + 1
-    for item in current:
+    normalized = _normalize_price_item_entries(items, source_ref)
+    now = utcnow()
+    for item in _active_items(db, project.id, company.id):
         item.is_active = False
-        item.superseded_at = utcnow()
+        item.superseded_at = now
     db.flush()
+    next_version = _next_item_version(db, project.id, company.id)
 
     created: list[PriceItem] = []
-    for index, entry in enumerate(items, start=1):
-        name = str(entry.get("name") or "").strip()
-        price = entry.get("unit_price")
-        if not name or price is None or float(price) <= 0:
-            continue
-        key = entry.get("key") or normalize_item_name(name)
-        if len(key) < 2:
-            continue
+    for entry in normalized:
         created.append(
             PriceItem(
                 project_id=project.id,
                 company_id=company.id,
-                item_key=key,
-                item_name=name,
-                unit_price=round(float(price), 4),
-                unit=(str(entry.get("unit") or "").strip() or None),
-                quantity=(
-                    round(float(entry["quantity"]), 4)
-                    if entry.get("quantity") not in (None, "")
-                    else None
-                ),
+                item_key=entry["key"],
+                item_name=entry["name"],
+                unit_price=entry["unit_price"],
+                unit=entry["unit"],
+                quantity=entry["quantity"],
                 source_kind=source_kind,
-                source_ref=source_ref or {},
+                source_ref=entry["source_ref"],
                 version_no=next_version,
                 is_active=True,
             )
@@ -538,19 +725,120 @@ def set_price_items(
     return created
 
 
-def list_price_items(db: Session, project: Project) -> dict[str, list[dict]]:
-    """按企业汇总当前有效的分项单价（`{company_id: [...]}`）。"""
-    rows = db.scalars(
-        select(PriceItem)
-        .where(
-            PriceItem.project_id == project.id,
-            PriceItem.is_active.is_(True),
-        )
-        .order_by(PriceItem.item_key)
+def save_auto_price_items(
+    db: Session,
+    project: Project,
+    company: Company,
+    items: list[dict],
+    *,
+    source_ref: dict | None = None,
+    commit: bool = False,
+) -> list[PriceItem]:
+    """持久化正文/OCR 自动识别到的清单分项（``source_kind="auto"``）。
+
+    与 :func:`save_auto_quote` 同一套优先级：已有人工导入/补录分项时跳过；
+    自动结果未变化时幂等返回；变化时追加新版本并使旧自动版本失效。
+    """
+    if not items:
+        return []
+    active = _active_items(db, project.id, company.id)
+    if any(row.source_kind != "auto" for row in active):
+        return []
+    normalized = _normalize_price_item_entries(items, source_ref)
+    if not normalized:
+        return []
+    existing = sorted(
+        (row for row in active if row.source_kind == "auto"),
+        key=lambda row: row.item_key,
     )
-    result: dict[str, list[dict]] = {}
+    target_signatures = sorted(
+        _price_item_signature(
+            entry["key"],
+            entry["name"],
+            entry["unit_price"],
+            entry["unit"],
+            entry["quantity"],
+            entry["source_ref"],
+        )
+        for entry in normalized
+    )
+    existing_signatures = sorted(
+        _price_item_signature(
+            row.item_key,
+            row.item_name,
+            float(row.unit_price),
+            row.unit,
+            float(row.quantity) if row.quantity is not None else None,
+            row.source_ref or {},
+        )
+        for row in existing
+    )
+    if existing and existing_signatures == target_signatures:
+        return existing
+
+    now = utcnow()
+    for row in active:
+        row.is_active = False
+        row.superseded_at = now
+    db.flush()
+    next_version = _next_item_version(db, project.id, company.id)
+    created: list[PriceItem] = []
+    for entry in normalized:
+        created.append(
+            PriceItem(
+                project_id=project.id,
+                company_id=company.id,
+                item_key=entry["key"],
+                item_name=entry["name"],
+                unit_price=entry["unit_price"],
+                unit=entry["unit"],
+                quantity=entry["quantity"],
+                source_kind="auto",
+                source_ref=entry["source_ref"],
+                version_no=next_version,
+                is_active=True,
+            )
+        )
+    db.add_all(created)
+    db.flush()
+    if commit:
+        db.commit()
+    return created
+
+
+def list_price_items(db: Session, project: Project) -> dict[str, list[dict]]:
+    """按企业汇总当前有效的分项单价（`{company_id: [...]}`）。
+
+    同一家企业若同时存在多档来源（如自动识别后又有价格 Excel），只返回优先级
+    最高的那一档：``import`` > ``manual`` > ``auto``。
+    """
+    rows = list(
+        db.scalars(
+            select(PriceItem)
+            .where(
+                PriceItem.project_id == project.id,
+                PriceItem.is_active.is_(True),
+            )
+            .order_by(PriceItem.item_key)
+        )
+    )
+    by_company: dict[str, list[PriceItem]] = {}
     for row in rows:
-        result.setdefault(row.company_id, []).append(
+        by_company.setdefault(row.company_id, []).append(row)
+    result: dict[str, list[dict]] = {}
+    for company_id, company_rows in by_company.items():
+        best_priority = min(
+            _SOURCE_PRIORITY.get(row.source_kind, 9) for row in company_rows
+        )
+        selected = sorted(
+            (
+                row
+                for row in company_rows
+                if _SOURCE_PRIORITY.get(row.source_kind, 9) == best_priority
+            ),
+            key=lambda row: row.item_key,
+        )
+        result[company_id] = [
             {
                 "id": row.id,
                 "key": row.item_key,
@@ -558,9 +846,15 @@ def list_price_items(db: Session, project: Project) -> dict[str, list[dict]]:
                 "unit_price": float(row.unit_price),
                 "unit": row.unit,
                 "quantity": float(row.quantity) if row.quantity is not None else None,
+                "line_total": (
+                    float((row.source_ref or {}).get("line_total"))
+                    if (row.source_ref or {}).get("line_total") not in (None, "")
+                    else None
+                ),
                 "source_kind": row.source_kind,
                 "source_ref": row.source_ref or {},
                 "version_no": row.version_no,
             }
-        )
+            for row in selected
+        ]
     return result

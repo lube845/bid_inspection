@@ -589,6 +589,7 @@ def export_excel(
             select(PriceQuote).where(
                 PriceQuote.project_id == project.id,
                 PriceQuote.is_active.is_(True),
+                PriceQuote.source_kind != "auto",
             )
         )
     }

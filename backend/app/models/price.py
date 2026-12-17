@@ -1,8 +1,9 @@
-"""人工确认的投标报价.
+"""投标报价与清单分项单价.
 
-这里只存**人工权威输入**（导入或补录的报价），不存自动抽取结果。
-自动抽取属于任务状态，会固化进 ``analysis_task.analysis_config["price_snapshot"]``，
-否则每次重跑都会写项目级行，重试与历史对比的语义就乱了。
+``PriceQuote`` 同时保存人工权威输入（导入或补录，``manual`` / ``import``）与
+正文/OCR 自动识别结果（``auto``）。自动结果仍会固化进任务快照
+``analysis_task.analysis_config["price_snapshot"]``，保证历史任务可复现；
+读取方按 ``import``/``manual`` > ``auto`` 的优先级取值，自动流程不会覆盖人工值。
 
 改价不覆盖旧行：旧行置为无效并记录 ``superseded_at``，同时插入
 ``version_no + 1`` 的新行。这与 ``review_record`` / ``original_file`` 的追加式
@@ -89,7 +90,7 @@ class PriceQuote(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     currency: Mapped[str] = mapped_column(String(8), nullable=False, default="CNY")
     # 导入原文行 / 手工备注
     raw_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    # manual | import
+    # manual | import | auto（人工权威值优先于自动识别；自动写入不记人工审计）
     source_kind: Mapped[str] = mapped_column(String(16), nullable=False, default="manual")
     # 批次号、表格行号，以及可选的文件/页码定位
     source_ref: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
