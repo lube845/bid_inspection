@@ -547,11 +547,6 @@ function enterProjectSidebar(project, tab, canManage) {
 
   projectNav.innerHTML = `
     <a class="project-back-link" href="#/projects"><span class="project-back-arrow" aria-hidden="true">←</span><span>返回全部项目</span></a>
-    <div class="project-current">
-      <div class="project-current-label">当前项目</div>
-      <div class="project-current-name" title="${esc(project.project_name)}">${esc(project.project_name || "未命名项目")}</div>
-      ${project.project_code ? `<div class="project-current-code" title="${esc(project.project_code)}">${esc(project.project_code)}</div>` : ""}
-    </div>
     ${groupsHtml}`;
 }
 
@@ -940,11 +935,9 @@ async function renderProjectPermissions(container, project, perms) {
   container.innerHTML = `
     <div class="card">
       <div class="row" style="margin-bottom:14px">
-        <h2 style="margin:0">权限管理</h2>
-        <span class="pill ${esc(data.my_role || "none")}">我的权限：${esc(PROJECT_ROLE[data.my_role] || "无")}</span>
-        ${data.is_system_admin ? `<span class="small muted">系统管理员</span>` : data.is_owner ? `<span class="small muted">创建者</span>` : ""}
+        <h2 style="margin:0">成员权限</h2>
         <span class="spacer"></span>
-        ${canManage ? `<button class="btn primary" id="share-project">${icon("users")}分享项目</button>` : ""}
+        ${canManage ? `<button class="btn primary small" id="share-project">${icon("users")}添加成员</button>` : ""}
       </div>
       ${rows
         ? `<div class="table-scroll"><table><thead><tr><th>成员</th><th class="col-secondary">邮箱</th><th>权限</th><th>加入时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`
@@ -1068,15 +1061,18 @@ async function renderProject(projectId, tab, options = {}) {
   const perms = await api(`/projects/${projectId}/permissions`).catch(() => null);
   state.projectRole = perms?.my_role || null;
   const canManage = Boolean(perms?.can_manage);
+  const headMeta = [
+    project.project_code ? esc(project.project_code) : "",
+    pill(project.status, projectStatusLabel(project)),
+  ].filter(Boolean).join(" · ");
   $("#main").innerHTML = `
     <div class="page-head">
       <div>
-        <div class="small muted"><a href="#/projects">项目列表</a> / ${esc(project.project_name)}</div>
         <h1>${esc(project.project_name)}</h1>
-        <div class="sub">${esc(project.project_code || "无项目编号")} · 创建于 ${fmtDate(project.created_at)} · ${pill(project.status, projectStatusLabel(project))}</div>
+        <div class="sub">${headMeta}</div>
       </div>
       <div class="row">
-        ${canManage ? `<button class="btn" id="share-project-top">${icon("users")}分享项目</button>` : ""}
+        ${canManage && tab !== "permissions" ? `<button class="btn" id="share-project-top">${icon("users")}分享项目</button>` : ""}
         ${canManage ? `<button class="btn" id="edit-project">${icon("edit")}编辑项目</button>` : ""}
         ${canManage
           ? ""
@@ -1192,7 +1188,7 @@ async function renderOverview(container, project) {
         <span class="next-step-label">下一步</span>
         <strong>${esc(todo.label || "继续完善项目资料")}</strong>
       </div>
-      <a class="btn primary" href="${todoTarget[todo.code] || `#/projects/${project.id}`}">${esc(todo.label || "进入项目")}</a>
+      <a class="btn primary" href="${todoTarget[todo.code] || `#/projects/${project.id}`}">前往处理 →</a>
     </div>
     ${priceMissing ? `<div class="warn-box" style="margin-top:16px" role="alert">
       <strong>价格未全覆盖：</strong>${priceMissing} / ${num(priceCoverage.expected)} 家未识别总报价${priceMissingNames ? `（${esc(priceMissingNames)}）` : ""}
@@ -1790,7 +1786,7 @@ async function renderParseCenter(container, project) {
   const ocrPages = (data.rows || []).reduce((sum, row) => sum + num(row.ocr_pages), 0);
   const ocrHint = emptyPages > 0 && ocrPages === 0
     ? `<div class="warn-box small" style="margin-bottom:14px" role="alert">
-        <strong>${emptyPages} 页未提取到文本</strong>（空白或扫描页），当前未启用 OCR。
+        <strong>${emptyPages} 页未提取到文本</strong>，当前未启用 OCR。
       </div>` : "";
   const rows = data.rows.map((row) => `
     <tr>
@@ -1818,11 +1814,10 @@ async function renderParseCenter(container, project) {
     </div>
     ${ocrHint}
     ${data.analysis?.stale_tender_baseline ? `<div class="warn-box" style="margin-bottom:14px" role="alert">
-      <strong>招标基准已变化：</strong>${esc(data.analysis.stale_tender_baseline.message)}
-      <div class="row small" style="margin-top:6px">
-        <span>重新解析不会自动重跑分析；旧结果中的公共内容排除已不再准确。</span>
+      <div class="row small">
+        <span><strong>招标基准已变更：</strong>${esc(data.analysis.stale_tender_baseline.message)}</span>
         <span class="spacer"></span>
-        <button class="btn small primary" id="parse-rerun">按新招标文件重新分析</button>
+        <button class="btn small primary" id="parse-rerun">重新分析</button>
       </div>
     </div>` : ""}
     <div class="card">
@@ -2181,35 +2176,35 @@ async function renderTaskDetail(container, project, taskId) {
   const priceCoverageHtml = priceMissing ? `
     <div class="warn-box small task-alert" role="alert">
       <div class="row">
-        <span><strong>价格维度未完全覆盖：</strong>${num(priceCoverage.expected)} 家企业中 ${priceMissing} 家未识别到投标总报价${priceMissingNames ? `（${esc(priceMissingNames)}）` : ""}，不参与价格异常判断。</span>
+        <span><strong>未识别总报价：</strong>${priceMissing} / ${num(priceCoverage.expected)} 家${priceMissingNames ? `（${esc(priceMissingNames)}）` : ""}</span>
         <span class="spacer"></span>
-        <a class="btn tiny" href="#/projects/${task.project_id}?tab=files">前往文件管理</a>
+        <a class="btn tiny" href="#/projects/${task.project_id}?tab=files">前往补录</a>
       </div>
     </div>` : "";
   const staleTender = task.stale_tender_baseline;
   const staleTenderHtml = staleTender ? `
     <div class="warn-box small task-alert" role="alert">
       <div class="row">
-        <span><strong>招标文件基准已变化：</strong>${esc(staleTender.message)}</span>
+        <span><strong>招标基准已变更：</strong>${esc(staleTender.message)}</span>
         <span class="spacer"></span>
-        <button class="btn tiny primary" id="rerun-stale-tender">按新基准重新分析</button>
+        <button class="btn tiny primary" id="rerun-stale-tender">重新分析</button>
       </div>
     </div>` : "";
   const staleQuotes = task.stale_price_quotes || [];
   const staleHtml = staleQuotes.length ? `
     <div class="warn-box small task-alert" role="alert">
       <div class="row">
-        <span><strong>结论基于过期报价：</strong>任务启动后 ${staleQuotes.length} 家企业报价已变更（${staleQuotes.slice(0, 3).map((item) => esc(item.company_name || item.company_id)).join("、")}${staleQuotes.length > 3 ? " 等" : ""}）。</span>
+        <span><strong>报价已变更：</strong>${staleQuotes.length} 家（${staleQuotes.slice(0, 3).map((item) => esc(item.company_name || item.company_id)).join("、")}${staleQuotes.length > 3 ? " 等" : ""}）</span>
         <span class="spacer"></span>
         <a class="btn tiny" href="#/projects/${task.project_id}?tab=price-matrix">价格比对</a>
-        <button class="btn tiny primary" id="rerun-stale-quotes">按最新报价重跑</button>
+        <button class="btn tiny primary" id="rerun-stale-quotes">重新分析</button>
       </div>
     </div>` : "";
   const staleTaskReasons = task.stale_reasons || [];
   const staleTaskHtml = task.is_stale && !staleTender && !staleQuotes.length ? `
     <div class="warn-box small task-alert" role="alert">
       <div class="row">
-        <span><strong>本次结果已过期：</strong>${staleTaskReasons.map(esc).join("；")}（结果可只读查看，导出已禁用）。</span>
+        <span><strong>结果已过期：</strong>${staleTaskReasons.map(esc).join("；")}</span>
       </div>
     </div>` : "";
   const failedPairs = (task.pairs || []).filter((pair) => pair.status === "failed");
@@ -2402,9 +2397,8 @@ async function renderResults(container, project) {
   const staleReasons = data.stale_reasons || [];
   const staleBanner = data.is_stale ? `
     <div class="warn-box" style="margin-top:16px" role="alert">
-      <strong>本次比对总览已过期：</strong>${staleReasons.map(esc).join("；")}。
-      结果可只读查看，但已禁用导出；请重新比对后再引用。
-      <div class="row small" style="margin-top:8px">
+      <div class="row small">
+        <span><strong>结果已过期：</strong>${staleReasons.map(esc).join("；")}</span>
         <span class="spacer"></span>
         <a class="btn small primary" href="#/projects/${project.id}?tab=task">重新比对</a>
       </div>
@@ -2432,9 +2426,7 @@ async function renderResults(container, project) {
 
   const priceWarning = priceMissing > 0 ? `
     <div class="warn-box" style="margin-top:16px" role="alert">
-      <strong>价格维度未完全覆盖：</strong>${num(priceCoverage.expected)} 家企业中 ${priceMissing} 家未识别到投标总报价
-      ${missingNames ? `（${esc(missingNames)}${priceMissing > 5 ? " 等" : ""}）` : ""}。
-      这些企业不参与价格异常判断，结果页的「价格异常 0 家」不代表其报价没有问题。
+      <strong>未识别总报价：</strong>${priceMissing} / ${num(priceCoverage.expected)} 家${missingNames ? `（${esc(missingNames)}${priceMissing > 5 ? " 等" : ""}）` : ""}
     </div>` : "";
 
   container.innerHTML = `
@@ -2558,7 +2550,6 @@ function openControlPriceModal(project, current, onSaved) {
     body: `<form id="control-price-form">
       <div class="form-row"><label for="control-price-value">招标控制价（元）</label>
         <input id="control-price-value" name="control_price" type="number" min="0" step="0.01" placeholder="留空表示清除控制价" value="${current == null ? "" : esc(current)}" /></div>
-      <div class="small muted">设置后，总价超过控制价的企业会标红并显示「超控制价」；留空保存可清除控制价。</div>
     </form>`,
     footer: `<button class="btn" data-close>取消</button><button class="btn primary" id="control-price-submit">保存</button>`,
   });
@@ -2662,25 +2653,25 @@ async function renderPriceMatrix(container, project) {
         ? `<span class="pill ok">无企业超控制价</span>`
         : "暂无有效报价";
   const kpiHtml = `<div class="price-kpi-grid">
-    ${kpiCard("有效报价", `${num(quotedCount)}<small> / ${num(totalCompanies)} 家</small>`, `共 ${num(totalCompanies)} 家企业`, "users")}
-    ${kpiCard("最低报价", moneyValue(minAmount), minAmount == null ? "暂无有效报价" : "有效报价中的最小值", "arrow-down")}
-    ${kpiCard("最高报价", moneyValue(maxAmount), maxAmount == null ? "暂无有效报价" : "有效报价中的最大值", "arrow-up")}
-    ${kpiCard("均值 / 中位数（元）", meanMedianValue, "唯一报价或报价离散时以中位数为参照", "activity")}
+    ${kpiCard("有效报价", `${num(quotedCount)}<small> / ${num(totalCompanies)} 家</small>`, "", "users")}
+    ${kpiCard("最低报价", moneyValue(minAmount), "", "arrow-down")}
+    ${kpiCard("最高报价", moneyValue(maxAmount), "", "arrow-up")}
+    ${kpiCard("均值 / 中位数", meanMedianValue, "", "activity")}
     ${kpiCard(
       "离散系数 CV",
       cvValue == null ? `<span class="muted">—</span>` : `${(cvValue * 100).toFixed(2)}<small>%</small>`,
       cvValue == null
-        ? "至少需要 2 个有效报价"
+        ? "需至少 2 家报价"
         : cvIsLow
           ? `<span class="pill medium">低于阈值 ${(cvThreshold * 100).toFixed(1)}%</span>`
-          : `阈值 ${(cvThreshold * 100).toFixed(1)}% · 报价离散度`,
+          : `阈值 ${(cvThreshold * 100).toFixed(1)}%`,
       "layers",
       cvIsLow ? "price-kpi--warn" : ""
     )}
     <div class="stat price-kpi${overCount ? " price-kpi--over" : ""}">
       <div class="stat-head">
         <span class="stat-icon">${icon("coins")}</span><span class="label">招标控制价</span>
-        ${canManage ? `<button type="button" class="btn small price-kpi-action" id="edit-control-price">${controlPrice == null ? "设置控制价" : "修改控制价"}</button>` : ""}
+        ${canManage ? `<button type="button" class="btn small price-kpi-action" id="edit-control-price">${controlPrice == null ? "设置" : "修改"}</button>` : ""}
       </div>
       <div class="value">${controlPrice == null ? `<span class="muted">未设置</span>` : `${money(controlPrice)} <small>元</small>`}</div>
       <div class="stat-sub">${controlSub}</div>
@@ -2769,10 +2760,7 @@ async function renderPriceMatrix(container, project) {
   /* ---------- 尾数分布卡片（原生 SVG） ---------- */
   const tailCard = `<div class="card" style="margin-top:16px">
     <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-      <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">
-        <h2 style="margin:0">报价尾数分布</h2>
-        <span class="small muted">按当前生效价格规则统计 · 特殊尾数 / 高频集中 / 常见取整尾数</span>
-      </div>
+      <h2 style="margin:0">报价尾数分布</h2>
     </div>
     <div id="tail-distribution" class="tail-root"></div>
   </div>`;
@@ -2825,7 +2813,7 @@ async function renderPriceMatrix(container, project) {
     <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
       <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">
         <h2 style="margin:0">逐项单价矩阵</h2>
-        <span class="small muted">${num(matrixTotalItems)} 项 · ${num(summary.cell_count)} 个报价 · <b>${num(summary.identical_cell_count)}</b> 个相同/接近 · 雷同项 ${num(summary.identical_item_count)} · 离群项 ${num(summary.outlier_item_count)}</span>
+        <span class="small muted">${num(matrixTotalItems)} 项 · 雷同 ${num(summary.identical_item_count)} · 离群 ${num(summary.outlier_item_count)}</span>
       </div>
       <div class="pm-legend">
         ${Object.entries(PRICE_STATUS).filter(([key]) => key !== "missing").map(([key, item]) =>
@@ -2860,7 +2848,6 @@ async function renderPriceMatrix(container, project) {
       <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
         <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">
           <h2 style="margin:0">总价对比</h2>
-          <span class="small muted">同一坐标尺度 · 控制价与均值 ±1% 接近带</span>
         </div>
         <div class="row" style="gap:10px">
           ${importButton()}
