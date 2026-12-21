@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import re
 from datetime import datetime
 from io import BytesIO
@@ -29,12 +31,16 @@ from app.models import (
     User,
 )
 from app.models.base import utcnow
-from app.services import audit, quote_service
+from app.services import audit, quote_service, rule_service
 from app.services.excel_export import (
     _format_display_time,
     clean_excel_text,
     safe_excel_cell,
 )
+from app.services.llm import LLMError, build_llm_provider
+from app.services.semantic import HttpEmbeddingProvider
+
+logger = logging.getLogger(__name__)
 
 CATEGORY_LABELS = {
     "price_format": "报价与形式红线",
@@ -53,6 +59,7 @@ VALID_CHECK_KINDS = (
     "numeric_min",
     "blind_bid",
     "keyword_presence",
+    "llm_semantic",
 )
 
 DEFAULT_GROUPS = [
@@ -1028,21 +1035,303 @@ def _check_keyword_presence(
     return "warn", summary, source, evidence
 
 
+# --------------------------------------------------------------------------- RAG + LLM 语义判定
+
+
+def _with_rule_engine(
+    result: tuple[str, str, dict | None, dict | None],
+) -> tuple[str, str, dict | None, dict | None]:
+    """确定性规则结果统一标记 engine=rule。"""
+    status, summary, source, evidence = result
+    evidence = dict(evidence or {})
+    evidence["engine"] = "rule"
+    return status, summary, source, evidence
+
+
+def _build_embedding_provider(db: Session) -> HttpEmbeddingProvider | None:
+    """按当前生效的语义查重配置构造 Embedding 客户端；不可用时返回 None。"""
+    try:
+        config = rule_service.active_semantic_config(db)
+    except Exception:  # noqa: BLE001 - 配置读取失败不应影响预审
+        return None
+    enabled = config.get("semantic_enabled", False)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled:
+        return None
+    provider = str(config.get("semantic_provider") or "http").strip().lower()
+    provider = provider.replace("-", "_")
+    if provider in {"none", "null"}:
+        return None
+    endpoint = str(config.get("semantic_endpoint") or "").strip()
+    if not endpoint:
+        return None
+    model = str(config.get("semantic_model") or "").strip()
+    api_key = str(config.get("semantic_api_key") or "").strip()
+    try:
+        timeout = int(config.get("semantic_timeout_seconds") or 30)
+    except (TypeError, ValueError):
+        timeout = 30
+    try:
+        return HttpEmbeddingProvider(
+            endpoint,
+            model=model,
+            api_key=api_key,
+            timeout=timeout,
+        )
+    except Exception:  # noqa: BLE001 - 构造失败时自动回退关键词召回
+        return None
+
+
+def _rag_fragments(pages: list[dict]) -> list[dict]:
+    """把企业投标页面拆成可用于召回的原文片段（每页 / 句子 / 长句切块）。"""
+    fragments: list[dict] = []
+    for para in _paragraphs_for(pages):
+        text = str(para.get("text") or "").strip()
+        if len(text) < 2:
+            continue
+        page = para["page"]
+        if len(text) <= 800:
+            fragments.append({"page": page, "text": text})
+            continue
+        for start in range(0, len(text), 600):
+            chunk = text[start : start + 600].strip()
+            if len(chunk) >= 2:
+                fragments.append({"page": page, "text": chunk})
+    return fragments
+
+
+def _rule_query(rule: ComplianceRule) -> tuple[str, list[str]]:
+    config = rule.config_json or {}
+    keywords = _normalize_keywords(config.get("keywords"))
+    if not keywords:
+        keywords = _auto_keywords(rule.name, rule.tender_requirement or "")
+    query = "\n".join(
+        part
+        for part in (
+            rule.name or "",
+            rule.tender_requirement or "",
+            "、".join(keywords),
+        )
+        if part
+    )
+    return query, keywords
+
+
+def _cosine_similarity(left: list[float], right: list[float]) -> float:
+    if not left or not right or len(left) != len(right):
+        raise ValueError("向量维度不一致")
+    dot = sum(float(a) * float(b) for a, b in zip(left, right))
+    norm_left = math.sqrt(sum(float(a) * float(a) for a in left))
+    norm_right = math.sqrt(sum(float(b) * float(b) for b in right))
+    if norm_left == 0 or norm_right == 0:
+        return 0.0
+    return dot / (norm_left * norm_right)
+
+
+def _keyword_recall_candidates(
+    fragments: list[dict], keywords: list[str], limit: int = 3
+) -> list[dict]:
+    scored: list[tuple[float, int, dict, int]] = []
+    for index, fragment in enumerate(fragments):
+        text = fragment["text"]
+        folded = text.casefold()
+        score = 0.0
+        first_pos = -1
+        for keyword in keywords:
+            needle = keyword.casefold()
+            if not needle:
+                continue
+            pos = folded.find(needle)
+            if pos >= 0:
+                score += 1.0
+                if first_pos < 0:
+                    first_pos = pos
+        if score <= 0:
+            continue
+        if first_pos >= 0 and keywords:
+            # 用命中关键词附近片段作为可展示原文
+            matched_kw = next(
+                (kw for kw in keywords if kw.casefold() in folded),
+                keywords[0],
+            )
+            pos = folded.find(matched_kw.casefold())
+            snippet = _snippet_around(text, pos, pos + len(matched_kw))
+        else:
+            snippet = _compact(text, 300)
+        scored.append((score, index, {**fragment, "snippet": snippet}, first_pos))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [
+        {
+            **item[2],
+            "score": round(item[0], 4),
+        }
+        for item in scored[: max(1, limit)]
+    ]
+
+
+def _recall_candidates(
+    rule: ComplianceRule,
+    pages: list[dict],
+    embedding_provider: HttpEmbeddingProvider | None,
+) -> tuple[list[dict], list[str], str]:
+    """召回与审查项最相关的 Top-3 原文片段。
+
+    优先用已启用的 Embedding 计算余弦相似度；未启用或异常时回退关键词打分。
+    """
+    fragments = _rag_fragments(pages)
+    query, keywords = _rule_query(rule)
+    if not fragments:
+        return [], keywords, "keyword"
+    if embedding_provider is not None:
+        try:
+            query_vectors = embedding_provider.embed([query])
+            fragment_vectors = embedding_provider.embed([item["text"] for item in fragments])
+            if len(query_vectors) != 1 or len(fragment_vectors) != len(fragments):
+                raise ValueError("Embedding 返回向量数量不一致")
+            query_vector = query_vectors[0]
+            scored: list[tuple[float, int, dict]] = []
+            for index, (fragment, vector) in enumerate(
+                zip(fragments, fragment_vectors)
+            ):
+                score = _cosine_similarity(query_vector, vector)
+                scored.append(
+                    (
+                        score,
+                        index,
+                        {
+                            **fragment,
+                            "snippet": _compact(fragment["text"], 300),
+                            "score": round(score, 4),
+                        },
+                    )
+                )
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            return [item[2] for item in scored[:3]], keywords, "embedding"
+        except Exception as exc:  # noqa: BLE001 - Embedding 失败自动回退
+            logger.warning("Embedding 召回失败，回退关键词召回：%s", exc)
+    return _keyword_recall_candidates(fragments, keywords), keywords, "keyword"
+
+
+def _evaluate_llm_rag(
+    rule: ComplianceRule,
+    pages: list[dict],
+    llm_provider,
+    embedding_provider: HttpEmbeddingProvider | None,
+) -> tuple[str, str, dict | None, dict | None] | None:
+    candidates, keywords, recall_mode = _recall_candidates(
+        rule, pages, embedding_provider
+    )
+    if not candidates:
+        return None
+    prompt_lines = [
+        f"审查项：{rule.name}",
+        f"招标要求：{rule.tender_requirement or ''}",
+        f"关键词：{'、'.join(keywords)}",
+        "请依据以下投标文件召回片段判断响应是否符合要求，只输出 JSON：",
+        '{"status":"pass|warn|fail","summary":"不超过28字的简短结论",'
+        '"reason":"简短判定依据","page_index":页码,"quote":"原文关键句"}',
+        "",
+    ]
+    for index, candidate in enumerate(candidates, start=1):
+        page = candidate["page"]
+        prompt_lines.append(
+            f"[片段{index}] {page.get('file_name') or ''} 第{page.get('page_index')}页："
+            f"{_compact(candidate['text'], 1200)}"
+        )
+    messages = [
+        {
+            "role": "system",
+            "content": "你是招投标合规审查专家，只能依据提供的原文片段判断，不得编造原文。",
+        },
+        {"role": "user", "content": "\n".join(prompt_lines)},
+    ]
+    data = llm_provider.chat_json(messages, max_tokens=512)
+    if not isinstance(data, dict):
+        raise LLMError("大模型判定结果不是 JSON 对象")
+    status = str(data.get("status") or "").strip().lower()
+    if status not in VALID_STATUSES:
+        raise LLMError(f"大模型返回了非法状态：{status or '空'}")
+    reason = _compact(data.get("reason") or data.get("summary") or "", 240)
+    summary = _compact(
+        data.get("summary") or reason or STATUS_LABELS.get(status, status), 28
+    )
+    quote = _compact(data.get("quote") or "", 200)
+
+    chosen = candidates[0]
+    raw_page_index = data.get("page_index")
+    try:
+        wanted_page = int(raw_page_index) if raw_page_index is not None else None
+    except (TypeError, ValueError):
+        wanted_page = None
+    if wanted_page is not None:
+        for candidate in candidates:
+            try:
+                if int(candidate["page"].get("page_index")) == wanted_page:
+                    chosen = candidate
+                    break
+            except (TypeError, ValueError):
+                continue
+    page = chosen["page"]
+    bid_source = _page_source(page, chosen.get("snippet") or chosen["text"])
+    evidence = {
+        "engine": "llm_rag",
+        "recall": recall_mode,
+        "keywords": keywords,
+        "reason": reason or summary,
+        "quote": quote,
+        "model": getattr(llm_provider, "model", "") or "",
+        "candidates": [
+            {
+                "file_id": item["page"].get("file_id"),
+                "file_name": item["page"].get("file_name"),
+                "page_index": item["page"].get("page_index"),
+                "snippet": item.get("snippet") or _compact(item["text"], 300),
+                "score": item.get("score"),
+            }
+            for item in candidates
+        ],
+    }
+    return status, summary, bid_source, evidence
+
+
 def _evaluate(
-    db: Session, project: Project, company: Company, rule: ComplianceRule, pages: list[dict]
+    db: Session,
+    project: Project,
+    company: Company,
+    rule: ComplianceRule,
+    pages: list[dict],
+    *,
+    llm_provider=None,
+    embedding_provider: HttpEmbeddingProvider | None = None,
 ) -> tuple[str, str, dict | None, dict | None]:
     kind = rule.check_kind
     if kind == "control_price":
-        return _check_control_price(db, project, company)
+        return _with_rule_engine(_check_control_price(db, project, company))
     if kind == "boq_sum":
-        return _check_boq_sum(db, project, company)
+        return _with_rule_engine(_check_boq_sum(db, project, company))
     if kind == "keyword_group":
-        return _check_keyword_group(pages, rule)
+        return _with_rule_engine(_check_keyword_group(pages, rule))
     if kind == "numeric_min":
-        return _check_numeric_min(pages, rule)
+        return _with_rule_engine(_check_numeric_min(pages, rule))
     if kind == "blind_bid":
-        return _check_blind_bid(pages, company)
-    return _check_keyword_presence(pages, rule)
+        return _with_rule_engine(_check_blind_bid(pages, company))
+    if kind in {"llm_semantic", "keyword_presence"}:
+        if llm_provider is not None and pages:
+            try:
+                judged = _evaluate_llm_rag(
+                    rule, pages, llm_provider, embedding_provider
+                )
+                if judged is not None:
+                    return judged
+            except Exception as exc:  # noqa: BLE001 - 单条失败降级，不影响整次预审
+                logger.warning(
+                    "规则 %s 的 LLM 判定失败，降级为关键词规则：%s",
+                    rule.id,
+                    exc,
+                )
+        return _with_rule_engine(_check_keyword_presence(pages, rule))
+    return _with_rule_engine(_check_keyword_presence(pages, rule))
 
 
 def run_compliance_check(db: Session, project: Project, user: User | None) -> dict:
@@ -1068,6 +1357,8 @@ def run_compliance_check(db: Session, project: Project, user: User | None) -> di
         )
     )
     now = utcnow()
+    llm_provider = build_llm_provider(rule_service.active_llm_config(db))
+    embedding_provider = _build_embedding_provider(db)
     computed: list[dict] = []
     pages_by_company: dict[str, list[dict]] = {}
     for rule in rules:
@@ -1077,7 +1368,13 @@ def run_compliance_check(db: Session, project: Project, user: User | None) -> di
                     db, project_id, company_id=company.id, file_kind="bid"
                 )
             status, summary, bid_source, evidence = _evaluate(
-                db, project, company, rule, pages_by_company[company.id]
+                db,
+                project,
+                company,
+                rule,
+                pages_by_company[company.id],
+                llm_provider=llm_provider,
+                embedding_provider=embedding_provider,
             )
             computed.append(
                 {
@@ -1166,10 +1463,262 @@ def _tender_clauses(pages: list[dict]) -> list[dict]:
     return clauses
 
 
+_TENDER_LLM_KEYWORDS = (
+    "资格",
+    "资质",
+    "商务",
+    "技术",
+    "废标",
+    "否决",
+    "无效投标",
+    "实质性",
+    "评分",
+    "报价",
+    "限价",
+    "保证金",
+    "质保",
+    "工期",
+    "业绩",
+    "人员",
+    "证书",
+    "社保",
+    "纳税",
+)
+
+
+def _tender_llm_context(pages: list[dict], limit: int = 16000) -> str:
+    """挑选含资格/商务/技术/废标/实质性/评分等关键词的招标页面，控制总长度。"""
+    scored: list[tuple[int, int]] = []
+    for index, page in enumerate(pages):
+        text = page.get("text") or ""
+        score = sum(text.count(keyword) for keyword in _TENDER_LLM_KEYWORDS)
+        score += sum(text.count(marker) * 2 for marker in _TENDER_MARKERS)
+        scored.append((score, index))
+    # 关键词命中的页面优先，同等优先级保持原文顺序
+    ordered = sorted(scored, key=lambda item: (-item[0], item[1]))
+    selected: list[int] = []
+    used = 0
+    for score, index in ordered:
+        if score <= 0 and selected:
+            continue
+        block = f"[第{pages[index].get('page_index')}页]\n{pages[index].get('text') or ''}"
+        remaining = limit - used
+        if remaining <= 40:
+            break
+        if len(block) > remaining:
+            block = block[:remaining]
+        if not block.strip():
+            continue
+        selected.append(index)
+        used += len(block) + 2
+    # 按原始页序拼接，帮助模型理解上下文
+    chunks: list[str] = []
+    remaining = limit
+    for index in sorted(selected):
+        page = pages[index]
+        block = f"[第{page.get('page_index')}页]\n{page.get('text') or ''}"
+        if len(block) > remaining:
+            block = block[:remaining]
+        if block.strip():
+            chunks.append(block)
+            remaining -= len(block) + 2
+        if remaining <= 0:
+            break
+    return "\n\n".join(chunks)
+
+
+def _parse_llm_extract_payload(payload) -> list:
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("rules", "items", "clauses"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+            if value is not None:
+                raise LLMError("大模型抽取结果的 rules 字段不是数组")
+        raise LLMError("大模型抽取结果缺少 rules 列表")
+    raise LLMError("大模型抽取结果格式不正确")
+
+
+def _normalize_time_unit(value) -> str | None:
+    text = str(value or "").strip().lower()
+    return {
+        "年": "年",
+        "year": "年",
+        "years": "年",
+        "月": "个月",
+        "个月": "个月",
+        "month": "个月",
+        "months": "个月",
+        "日": "天",
+        "天": "天",
+        "day": "天",
+        "days": "天",
+    }.get(text)
+
+
+def _clean_llm_rule_item(raw, pages: list[dict]) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    name = _compact(raw.get("name"), 100)
+    if not name:
+        return None
+    requirement = _compact(
+        raw.get("tender_requirement") or raw.get("requirement") or name, 1000
+    )
+    category = str(raw.get("category") or "").strip()
+    if category not in CATEGORY_LABELS:
+        category = _classify_clause(f"{name}\n{requirement}")
+    is_critical_raw = raw.get("is_critical", True)
+    if isinstance(is_critical_raw, bool):
+        is_critical = is_critical_raw
+    else:
+        is_critical = str(is_critical_raw or "").strip().lower() not in {
+            "false",
+            "0",
+            "no",
+            "否",
+            "非",
+        }
+    parsed_page_index: int | None = None
+    raw_page = raw.get("page_index")
+    if isinstance(raw_page, (int, float)) and not isinstance(raw_page, bool):
+        parsed_page_index = int(raw_page)
+    elif raw_page is not None:
+        match = re.search(r"\d+", str(raw_page))
+        if match:
+            parsed_page_index = int(match.group(0))
+    page = None
+    if pages:
+        if parsed_page_index is not None:
+            page = next(
+                (
+                    item
+                    for item in pages
+                    if item.get("page_index") == parsed_page_index
+                ),
+                None,
+            )
+        if page is None:
+            page = pages[0]
+    keywords = _normalize_keywords(raw.get("keywords"))
+    if not keywords:
+        keywords = _auto_keywords(name, requirement)
+    config_json: dict = {"keywords": keywords}
+    min_value = None
+    raw_min = raw.get("min_value")
+    if raw_min not in (None, "") and not isinstance(raw_min, bool):
+        try:
+            numeric = float(raw_min)
+        except (TypeError, ValueError):
+            numeric = None
+        if numeric is not None:
+            min_value = (
+                int(round(numeric))
+                if abs(numeric - round(numeric)) < 0.0001
+                else round(numeric, 4)
+            )
+            config_json["min_value"] = min_value
+    unit = _compact(raw.get("unit"), 20)
+    if unit:
+        config_json["unit"] = unit
+    return {
+        "name": name,
+        "category": category,
+        "is_critical": is_critical,
+        "tender_requirement": requirement,
+        "page_index": (
+            page.get("page_index") if page is not None else parsed_page_index
+        ),
+        "keywords": keywords,
+        "min_value": min_value,
+        "unit": unit,
+        "config_json": config_json,
+        "page": page,
+    }
+
+
+def _extract_llm_rules(provider, pages: list[dict]) -> list:
+    context = _tender_llm_context(pages)
+    if not context.strip():
+        raise LLMError("招标文件没有可用文本")
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是招投标合规审查专家。请从招标文件文本中抽取最多 15 条可核验的"
+                "审查项，只输出 JSON 对象，格式："
+                '{"rules":[{"name":"审查项名称","category":"qualification|commercial|'
+                'technical|price_format","is_critical":true,"tender_requirement":"招标原文要求",'
+                '"page_index":1,"keywords":["关键词"],"min_value":null,"unit":""}]}。'
+                "category 必须是 qualification/commercial/technical/price_format 之一；"
+                "没有明确数值要求时 min_value 为 null、unit 为空字符串。"
+            ),
+        },
+        {"role": "user", "content": f"招标文件节选：\n{context}"},
+    ]
+    payload = provider.chat_json(messages, max_tokens=3000)
+    return _parse_llm_extract_payload(payload)
+
+
+def _llm_warranty_update(rule: ComplianceRule, item: dict) -> bool:
+    """LLM 抽取项明确属于质保年限要求时，同步内置质保规则。"""
+    text = f"{item.get('name') or ''} {item.get('tender_requirement') or ''}"
+    if not any(term in text for term in ("质保", "保修", "维保")):
+        return False
+    config = dict(rule.config_json or {})
+    target_unit = str(config.get("unit") or "年")
+    converted_value: float | None = None
+    unit = _normalize_time_unit(item.get("unit"))
+    if item.get("min_value") is not None and unit:
+        try:
+            numeric = float(item["min_value"])
+        except (TypeError, ValueError):
+            numeric = 0.0
+        if numeric > 0:
+            converted_value = _convert_unit(numeric, unit, target_unit)
+    if converted_value is None:
+        for match in _NUMBER_UNIT_RE.finditer(text):
+            parsed = _parse_number_unit(match)
+            if parsed is None:
+                continue
+            raw_value, raw_unit = parsed
+            converted = _convert_unit(raw_value, raw_unit, target_unit)
+            if converted is not None:
+                converted_value = converted
+                break
+    if converted_value is None:
+        return False
+    min_value = (
+        int(round(converted_value))
+        if abs(converted_value - round(converted_value)) < 0.0001
+        else round(converted_value, 2)
+    )
+    config["min_value"] = min_value
+    config["unit"] = target_unit
+    rule.config_json = config
+    rule.tender_requirement = _compact(
+        item.get("tender_requirement") or item.get("name"), 300
+    )
+    page = item.get("page")
+    if page:
+        rule.tender_source = {
+            "file_id": page.get("file_id"),
+            "file_name": page.get("file_name"),
+            "page_index": page.get("page_index"),
+        }
+    return True
+
+
 def extract_rules_from_tender(
     db: Session, project: Project, user: User | None
 ) -> dict:
-    """从已解析招标文件中抽取带 ★/▲/否决 等标记的实质性条款。"""
+    """从已解析招标文件中抽取审查项。
+
+    LLM 可用时优先由大模型结构化抽取（check_kind=llm_semantic）；未启用、超时
+    或返回格式异常时静默降级为原有 ★/▲/否决 等标记的正则条款抽取。
+    """
     ensure_default_rules(db, project)
     rules = list(
         db.scalars(
@@ -1185,55 +1734,121 @@ def extract_rules_from_tender(
     if warranty_rule is not None:
         warranty_updated = _sync_warranty_from_tender(db, project, warranty_rule)
 
-    existing_tender = [rule for rule in rules if rule.source == "tender"]
-    seen = {
-        _normalize_clause_key(rule.tender_requirement)
-        for rule in rules
-        if rule.tender_requirement
-    }
     pages = _pages_for(db, project.id, file_kind="tender")
+    llm_provider = build_llm_provider(rule_service.active_llm_config(db))
+    llm_items: list | None = None
+    if llm_provider is not None and pages:
+        try:
+            llm_items = _extract_llm_rules(llm_provider, pages)
+        except Exception as exc:  # noqa: BLE001 - 静默降级，绝不报 500
+            logger.warning("LLM 招标条款抽取失败，降级为正则抽取：%s", exc)
+            llm_items = None
+    extract_mode = "llm" if llm_items is not None else "rule"
+
+    existing_tender = [rule for rule in rules if rule.source == "tender"]
     next_sort = max((rule.sort_order for rule in rules), default=0) + 10
     added = 0
-    for item in _tender_clauses(pages):
-        if len(existing_tender) + added >= 15:
-            break
-        clause = item["text"]
-        key = _normalize_clause_key(clause)
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        page = item["page"]
-        category = _classify_clause(clause)
-        name = _clause_name(clause)
-        keywords = _auto_keywords(name, clause)
-        rule = ComplianceRule(
-            project_id=project.id,
-            source="tender",
-            rule_code=None,
-            category=category,
-            name=name,
-            is_critical=True,
-            enabled=True,
-            check_kind="keyword_presence",
-            config_json={"keywords": keywords},
-            tender_requirement=clause,
-            tender_source={
-                "file_id": page.get("file_id"),
-                "file_name": page.get("file_name"),
-                "page_index": page.get("page_index"),
-            },
-            sort_order=next_sort,
-        )
-        next_sort += 10
-        db.add(rule)
-        added += 1
+    if llm_items is not None:
+        seen_names = {
+            _normalize_clause_key(rule.name) for rule in rules if rule.name
+        }
+        seen_requirements = {
+            _normalize_clause_key(rule.tender_requirement)
+            for rule in rules
+            if rule.tender_requirement
+        }
+        for raw in llm_items:
+            if len(existing_tender) + added >= 15:
+                break
+            item = _clean_llm_rule_item(raw, pages)
+            if item is None:
+                continue
+            if warranty_rule is not None and _llm_warranty_update(
+                warranty_rule, item
+            ):
+                warranty_updated = True
+            name_key = _normalize_clause_key(item["name"])
+            requirement_key = _normalize_clause_key(item["tender_requirement"])
+            if not name_key or name_key in seen_names:
+                continue
+            if requirement_key and requirement_key in seen_requirements:
+                continue
+            seen_names.add(name_key)
+            if requirement_key:
+                seen_requirements.add(requirement_key)
+            page = item.get("page") or {}
+            rule = ComplianceRule(
+                project_id=project.id,
+                source="tender",
+                rule_code=None,
+                category=item["category"],
+                name=item["name"],
+                is_critical=item["is_critical"],
+                enabled=True,
+                check_kind="llm_semantic",
+                config_json=item["config_json"],
+                tender_requirement=item["tender_requirement"],
+                tender_source={
+                    "file_id": page.get("file_id"),
+                    "file_name": page.get("file_name"),
+                    "page_index": item.get("page_index"),
+                },
+                sort_order=next_sort,
+            )
+            next_sort += 10
+            db.add(rule)
+            added += 1
+    else:
+        seen = {
+            _normalize_clause_key(rule.tender_requirement)
+            for rule in rules
+            if rule.tender_requirement
+        }
+        for item in _tender_clauses(pages):
+            if len(existing_tender) + added >= 15:
+                break
+            clause = item["text"]
+            key = _normalize_clause_key(clause)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            page = item["page"]
+            category = _classify_clause(clause)
+            name = _clause_name(clause)
+            keywords = _auto_keywords(name, clause)
+            rule = ComplianceRule(
+                project_id=project.id,
+                source="tender",
+                rule_code=None,
+                category=category,
+                name=name,
+                is_critical=True,
+                enabled=True,
+                check_kind="keyword_presence",
+                config_json={"keywords": keywords},
+                tender_requirement=clause,
+                tender_source={
+                    "file_id": page.get("file_id"),
+                    "file_name": page.get("file_name"),
+                    "page_index": page.get("page_index"),
+                },
+                sort_order=next_sort,
+            )
+            next_sort += 10
+            db.add(rule)
+            added += 1
     audit.log_audit(
         db,
         "compliance.rule_update",
         "project",
         project.id,
         user,
-        {"event": "extract_tender", "added": added, "warranty_updated": warranty_updated},
+        {
+            "event": "extract_tender",
+            "added": added,
+            "warranty_updated": warranty_updated,
+            "extract_mode": extract_mode,
+        },
         entity_name=project.project_name,
     )
     db.commit()
@@ -1241,6 +1856,7 @@ def extract_rules_from_tender(
         "added": added,
         "warranty_updated": warranty_updated,
         "total_tender_rules": len(existing_tender) + added,
+        "extract_mode": extract_mode,
     }
 
 
@@ -1588,6 +2204,9 @@ def build_compliance_view(db: Session, project: Project) -> dict:
         or 0
     )
     return {
+        "llm_enabled": bool(
+            build_llm_provider(rule_service.active_llm_config(db))
+        ),
         "kpis": {
             "companies": len(companies),
             "all_pass": all_pass,

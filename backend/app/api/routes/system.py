@@ -1,4 +1,5 @@
 import os
+import time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -11,6 +12,7 @@ from app.db.session import get_db
 from app.models import User
 from app.models.enums import UserRole
 from app.schemas.system import (
+    LLMConnectionTest,
     OCRConnectionTest,
     PasswordReset,
     RuleVersionActivate,
@@ -23,6 +25,7 @@ from app.schemas.system import (
 )
 from app.services import (
     audit,
+    llm,
     ocr,
     rule_service,
     semantic,
@@ -194,6 +197,99 @@ def test_semantic_connection(
         "model": model,
         "dimensions": dimensions,
         "message": message,
+    }
+
+
+@router.post("/llm/test")
+def test_llm_connection(
+    payload: LLMConnectionTest | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict:
+    """测试 OpenAI 兼容大模型接口连通性（管理员）。
+
+    支持请求体覆盖或 ``********`` 回退已保存密钥；发一条极简消息验证协议与鉴权。
+    失败只影响本次检测，不改动规则版本；审计日志与返回内容均不含密钥。
+    """
+    options = payload or LLMConnectionTest()
+    config = rule_service.active_llm_config(db)
+    endpoint = options.endpoint.strip() or str(config.get("llm_endpoint") or "").strip()
+    model = options.model.strip() or str(config.get("llm_model") or "").strip()
+    api_key = _resolve_secret(options.api_key, config.get("llm_api_key"))
+    timeout = int(
+        options.timeout_seconds
+        or config.get("llm_timeout_seconds")
+        or settings.llm_timeout_seconds
+    )
+    temperature = (
+        options.temperature
+        if options.temperature is not None
+        else float(
+            config.get("llm_temperature")
+            if config.get("llm_temperature") not in (None, "")
+            else settings.llm_temperature
+        )
+    )
+
+    def _redact(text: str) -> str:
+        if api_key:
+            return str(text).replace(api_key, "***")
+        return str(text)
+
+    def _audit(result: str, detail: str) -> None:
+        audit.log_audit(
+            db,
+            "rule.update",
+            "detection_rule_version",
+            "llm",
+            user,
+            {
+                "action": "llm_connection_test",
+                "endpoint": _safe_endpoint(endpoint),
+                "model": model,
+                "detail": detail,
+            },
+            result=result,
+            entity_name="大模型连通性测试",
+        )
+        db.commit()
+
+    if not endpoint:
+        _audit("failed", "未配置 LLM_ENDPOINT")
+        raise HTTPException(400, "大模型未配置 LLM_ENDPOINT")
+    if not model:
+        _audit("failed", "未配置 LLM_MODEL")
+        raise HTTPException(400, "大模型未配置 LLM_MODEL")
+    started = time.monotonic()
+    try:
+        provider = llm.HttpLLMProvider(
+            endpoint,
+            model=model,
+            api_key=api_key,
+            timeout=timeout,
+            temperature=temperature,
+        )
+        reply = provider.chat(
+            [{"role": "user", "content": "请只回复 OK"}],
+            max_tokens=16,
+        )
+        if not str(reply or "").strip():
+            raise llm.LLMError("大模型接口未返回内容")
+    except Exception as exc:  # noqa: BLE001 - 连通性检测需要把原因返回给管理员
+        reason = _redact(str(exc).strip() or exc.__class__.__name__)
+        _audit("failed", reason)
+        raise HTTPException(400, f"大模型接口连通性检测失败：{reason}") from exc
+
+    latency_ms = int(round((time.monotonic() - started) * 1000))
+    preview = _redact(str(reply or "").strip().replace("\n", " ")[:80])
+    message = f"大模型接口连通正常（{model}）"
+    _audit("success", message)
+    return {
+        "ok": True,
+        "message": message,
+        "model": model,
+        "reply_preview": preview,
+        "latency_ms": latency_ms,
     }
 
 

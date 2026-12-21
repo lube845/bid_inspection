@@ -132,12 +132,25 @@ SEMANTIC_PARAMS = {
     "semantic_timeout_seconds": 30,
 }
 
+# 大模型（LLM）配置，与语义查重 / OCR 一样走规则版本管理：开关、接口、
+# 模型与凭据均可在线配置、留痕并脱敏展示。
+LLM_PARAMS = {
+    "llm_enabled": False,
+    "llm_provider": "none",
+    "llm_endpoint": "",
+    "llm_model": "",
+    "llm_api_key": "",
+    "llm_timeout_seconds": 60,
+    "llm_temperature": 0.1,
+}
+
 DIMENSION_PARAMS: dict[str, dict] = {
     "text": TEXT_PARAMS,
     "personnel": PERSONNEL_PARAMS,
     "price": PRICE_PARAMS,
     "ocr": OCR_PARAMS,
     "semantic": SEMANTIC_PARAMS,
+    "llm": LLM_PARAMS,
 }
 
 DIMENSION_LABELS = {
@@ -146,6 +159,7 @@ DIMENSION_LABELS = {
     "price": "价格异常",
     "ocr": "OCR 识别",
     "semantic": "语义查重",
+    "llm": "大模型（LLM）",
 }
 
 # 这些参数在 V1.0 只存储与展示，尚未接入检测引擎。
@@ -157,12 +171,15 @@ SENSITIVE_PARAMS = {
     "baidu_secret_key",
     "ocr_api_token",
     "semantic_api_key",
+    "llm_api_key",
 }
+# 对外契约别名：敏感参数键集合
+SECRET_PARAM_KEYS = SENSITIVE_PARAMS
 SECRET_MASK = "********"
 
-# OCR / 语义查重属于阶段增强设置：不进入分析任务的规则快照，
+# OCR / 语义查重 / 大模型属于阶段增强设置：不进入分析任务的规则快照，
 # 既避免把调用参数混进分析配置，也避免密钥被写进任务记录。
-SNAPSHOT_EXCLUDED_DIMENSIONS = {"ocr", "semantic"}
+SNAPSHOT_EXCLUDED_DIMENSIONS = {"ocr", "semantic", "llm"}
 
 
 def default_params(dimension: str) -> dict:
@@ -239,6 +256,16 @@ def default_params(dimension: str) -> dict:
             "semantic_min_score": settings.semantic_min_score,
             "semantic_top_k": settings.semantic_top_k,
             "semantic_timeout_seconds": settings.semantic_timeout_seconds,
+        }
+    if dimension == "llm":
+        return {
+            "llm_enabled": settings.llm_enabled,
+            "llm_provider": settings.llm_provider,
+            "llm_endpoint": settings.llm_endpoint,
+            "llm_model": settings.llm_model,
+            "llm_api_key": settings.llm_api_key,
+            "llm_timeout_seconds": settings.llm_timeout_seconds,
+            "llm_temperature": settings.llm_temperature,
         }
     return dict(PERSONNEL_PARAMS)
 
@@ -618,6 +645,30 @@ def _validate_semantic_params(params: dict) -> None:
             raise RuleError("SEMANTIC_ENDPOINT 必须是 http(s) 地址")
 
 
+def _validate_llm_params(params: dict) -> None:
+    """大模型参数校验：范围错误在保存规则时就暴露。"""
+    provider = str(params.get("llm_provider") or "none").strip().lower()
+    if provider not in {"none", "http", "openai_compatible"}:
+        raise RuleError("大模型调用方式必须是 none、http 或 openai_compatible")
+    try:
+        timeout = int(params.get("llm_timeout_seconds", 60))
+        temperature = float(params.get("llm_temperature", 0.1))
+    except (TypeError, ValueError) as exc:
+        raise RuleError("大模型超时时间与生成温度必须是数值") from exc
+    if not 5 <= timeout <= 300:
+        raise RuleError("大模型超时时间必须在 5～300 秒之间")
+    if not 0 <= temperature <= 1:
+        raise RuleError("大模型生成温度必须在 0～1 之间")
+    params["llm_timeout_seconds"] = timeout
+    params["llm_temperature"] = temperature
+    if params.get("llm_enabled") and provider != "none":
+        endpoint = str(params.get("llm_endpoint") or "").strip()
+        if not endpoint:
+            raise RuleError("启用大模型前必须填写 LLM_ENDPOINT")
+        if not endpoint.lower().startswith(("http://", "https://")):
+            raise RuleError("LLM_ENDPOINT 必须是 http(s) 地址")
+
+
 def create_version(
     db: Session,
     dimension: str,
@@ -654,6 +705,8 @@ def create_version(
         _validate_ocr_params(merged)
     if dimension == "semantic":
         _validate_semantic_params(merged)
+    if dimension == "llm":
+        _validate_llm_params(merged)
     record = DetectionRuleVersion(
         dimension=dimension,
         version_no=_next_version_no(db, dimension),
@@ -733,6 +786,23 @@ def active_semantic_config(db: Session) -> dict:
     """
     config = default_params("semantic")
     record = active_version(db, "semantic")
+    if record:
+        for key, value in (record.params or {}).items():
+            if value is None:
+                continue
+            if isinstance(value, str) and not value.strip():
+                continue
+            config[key] = value
+    return config
+
+
+def active_llm_config(db: Session) -> dict:
+    """当前生效的大模型配置（含真实凭据，仅供审查流程内部使用）。
+
+    规则参数优先；规则里留空的字符串回落部署级环境变量默认值，与语义查重一致。
+    """
+    config = default_params("llm")
+    record = active_version(db, "llm")
     if record:
         for key, value in (record.params or {}).items():
             if value is None:

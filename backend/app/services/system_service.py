@@ -481,6 +481,7 @@ _SENSITIVE_LOG_KEYS = {
     "baidu_secret_key",
     "ocr_api_token",
     "semantic_api_key",
+    "llm_api_key",
 }
 _SECRET_MASK = "********"
 

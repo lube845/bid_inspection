@@ -3,7 +3,7 @@ from pydantic import BaseModel, Field
 
 CATEGORY_PATTERN = "^(price_format|qualification|commercial|technical)$"
 CHECK_KIND_PATTERN = (
-    "^(control_price|boq_sum|keyword_group|numeric_min|blind_bid|keyword_presence)$"
+    "^(control_price|boq_sum|keyword_group|numeric_min|blind_bid|keyword_presence|llm_semantic)$"
 )
 
 

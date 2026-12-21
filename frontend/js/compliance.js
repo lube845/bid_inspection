@@ -167,7 +167,8 @@
           const data = await api(`${base}/extract-tender`, { method: "POST" });
           ui.view = data;
           const added = data.extract?.added || 0;
-          toast(added ? `提取 ${added} 条审查项` : "未发现新的实质性条款", added ? "success" : "");
+          const mode = data.extract?.extract_mode;
+          toast(added ? `${mode === "llm" ? "AI 提取了" : "提取了"} ${added} 条审查项` : "未发现新的实质性条款", added ? "success" : "");
           render();
         } catch (error) { toast(error.message, "error"); }
       }, "提取中…"));
@@ -297,8 +298,10 @@
         return;
       }
       const result = resultFor(ruleId, companyId);
+      const evidence = result?.evidence_json || {};
       const tenderSource = rule.tender_source || {};
       const bidSource = result?.bid_source || {};
+      const engineLabel = evidence.engine === "llm_rag" ? "AI 预审" : "硬规则";
       const status = result ? result.effective_status : null;
       const reviewBar = canReview && result ? `
         <div class="comp-review">
@@ -320,12 +323,14 @@
               ${rule.is_critical ? `<span class="comp-star" title="废标项">★</span>` : ""}
               <strong>${esc(rule.name)}</strong>
               <span class="comp-cat">${esc(rule.category_label)}</span>
+              <span class="comp-cat" title="判定来源">${esc(engineLabel)}</span>
             </div>
             <div class="comp-detail-status">
               <span class="small muted">${esc(company.company_name)}</span>
               ${statusBadge(status, result?.is_manual)}
             </div>
           </div>
+          ${evidence.reason ? `<div class="small muted comp-reason">判定依据：${esc(evidence.reason)}</div>` : ""}
           <div class="comp-source-grid">
             <div class="comp-source">
               <div class="comp-source-label">招标要求 ${sourceLink(tenderSource)}</div>

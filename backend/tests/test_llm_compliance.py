@@ -1,0 +1,619 @@
+"""OpenAI 兼容大模型（LLM）接入与合规审查联动测试。
+
+覆盖：
+- HttpLLMProvider 的 JSON 解析（普通 / ```json 围栏 / 异常报错）；
+- /api/v1/system/llm/test 的管理员权限、脱敏密钥回退与失败返回；
+- 招标条款 LLM 抽取及失败时静默降级为正则抽取；
+- RAG + LLM 逐条偏离深核、硬规则标记、单条失败降级与专家裁定保留。
+所有 HTTP 调用均 mock，不访问外网。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from app.main import app
+from app.models import AuditLog, Company, ComplianceResult, ComplianceRule, DocumentPage, OriginalFile, Project, User
+from app.models.enums import UserRole
+from app.services import compliance_service, llm, rule_service, system_service
+
+
+# ------------------------------------------------------------------ 测试辅助
+
+
+def _login(client: TestClient, account: str = "admin", password: str = "admin123") -> dict:
+    response = client.post(
+        "/api/v1/auth/login", json={"username": account, "password": password}
+    )
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+def _enable_llm(
+    db,
+    *,
+    endpoint: str = "http://llm.local/v1/chat/completions",
+    model: str = "test-llm",
+    api_key: str = "saved-llm-key",
+) -> None:
+    rule_service.ensure_initial_version(db)
+    db.commit()
+    rule_service.create_version(
+        db,
+        "llm",
+        {
+            "llm_enabled": True,
+            "llm_provider": "http",
+            "llm_endpoint": endpoint,
+            "llm_model": model,
+            "llm_api_key": api_key,
+            "llm_timeout_seconds": 20,
+            "llm_temperature": 0.1,
+        },
+        "测试启用大模型",
+        activate=True,
+    )
+    db.commit()
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict):
+        self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _chat_payload(content: str) -> dict:
+    return {"choices": [{"message": {"role": "assistant", "content": content}}]}
+
+
+def _mock_llm_reply(monkeypatch, content: str) -> list[dict]:
+    calls: list[dict] = []
+
+    def fake_urlopen(request, timeout=None):
+        body = json.loads(request.data.decode("utf-8"))
+        calls.append(
+            {
+                "url": request.full_url,
+                "timeout": timeout,
+                "auth": request.get_header("Authorization"),
+                "body": body,
+            }
+        )
+        return _FakeResponse(_chat_payload(content))
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    return calls
+
+
+def _make_project(db, name: str = "LLM 合规项目") -> Project:
+    project = Project(project_name=name)
+    db.add(project)
+    db.commit()
+    return project
+
+
+def _make_company(db, project: Project, name: str = "投标甲公司") -> Company:
+    company = Company(project_id=project.id, company_name=name, sort_order=0)
+    db.add(company)
+    db.commit()
+    return company
+
+
+def _add_page(
+    db,
+    project: Project,
+    company: Company | None,
+    text: str,
+    *,
+    kind: str = "bid",
+    file_name: str = "投标文件.pdf",
+    page_index: int = 1,
+) -> OriginalFile:
+    original = OriginalFile(
+        project_id=project.id,
+        company_id=company.id if company else None,
+        kind=kind,
+        file_name=file_name,
+        file_type="pdf",
+        storage_key=f"{project.id}/{file_name}-{page_index}",
+        file_size=10,
+        file_hash=f"hash-{file_name}-{page_index}",
+    )
+    db.add(original)
+    db.flush()
+    page = DocumentPage(
+        original_file_id=original.id,
+        page_index=page_index,
+        page_text=text,
+    )
+    db.add(page)
+    db.commit()
+    return original
+
+
+def _result_for(db, project: Project, company: Company, rule: ComplianceRule) -> ComplianceResult:
+    return db.scalars(
+        select(ComplianceResult).where(
+            ComplianceResult.project_id == project.id,
+            ComplianceResult.rule_id == rule.id,
+            ComplianceResult.company_id == company.id,
+        )
+    ).first()
+
+
+# ------------------------------------------------------------------ HttpLLMProvider
+
+
+def test_http_llm_provider_chat_json_normal_uses_openai_protocol(monkeypatch):
+    calls = _mock_llm_reply(monkeypatch, '{"status": "pass", "summary": "符合"}')
+    provider = llm.HttpLLMProvider(
+        "http://llm.local/v1/chat/completions",
+        model="test-model",
+        api_key="sk-secret",
+        timeout=12,
+        temperature=0.2,
+    )
+    result = provider.chat_json(
+        [{"role": "user", "content": "请判断"}], max_tokens=128
+    )
+    assert result == {"status": "pass", "summary": "符合"}
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["url"] == "http://llm.local/v1/chat/completions"
+    assert call["timeout"] == 12
+    assert call["auth"] == "Bearer sk-secret"
+    assert call["body"]["model"] == "test-model"
+    assert call["body"]["max_tokens"] == 128
+    assert call["body"]["temperature"] == 0.2
+    assert call["body"]["response_format"] == {"type": "json_object"}
+
+
+def test_http_llm_provider_chat_json_strips_fences_and_surrounding_text(monkeypatch):
+    content = '以下是结果：\n```json\n{"status":"warn","summary":"待核实"}\n```\n请查收。'
+    _mock_llm_reply(monkeypatch, content)
+    provider = llm.HttpLLMProvider(
+        "http://llm.local/v1/chat/completions", model="test-model"
+    )
+    result = provider.chat_json([{"role": "user", "content": "测试"}])
+    assert result == {"status": "warn", "summary": "待核实"}
+
+
+def test_http_llm_provider_chat_json_invalid_json_raises_llm_error(monkeypatch):
+    _mock_llm_reply(monkeypatch, "这不是 JSON 内容")
+    provider = llm.HttpLLMProvider(
+        "http://llm.local/v1/chat/completions", model="test-model"
+    )
+    with pytest.raises(llm.LLMError, match="无法解析为 JSON"):
+        provider.chat_json([{"role": "user", "content": "测试"}])
+
+
+def test_http_llm_provider_errors_never_leak_api_key(monkeypatch):
+    def fake_urlopen(request, timeout=None):
+        raise OSError("connection refused for sk-must-not-leak")
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    provider = llm.HttpLLMProvider(
+        "http://llm.local/v1/chat/completions",
+        model="test-model",
+        api_key="sk-must-not-leak",
+    )
+    with pytest.raises(llm.LLMError) as exc_info:
+        provider.chat([{"role": "user", "content": "hi"}])
+    assert "sk-must-not-leak" not in str(exc_info.value)
+
+
+# ------------------------------------------------------------------ 系统配置与连通性测试
+
+
+def test_llm_rule_validation_and_secret_masking(db):
+    rule_service.ensure_initial_version(db)
+    db.commit()
+    with pytest.raises(rule_service.RuleError):
+        rule_service.create_version(
+            db,
+            "llm",
+            {"llm_enabled": True, "llm_provider": "http", "llm_endpoint": "http://x", "llm_timeout_seconds": 1},
+            "非法超时",
+        )
+    with pytest.raises(rule_service.RuleError):
+        rule_service.create_version(
+            db,
+            "llm",
+            {"llm_temperature": 1.5},
+            "非法温度",
+        )
+    with pytest.raises(rule_service.RuleError):
+        rule_service.create_version(
+            db, "llm", {"llm_provider": "unit-test"}, "非法调用方式"
+        )
+    record = rule_service.create_version(
+        db,
+        "llm",
+        {"llm_api_key": "plain-secret", "llm_endpoint": "http://llm.local/v1/chat/completions", "llm_model": "m"},
+        "保存 LLM 配置",
+        activate=True,
+    )
+    db.commit()
+    payload = rule_service.version_payload(record)
+    assert payload["params"]["llm_api_key"] == rule_service.SECRET_MASK
+    # 回传脱敏占位符不应覆盖真实密钥
+    masked = rule_service.create_version(
+        db,
+        "llm",
+        {"llm_api_key": rule_service.SECRET_MASK},
+        "沿用原密钥",
+        activate=True,
+    )
+    db.commit()
+    assert masked.params["llm_api_key"] == "plain-secret"
+    assert rule_service.active_llm_config(db)["llm_api_key"] == "plain-secret"
+
+
+def test_llm_connection_test_requires_admin_and_mask_falls_back(db, monkeypatch):
+    system_service.create_user(
+        db, "llm_user", "pass1234", "普通用户", UserRole.USER.value, employee_no="LLMU1"
+    )
+    db.commit()
+    _enable_llm(db, api_key="saved-api-key")
+    calls = _mock_llm_reply(monkeypatch, "OK")
+
+    with TestClient(app) as client:
+        user_headers = _login(client, "LLMU1", "pass1234")
+        forbidden = client.post(
+            "/api/v1/system/llm/test", headers=user_headers, json={}
+        )
+        assert forbidden.status_code == 403
+
+        headers = _login(client)
+        response = client.post(
+            "/api/v1/system/llm/test",
+            headers=headers,
+            json={"api_key": rule_service.SECRET_MASK},
+        )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["ok"] is True
+    assert data["model"] == "test-llm"
+    assert data["reply_preview"] == "OK"
+    assert isinstance(data["latency_ms"], int)
+    assert "正常" in data["message"]
+    assert len(calls) == 1
+    assert calls[0]["url"] == "http://llm.local/v1/chat/completions"
+    assert calls[0]["auth"] == "Bearer saved-api-key"
+    assert calls[0]["body"]["max_tokens"] == 16
+
+    db.expire_all()
+    audit_entry = db.scalars(
+        select(AuditLog).where(AuditLog.entity_type == "detection_rule_version")
+    ).all()
+    payloads = json.dumps([item.payload for item in audit_entry], ensure_ascii=False)
+    assert "saved-api-key" not in payloads
+    assert "saved-api-key" not in response.text
+    assert any(
+        (item.payload or {}).get("action") == "llm_connection_test"
+        and (item.payload or {}).get("result") == "success"
+        for item in audit_entry
+    )
+
+
+def test_llm_connection_test_failure_returns_400_and_audits(db, monkeypatch):
+    _enable_llm(db)
+
+    def fake_urlopen(request, timeout=None):
+        raise OSError("dial tcp failed")
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    with TestClient(app) as client:
+        headers = _login(client)
+        response = client.post(
+            "/api/v1/system/llm/test", headers=headers, json={}
+        )
+    assert response.status_code == 400
+    assert "大模型接口连通性检测失败" in response.json()["detail"]
+    db.expire_all()
+    entries = db.scalars(
+        select(AuditLog).where(AuditLog.entity_type == "detection_rule_version")
+    ).all()
+    assert any(
+        (item.payload or {}).get("action") == "llm_connection_test"
+        and (item.payload or {}).get("result") == "failed"
+        for item in entries
+    )
+
+
+# ------------------------------------------------------------------ 招标条款 LLM 抽取
+
+
+def test_extract_rules_from_tender_uses_llm_and_falls_back(db, monkeypatch):
+    project = _make_project(db)
+    _add_page(
+        db,
+        project,
+        None,
+        "投标人须提供有效营业执照；免费质保期不少于 3 年；报价不得超过最高限价。",
+        kind="tender",
+        file_name="招标文件.pdf",
+    )
+    payload = {
+        "rules": [
+            {
+                "name": "营业执照要求",
+                "category": "qualification",
+                "is_critical": True,
+                "tender_requirement": "投标人须提供有效营业执照。",
+                "page_index": 1,
+                "keywords": ["营业执照"],
+                "min_value": None,
+                "unit": "",
+            },
+            {
+                "name": "营业执照要求",
+                "category": "qualification",
+                "is_critical": True,
+                "tender_requirement": "重复条目应去重。",
+                "page_index": 1,
+                "keywords": ["营业执照"],
+            },
+            {
+                "name": "质保年限要求",
+                "category": "commercial",
+                "is_critical": True,
+                "tender_requirement": "免费质保期不少于 3 年。",
+                "page_index": 1,
+                "keywords": ["质保"],
+                "min_value": 3,
+                "unit": "年",
+            },
+            {
+                "name": "报价红线",
+                "category": "unknown-category",
+                "is_critical": "false",
+                "tender_requirement": "报价不得超过最高限价。",
+                "page_index": "第1页",
+                "keywords": ["报价", "最高限价"],
+                "min_value": "100",
+                "unit": "万元",
+            },
+        ]
+    }
+    calls = _mock_llm_reply(monkeypatch, json.dumps(payload, ensure_ascii=False))
+    _enable_llm(db)
+
+    result = compliance_service.extract_rules_from_tender(db, project, None)
+    assert result["extract_mode"] == "llm"
+    assert result["added"] == 3
+    assert result["warranty_updated"] is True
+    assert len(calls) == 1
+    rules = db.scalars(
+        select(ComplianceRule).where(
+            ComplianceRule.project_id == project.id,
+            ComplianceRule.source == "tender",
+        )
+    ).all()
+    assert len(rules) == 3
+    assert all(rule.check_kind == "llm_semantic" for rule in rules)
+    assert all(rule.tender_source["file_name"] == "招标文件.pdf" for rule in rules)
+    by_name = {rule.name: rule for rule in rules}
+    redline = by_name["报价红线"]
+    assert redline.category == "price_format"
+    assert redline.is_critical is False
+    assert redline.config_json["min_value"] == 100
+    assert redline.config_json["unit"] == "万元"
+    warranty = db.scalars(
+        select(ComplianceRule).where(
+            ComplianceRule.project_id == project.id,
+            ComplianceRule.rule_code == "warranty_period",
+        )
+    ).first()
+    assert warranty.config_json["min_value"] == 3
+
+    # 另建项目验证：LLM 返回非法 JSON 时静默降级为原有正则抽取
+    fallback_project = _make_project(db, "降级项目")
+    _add_page(
+        db,
+        fallback_project,
+        None,
+        "★ 投标人须提供有效的营业执照及纳税证明。\n免费质保期不少于 2 年。",
+        kind="tender",
+        file_name="招标文件-降级.pdf",
+    )
+    _mock_llm_reply(monkeypatch, "not-json-at-all")
+    fallback = compliance_service.extract_rules_from_tender(db, fallback_project, None)
+    assert fallback["extract_mode"] == "rule"
+    assert fallback["added"] >= 1
+    fallback_rules = db.scalars(
+        select(ComplianceRule).where(
+            ComplianceRule.project_id == fallback_project.id,
+            ComplianceRule.source == "tender",
+        )
+    ).all()
+    assert all(rule.check_kind == "keyword_presence" for rule in fallback_rules)
+
+
+# ------------------------------------------------------------------ RAG + LLM 逐条审查
+
+
+def test_compliance_rag_llm_per_rule_and_deterministic_engine(db, monkeypatch):
+    project = _make_project(db, "RAG 项目")
+    company = _make_company(db, project)
+    original = _add_page(
+        db,
+        project,
+        company,
+        "本公司已提供营业执照、纳税证明、社保证明及授权委托书，免费质保期 3 年。",
+        file_name="投标响应.pdf",
+        page_index=1,
+    )
+    compliance_service.ensure_default_rules(db, project)
+    custom = compliance_service.create_rule(
+        db,
+        project,
+        {
+            "name": "营业执照一致性",
+            "category": "qualification",
+            "check_kind": "llm_semantic",
+            "keywords": ["营业执照"],
+            "tender_requirement": "投标人须提供营业执照。",
+        },
+    )
+    _enable_llm(db)
+    llm_reply = json.dumps(
+        {
+            "status": "pass",
+            "summary": "已提供营业执照",
+            "reason": "投标文件明确载明已提供营业执照。",
+            # 故意给一个错误页码，验证 bid_source 被强制绑定到实际召回片段
+            "page_index": 99,
+            "quote": "本公司已提供营业执照",
+        },
+        ensure_ascii=False,
+    )
+    calls = _mock_llm_reply(monkeypatch, llm_reply)
+
+    compliance_service.run_compliance_check(db, project, None)
+    db.expire_all()
+
+    assert len(calls) == 1  # 仅语义规则调用 LLM，硬规则不调用
+    rag_result = _result_for(db, project, company, custom)
+    assert rag_result.auto_status == "pass"
+    assert rag_result.summary == "已提供营业执照"
+    assert rag_result.evidence_json["engine"] == "llm_rag"
+    assert rag_result.evidence_json["reason"] == "投标文件明确载明已提供营业执照。"
+    assert rag_result.evidence_json["recall"] == "keyword"
+    assert rag_result.evidence_json["model"] == "test-llm"
+    assert rag_result.bid_source["file_id"] == original.id
+    assert rag_result.bid_source["file_name"] == "投标响应.pdf"
+    assert rag_result.bid_source["page_index"] == 1
+    assert "营业执照" in rag_result.bid_source["snippet"]
+
+    # 确定性硬规则保持代码判定，evidence.engine=rule
+    builtin = db.scalars(
+        select(ComplianceRule).where(
+            ComplianceRule.project_id == project.id,
+            ComplianceRule.rule_code == "control_price_limit",
+        )
+    ).first()
+    hard_result = _result_for(db, project, company, builtin)
+    assert hard_result.evidence_json["engine"] == "rule"
+
+
+def test_compliance_rag_llm_failure_falls_back_per_rule(db, monkeypatch):
+    project = _make_project(db, "RAG 降级项目")
+    company = _make_company(db, project)
+    _add_page(
+        db,
+        project,
+        company,
+        "本公司已提供营业执照及纳税证明。",
+        file_name="投标响应.pdf",
+        page_index=1,
+    )
+    compliance_service.ensure_default_rules(db, project)
+    custom = compliance_service.create_rule(
+        db,
+        project,
+        {
+            "name": "资质文件核查",
+            "category": "qualification",
+            "check_kind": "llm_semantic",
+            "keywords": ["营业执照"],
+            "tender_requirement": "须提供营业执照。",
+        },
+    )
+    _enable_llm(db)
+
+    def fake_urlopen(request, timeout=None):
+        raise OSError("LLM unavailable")
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    compliance_service.run_compliance_check(db, project, None)
+    db.expire_all()
+
+    result = _result_for(db, project, company, custom)
+    assert result.auto_status == "pass"
+    assert result.evidence_json["engine"] == "rule"
+    assert result.bid_source["file_name"] == "投标响应.pdf"
+
+
+def test_compliance_rag_llm_preserves_expert_manual_review(db, monkeypatch):
+    project = _make_project(db, "人工裁定保留项目")
+    company = _make_company(db, project)
+    _add_page(
+        db,
+        project,
+        company,
+        "本公司已提供营业执照。",
+        file_name="投标响应.pdf",
+        page_index=1,
+    )
+    compliance_service.ensure_default_rules(db, project)
+    custom = compliance_service.create_rule(
+        db,
+        project,
+        {
+            "name": "营业执照核查",
+            "category": "qualification",
+            "check_kind": "llm_semantic",
+            "keywords": ["营业执照"],
+            "tender_requirement": "须提供营业执照。",
+        },
+    )
+    _enable_llm(db)
+    _mock_llm_reply(
+        monkeypatch,
+        json.dumps(
+            {
+                "status": "fail",
+                "summary": "未提供",
+                "reason": "片段未显示营业执照。",
+                "page_index": 1,
+                "quote": "",
+            },
+            ensure_ascii=False,
+        ),
+    )
+    compliance_service.run_compliance_check(db, project, None)
+    db.expire_all()
+    result = _result_for(db, project, company, custom)
+    system_service.create_user(
+        db, "llm_reviewer", "pass1234", "专家", UserRole.USER.value, employee_no="LLMR1"
+    )
+    db.commit()
+    reviewer = db.scalars(select(User).where(User.employee_no == "LLMR1")).first()
+    assert reviewer is not None
+    compliance_service.review_result(
+        db, project, result, "pass", "专家人工确认营业执照已提供", reviewer
+    )
+    db.expire_all()
+
+    _mock_llm_reply(
+        monkeypatch,
+        json.dumps(
+            {
+                "status": "pass",
+                "summary": "已提供",
+                "reason": "片段显示已提供营业执照。",
+                "page_index": 1,
+                "quote": "营业执照",
+            },
+            ensure_ascii=False,
+        ),
+    )
+    compliance_service.run_compliance_check(db, project, None)
+    db.expire_all()
+    refreshed = _result_for(db, project, company, custom)
+    assert refreshed.auto_status == "pass"
+    assert refreshed.manual_status == "pass"
+    assert refreshed.manual_note == "专家人工确认营业执照已提供"

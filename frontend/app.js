@@ -4648,6 +4648,10 @@ const RULE_PARAM_GROUPS = {
     { title: "外部 Embedding 接口", keys: ["semantic_provider", "semantic_endpoint", "semantic_model", "semantic_api_key"] },
     { title: "召回参数", keys: ["semantic_min_score", "semantic_top_k", "semantic_timeout_seconds"] },
   ],
+  llm: [
+    { title: "OpenAI 兼容接口", keys: ["llm_provider", "llm_endpoint", "llm_model", "llm_api_key"] },
+    { title: "生成参数", keys: ["llm_timeout_seconds", "llm_temperature"] },
+  ],
 };
 
 /* 参数说明：规则页只解释「这个参数管什么」，具体口径见各维度文档 */
@@ -4699,6 +4703,13 @@ const RULE_PARAM_HINTS = {
   baidu_probability: "返回每行识别结果的置信度",
   ocr_timeout_seconds: "单页识别超时时间",
   ocr_max_file_mb: "超过该大小的 PDF 会自动拆分成多个文件逐份上传；百度接口 base64 后上限 8MB，原始文件最大 6MB",
+  llm_enabled: "启用在招标条款提取与逐条偏离审查中调用大模型",
+  llm_provider: "大模型服务的调用方式",
+  llm_endpoint: "OpenAI 兼容 Chat Completions 接口地址",
+  llm_model: "大模型名称",
+  llm_api_key: "接口鉴权密钥（可选）",
+  llm_timeout_seconds: "单次大模型请求超时时间",
+  llm_temperature: "采样温度（越低越稳定）",
 };
 
 /* 参数在编辑表单里的呈现方式 */
@@ -4718,12 +4729,22 @@ const RULE_PARAM_KINDS = {
   semantic_min_score: "number",
   semantic_top_k: "number",
   semantic_timeout_seconds: "number",
+  llm_enabled: "switch",
+  llm_provider: "llm_provider",
+  llm_api_key: "secret",
+  llm_timeout_seconds: "number",
+  llm_temperature: "number",
 };
 
 const SEMANTIC_PROVIDER_OPTIONS = [
   ["none", "未启用"],
   ["http", "OpenAI 兼容接口（HTTP）"],
   ["openai_compatible", "OpenAI 兼容接口（别名）"],
+];
+
+const LLM_PROVIDER_OPTIONS = [
+  ["none", "未启用"],
+  ["http", "OpenAI 兼容接口（HTTP）"],
 ];
 
 const OCR_LANGUAGE_OPTIONS = [
@@ -4805,6 +4826,13 @@ function ruleParamLabel(key) {
     semantic_min_score: "最低余弦相似度",
     semantic_top_k: "每组合最大召回数",
     semantic_timeout_seconds: "请求超时（秒）",
+    llm_enabled: "启用大模型（LLM）",
+    llm_provider: "调用方式",
+    llm_endpoint: "Chat Completions 接口地址",
+    llm_model: "模型名称",
+    llm_api_key: "API Key（可选）",
+    llm_timeout_seconds: "请求超时（秒）",
+    llm_temperature: "采样温度",
   }[key] || key;
 }
 
@@ -4817,11 +4845,15 @@ function ruleParamValue(value) {
 
 /* 敏感参数在清单里只显示「已配置 / 未配置」，不显示真实值 */
 function ruleParamDisplay(key, value) {
-  if (key === "baidu_api_key" || key === "baidu_secret_key" || key === "semantic_api_key" || key === "ocr_api_token") {
+  if (key === "baidu_api_key" || key === "baidu_secret_key" || key === "semantic_api_key" || key === "ocr_api_token" || key === "llm_api_key") {
     return String(value || "").trim() ? "已配置" : "未配置";
   }
   if (key === "semantic_provider") {
     const found = SEMANTIC_PROVIDER_OPTIONS.find(([code]) => code === value);
+    return found ? found[1] : ruleParamValue(value);
+  }
+  if (key === "llm_provider") {
+    const found = LLM_PROVIDER_OPTIONS.find(([code]) => code === value);
     return found ? found[1] : ruleParamValue(value);
   }
   return ruleParamValue(value);
@@ -4869,6 +4901,8 @@ const RULE_PARAM_BOUND = {
   semantic_min_score: { min: 0, max: 1, step: 0.01 },
   semantic_top_k: { min: 1, max: 200, step: 1 },
   semantic_timeout_seconds: { min: 1, max: 600, step: 1 },
+  llm_timeout_seconds: { min: 5, max: 300, step: 1 },
+  llm_temperature: { min: 0, max: 1, step: 0.01 },
 };
 
 function ruleParamBound(key, value) {
@@ -4946,6 +4980,22 @@ async function renderSystemRules(container) {
       ${isAdmin ? `<button type="button" class="btn small" id="semantic-test">${icon("refresh")}测试连接</button>` : ""}
     </div>` : "";
 
+  const llmPanel = systemRuleDim === "llm" ? `
+    <div class="rule-switch-row">
+      <label class="switch">
+        <input type="checkbox" id="llm-enabled" ${params.llm_enabled ? "checked" : ""} ${isAdmin ? "" : "disabled"}>
+        <span class="switch-track" aria-hidden="true"></span>
+        <span class="switch-text">启用大模型（LLM）</span>
+      </label>
+    </div>
+    <div class="rule-ocr-bar">
+      <span class="small">接口 <strong>${esc(params.llm_endpoint || "未配置")}</strong></span>
+      <span class="spacer"></span>
+      <span class="small muted">模型 ${esc(params.llm_model || "—")}</span>
+      <span class="small muted">温度 ${num(params.llm_temperature, 0.1)}</span>
+      ${isAdmin ? `<button type="button" class="btn small" id="llm-test">${icon("refresh")}测试连接</button>` : ""}
+    </div>` : "";
+
   const historyRows = history.map((version) => {
     const changed = (version.changed || []).map((item) => `
       <tr><td>${esc(ruleParamLabel(item.key))}</td>
@@ -4978,6 +5028,7 @@ async function renderSystemRules(container) {
           </div>
           ${ocrPanel}
           ${semanticPanel}
+          ${llmPanel}
           ${groups ? `<div class="rule-groups">${groups}</div>` : `<div class="muted small" style="margin-top:12px">该维度暂无参数。</div>`}
           ${(active && (active.not_enforced_params || []).length) ? `<div class="warn-box small">以下参数在 V1.0 仅记录与展示，尚未接入检测引擎：${esc((active.not_enforced_params || []).map(ruleParamLabel).join("、"))}</div>` : ""}
         </div>
@@ -5066,6 +5117,41 @@ async function renderSystemRules(container) {
       toast(result.message, "success");
     } catch (error) { toast(error.message, "error"); }
   }, "测试中…"));
+
+  const llmToggle = $("#llm-enabled", container);
+  llmToggle?.addEventListener("change", async () => {
+    const enabled = llmToggle.checked;
+    llmToggle.disabled = true;
+    try {
+      await api("/system/rules/versions", {
+        method: "POST",
+        body: {
+          dimension: "llm",
+          params: {
+            ...params,
+            llm_enabled: enabled,
+            llm_provider: enabled && (!params.llm_provider || params.llm_provider === "none") ? "http" : params.llm_provider,
+          },
+          change_reason: enabled ? "启用大模型（LLM）" : "停用大模型（LLM）",
+          activate: true,
+          confirmed: true,
+        },
+      });
+      toast(enabled ? "已启用大模型（LLM）" : "已停用大模型（LLM）", "success");
+    } catch (error) {
+      toast(error.message, "error");
+      llmToggle.checked = !enabled;
+    }
+    await renderSystemRules(container);
+  });
+
+  const llmTestBtn = $("#llm-test", container);
+  llmTestBtn?.addEventListener("click", () => withBusy(llmTestBtn, async () => {
+    try {
+      const result = await api("/system/llm/test", { method: "POST", body: {} });
+      toast(result.message, "success");
+    } catch (error) { toast(error.message, "error"); }
+  }, "测试中…"));
 }
 
 /* 编辑表单里的一个参数控件 */
@@ -5096,6 +5182,14 @@ function ruleParamField(key, value, providers) {
       `<option value="${esc(code)}" ${code === value ? "selected" : ""}>${esc(text)}</option>`).join("");
     return `<label class="small">${esc(label)}
       <select name="param" data-param="${esc(key)}" data-kind="provider">${options}</select>
+    </label>`;
+  }
+  if (kind === "llm_provider") {
+    const options = LLM_PROVIDER_OPTIONS.map(([code, text]) =>
+      `<option value="${esc(code)}" ${code === value ? "selected" : ""}>${esc(text)}</option>`).join("");
+    return `<label class="small">${esc(label)}
+      <select name="param" data-param="${esc(key)}" data-kind="provider">${options}</select>
+      <span class="field-hint">${esc(hint)}</span>
     </label>`;
   }
   if (kind === "provider") {

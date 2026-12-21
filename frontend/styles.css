@@ -2143,6 +2143,7 @@ html { caret-color: var(--primary); scrollbar-color: #cbd5e1 transparent; scroll
 .comp-detail-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .comp-detail-title strong { font-size: 14px; }
 .comp-detail-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.comp-reason { margin: 8px 0 10px; }
 .comp-source-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .comp-source {
   border: 1px solid var(--line); border-radius: var(--radius-sm);

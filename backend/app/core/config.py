@@ -205,6 +205,18 @@ class Settings(BaseSettings):
     semantic_top_k: int = 20
     semantic_timeout_seconds: int = 30
 
+    # 大模型（LLM）扩展接口。与 SEMANTIC_* 完全对称：默认关闭，不加载任何
+    # 本地模型；启用后按 LLM_PROVIDER 通过标准 HTTP 调用 OpenAI 兼容接口。
+    llm_enabled: bool = False
+    # none / http / openai_compatible；http 与 openai_compatible 均使用标准
+    # OpenAI Chat Completions 协议（见 app/services/llm.py）。
+    llm_provider: str = "none"
+    llm_endpoint: str = ""
+    llm_model: str = ""
+    llm_api_key: str = ""
+    llm_timeout_seconds: int = 60
+    llm_temperature: float = 0.1
+
     # DOCX 没有 Word 分页标记时，按版面字数估算页码（约 A4 正文一页的容量）
     docx_estimated_chars_per_page: int = 1200
 
