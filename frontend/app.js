@@ -476,7 +476,6 @@ function logout() {
   clearTimeout(pollTimer);
   pollTimer = null;
   apiGetCache.clear();
-  invalidateProjectSwitcherCache();
   exitProjectSidebar();
   state.authenticated = false;
   state.user = null;
@@ -527,58 +526,12 @@ const PROJECT_NAV_GROUPS = [
   },
 ];
 
-let projectSwitcherCache = null;
-function invalidateProjectSwitcherCache() {
-  projectSwitcherCache = null;
-}
-
-function exitProjectSidebar() {
-  $("#global-side-nav")?.classList.remove("hidden");
-  $("#project-side-nav")?.classList.add("hidden");
-}
-
-async function loadProjectSwitcherProjects() {
-  if (projectSwitcherCache) return projectSwitcherCache;
-  try {
-    const data = await api("/projects?page_size=200");
-    const items = Array.isArray(data?.items) ? data.items : [];
-    projectSwitcherCache = items;
-    return items;
-  } catch (_) {
-    /* 列表拉取失败时仍保证当前项目可选，不阻塞项目页主体 */
-    return [];
-  }
-}
-
-async function enterProjectSidebar(project, tab, canManage) {
+function enterProjectSidebar(project, tab, canManage) {
   const globalNav = $("#global-side-nav");
   const projectNav = $("#project-side-nav");
   if (!projectNav) return;
   if (globalNav) globalNav.classList.add("hidden");
   projectNav.classList.remove("hidden");
-
-  const listed = await loadProjectSwitcherProjects();
-  const currentId = String(project.id);
-  const options = listed.map((item) => ({
-    id: item.id,
-    name: item.project_name || "未命名项目",
-    canManage: item.my_role === "manager",
-  }));
-  const currentIndex = options.findIndex((item) => String(item.id) === currentId);
-  if (currentIndex >= 0) {
-    options[currentIndex] = {
-      ...options[currentIndex],
-      name: project.project_name,
-      canManage: Boolean(canManage),
-    };
-  } else {
-    options.unshift({ id: project.id, name: project.project_name, canManage: Boolean(canManage) });
-  }
-
-  const optionHtml = options.map((item) => {
-    const selected = String(item.id) === currentId;
-    return `<option value="${esc(item.id)}" data-can-manage="${item.canManage ? "true" : "false"}"${selected ? " selected" : ""}>${esc(item.name)}</option>`;
-  }).join("");
 
   const groupsHtml = PROJECT_NAV_GROUPS.map((group) => {
     const links = group.items
@@ -594,11 +547,10 @@ async function enterProjectSidebar(project, tab, canManage) {
 
   projectNav.innerHTML = `
     <a class="project-back-link" href="#/projects"><span class="project-back-arrow" aria-hidden="true">←</span><span>返回全部项目</span></a>
-    <div class="project-switcher-wrap">
-      <label class="project-switcher-label" for="project-switcher">当前项目</label>
-      <select id="project-switcher" class="project-switcher" aria-label="切换项目" data-current-tab="${esc(tab)}">
-        ${optionHtml}
-      </select>
+    <div class="project-current">
+      <div class="project-current-label">当前项目</div>
+      <div class="project-current-name" title="${esc(project.project_name)}">${esc(project.project_name || "未命名项目")}</div>
+      ${project.project_code ? `<div class="project-current-code" title="${esc(project.project_code)}">${esc(project.project_code)}</div>` : ""}
     </div>
     ${groupsHtml}`;
 }
@@ -902,7 +854,6 @@ function openDeleteProject(btn) {
       try {
         const result = await api(`/projects/${projectId}?purge=true`, { method: "DELETE" });
         modal.close();
-        invalidateProjectSwitcherCache();
         toast(result.message || "项目已彻底删除", "success");
         renderProjects();
       } catch (error) { fail(error.message); }
@@ -944,7 +895,6 @@ async function openCreateProject() {
     try {
       const project = await api("/projects", { method: "POST", body: data });
       modal.close();
-      invalidateProjectSwitcherCache();
       navigate(`#/projects/${project.id}`);
     } catch (error) { toast(error.message, "error"); }
   }, "创建中…"));
@@ -1141,7 +1091,7 @@ async function renderProject(projectId, tab, options = {}) {
     const data = perms || await api(`/projects/${projectId}/permissions`);
     openShareProjectModal(project, data);
   });
-  await enterProjectSidebar(project, tab, canManage);
+  enterProjectSidebar(project, tab, canManage);
   const content = $("#tab-content");
   if (tab === "overview") await renderOverview(content, project);
   else if (tab === "files") await renderFiles(content, project);
@@ -1185,7 +1135,6 @@ async function openEditProject(project) {
     }
     try {
       await api(`/projects/${project.id}`, { method: "PATCH", body: data });
-      invalidateProjectSwitcherCache();
       modal.close(); toast("项目已更新", "success"); renderProject(project.id, "overview");
     } catch (error) { toast(error.message, "error"); }
   }, "保存中…"));
@@ -5749,21 +5698,10 @@ $("#menu-btn")?.addEventListener("click", () => {
 $("#drawer-scrim")?.addEventListener("click", () => setDrawer(false));
 $("#drawer-close")?.addEventListener("click", () => setDrawer(false));
 $$("#global-side-nav a[data-nav]").forEach((link) => link.addEventListener("click", () => setDrawer(false)));
-/* 项目上下文导航是动态渲染的，用事件委托处理点击关闭抽屉与项目切换 */
+/* 项目上下文导航是动态渲染的，用事件委托处理点击关闭抽屉 */
 const projectSideNav = $("#project-side-nav");
 projectSideNav?.addEventListener("click", (event) => {
   if (event.target.closest("a")) setDrawer(false);
-});
-projectSideNav?.addEventListener("change", (event) => {
-  const select = event.target.closest("#project-switcher");
-  if (!select) return;
-  const option = select.selectedOptions[0];
-  if (!option) return;
-  let nextTab = select.dataset.currentTab || "overview";
-  /* 新项目无管理权限时，权限管理页不可见，自动回落到项目概览 */
-  if (nextTab === "permissions" && option.dataset.canManage !== "true") nextTab = "overview";
-  setDrawer(false);
-  navigate(`#/projects/${encodeURIComponent(option.value)}?tab=${encodeURIComponent(nextTab)}`);
 });
 document.addEventListener("keydown", (event) => {
   const sidebar = $("#sidebar");
