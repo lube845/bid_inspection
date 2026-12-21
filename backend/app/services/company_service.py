@@ -1,4 +1,4 @@
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -107,7 +107,7 @@ def update_company(db: Session, company: Company, payload, actor: User | None = 
 
 
 def delete_company(db: Session, company: Company, actor: User | None = None) -> None:
-    from app.models import AnalysisTask
+    from app.models import AnalysisTask, ComplianceResult
 
     running = db.scalar(
         select(AnalysisTask.id)
@@ -123,6 +123,10 @@ def delete_company(db: Session, company: Company, actor: User | None = None) -> 
     # 软删除企业时同步停用其文件，避免继续计入项目统计；历史分析快照按文件 ID 仍可追溯。
     for file in company.files:
         file.is_active = False
+    # 清理该企业的合规审查结果，避免 PostgreSQL 外键约束阻止后续清理
+    db.execute(
+        delete(ComplianceResult).where(ComplianceResult.company_id == company.id)
+    )
     company.deleted_at = utcnow()
     company.participate_analysis = False
     company.status = CompanyStatus.INCOMPLETE.value

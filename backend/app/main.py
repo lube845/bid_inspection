@@ -9,6 +9,7 @@ from app.api.routes import (
     analysis,
     auth,
     companies,
+    compliance,
     events,
     files,
     projects,
@@ -23,6 +24,7 @@ from app.db.init_db import init_db
 from app.db.session import SessionLocal
 from app.services.analysis_service import AnalysisValidationError
 from app.services.company_service import CompanyError
+from app.services.compliance_service import ComplianceError
 from app.services.file_service import FileValidationError
 from app.services.results_service import ReviewError
 from app.services.rule_service import RuleError
@@ -116,6 +118,10 @@ def create_app(config: Settings | None = None) -> FastAPI:
     async def review_error_handler(request: Request, exc: ReviewError):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
+    @application.exception_handler(ComplianceError)
+    async def compliance_error_handler(request: Request, exc: ComplianceError):
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
     @application.exception_handler(SystemError)
     async def system_error_handler(request: Request, exc: SystemError):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
@@ -131,6 +137,7 @@ def create_app(config: Settings | None = None) -> FastAPI:
     application.include_router(auth.router, prefix=cfg.api_prefix)
     application.include_router(projects.router, prefix=cfg.api_prefix)
     application.include_router(companies.router, prefix=cfg.api_prefix)
+    application.include_router(compliance.router, prefix=cfg.api_prefix)
     application.include_router(files.router, prefix=cfg.api_prefix)
     application.include_router(quotes.router, prefix=cfg.api_prefix)
     application.include_router(analysis.router, prefix=cfg.api_prefix)

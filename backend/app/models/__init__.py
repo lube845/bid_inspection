@@ -8,6 +8,7 @@ from app.models.analysis import (
 )
 from app.models.base import Base
 from app.models.company import Company
+from app.models.compliance import ComplianceResult, ComplianceRule
 from app.models.document import DocumentBlock, DocumentPage
 from app.models.evidence import ComparisonEvidence, EvidenceParticipant
 from app.models.file import OriginalFile
@@ -32,6 +33,8 @@ __all__ = [
     "AuditLog",
     "Base",
     "Company",
+    "ComplianceResult",
+    "ComplianceRule",
     "ComparisonEvidence",
     "ComparisonPair",
     "DocumentBlock",

@@ -509,6 +509,10 @@ const PROJECT_NAV_GROUPS = [
     ],
   },
   {
+    title: "合规审查",
+    items: [["compliance", "合规审查", "shield"]],
+  },
+  {
     title: "比对分析",
     items: [
       ["task", "分析任务", "clock"],
@@ -909,6 +913,7 @@ async function openCreateProject() {
 const PROJECT_ROLE = { viewer: "查看", reviewer: "审批", manager: "管理" };
 /* 当前项目是否可写：查看者只能浏览，页面上所有写操作按钮都要隐藏 */
 const canEditProject = () => state.projectRole === "manager";
+const canReviewProject = () => state.projectRole === "reviewer" || state.projectRole === "manager";
 const PROJECT_ROLE_HINT = {
   viewer: "查看：看项目全部内容（含比对总览、价格比对、导出报告），不能审核、不能改任何资料",
   reviewer: "审批：在「查看」基础上，可审核证据、按线索审核",
@@ -1102,6 +1107,10 @@ async function renderProject(projectId, tab, options = {}) {
   if (tab === "overview") await renderOverview(content, project);
   else if (tab === "files") await renderFiles(content, project);
   else if (tab === "parse") await renderParseCenter(content, project);
+  else if (tab === "compliance") await window.BidUI.renderCompliance(content, project, {
+    api, canManage, canReview: canReviewProject(), openModal, toast, withBusy,
+    icon, esc, num, priceText,
+  });
   else if (tab === "task") await renderTaskPage(content, project);
   else if (tab === "analysis") await renderCompare(content, project, { pairId: options.pairId, evidenceId: options.evidenceId });
   else if (tab === "results") await renderResults(content, project);

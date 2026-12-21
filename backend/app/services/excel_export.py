@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from io import BytesIO
 
@@ -19,6 +20,24 @@ try:
     from zoneinfo import ZoneInfo
 except ImportError:  # pragma: no cover - Python 3.9+ 自带
     ZoneInfo = None  # type: ignore[assignment]
+
+
+_ILLEGAL_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def clean_excel_text(value, limit: int = 32000):
+    """清洗 Excel 不接受的 XML 控制字符，并按单元格上限截断。"""
+    if not isinstance(value, str):
+        return value
+    clean = _ILLEGAL_XML.sub("", value)
+    return clean if len(clean) <= limit else clean[:limit] + "…（原文过长，已截断）"
+
+
+def safe_excel_cell(value):
+    """防止文本被 Excel 当作公式执行（公式注入防护）。"""
+    if isinstance(value, str) and value[:1] in {"=", "+", "-", "@"}:
+        return "'" + value
+    return value
 
 
 def _display_tz():

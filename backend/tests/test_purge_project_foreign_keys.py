@@ -21,6 +21,8 @@ from app.models import (
     AnalysisTask,
     AnalysisTaskLog,
     Company,
+    ComplianceResult,
+    ComplianceRule,
     ComparisonEvidence,
     ComparisonPair,
     DocumentBlock,
@@ -314,7 +316,23 @@ def test_purge_project_clears_every_foreign_key_table(
         unit_price=12.5,
     )
     member_row = ProjectMember(project_id=project.id, user_id=member_user.id, role="manager")
-    db.add_all([quote_a, quote_b, item_price, member_row])
+    compliance_rule = ComplianceRule(
+        project_id=project.id,
+        category="qualification",
+        name="营业执照",
+        check_kind="keyword_presence",
+    )
+    db.add_all([quote_a, quote_b, item_price, member_row, compliance_rule])
+    db.commit()
+    compliance_result = ComplianceResult(
+        project_id=project.id,
+        rule_id=compliance_rule.id,
+        company_id=company_a.id,
+        auto_status="warn",
+        summary="待核实",
+        reviewed_by=member_user.id,
+    )
+    db.add(compliance_result)
     db.commit()
 
     ids = {
@@ -339,6 +357,8 @@ def test_purge_project_clears_every_foreign_key_table(
         PriceQuote: [quote_a.id, quote_b.id],
         PriceItem: [item_price.id],
         ProjectMember: [member_row.id],
+        ComplianceRule: [compliance_rule.id],
+        ComplianceResult: [compliance_result.id],
     }
     project_id = project.id
     storage = get_storage()

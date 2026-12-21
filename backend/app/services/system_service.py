@@ -61,6 +61,9 @@ ACTION_LABELS = {
     "template_fragment.create": "标记模板片段",
     "template_fragment.revoke": "撤销模板片段",
     "rule.update": "修改检测规则",
+    "compliance.run": "执行合规审查",
+    "compliance.review": "合规审查裁定",
+    "compliance.rule_update": "调整合规清单",
     "user.create": "新增用户",
     "user.update": "修改用户",
     "user.reset_password": "重置密码",
@@ -93,6 +96,8 @@ ENTITY_LABELS = {
     "price_quote": "投标报价",
     "price_item": "清单分项",
     "template_fragment": "模板片段",
+    "compliance_rule": "合规审查项",
+    "compliance_result": "合规审查结果",
     "system": "系统维护",
 }
 

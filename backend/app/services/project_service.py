@@ -563,6 +563,8 @@ def purge_project(db: Session, project: Project) -> dict:
         AnalysisPairResult,
         AnalysisTaskLog,
         ComparisonPair,
+        ComplianceResult,
+        ComplianceRule,
         DocumentBlock,
         DocumentPage,
         EvidenceParticipant,
@@ -781,6 +783,9 @@ def purge_project(db: Session, project: Project) -> dict:
         _discard(PriceQuote, PriceQuote.id.in_(quote_ids))
     if member_ids:
         _discard(ProjectMember, ProjectMember.id.in_(member_ids))
+    # 合规审查结果与规则：先删结果再删规则
+    _discard(ComplianceResult, ComplianceResult.project_id == project_id)
+    _discard(ComplianceRule, ComplianceRule.project_id == project_id)
     if company_ids:
         _discard(Company, Company.id.in_(company_ids))
 
