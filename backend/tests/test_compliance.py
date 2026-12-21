@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from io import BytesIO
 
+import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from sqlalchemy import select
 
 from app.models import (
+    AnalysisTask,
+    AuditLog,
     Company,
     ComplianceResult,
     ComplianceRule,
@@ -19,7 +22,7 @@ from app.models import (
     Project,
     User,
 )
-from app.models.enums import ProjectRole, UserRole
+from app.models.enums import ProjectRole, TaskStatus, UserRole
 from app.services import (
     company_service,
     compliance_service,
@@ -739,6 +742,10 @@ def test_compliance_api_crud_permissions_and_export(db):
         ]
         assert "接口企业" in detail_values
         assert "需要补正" in detail_values
+        detail_ws = workbook["异常与复核明细"]
+        assert detail_ws.max_row > 1
+        assert detail_ws.auto_filter.ref == detail_ws.dimensions
+        assert detail_ws.auto_filter.ref != "A1:M1"
 
 
 def test_delete_company_clears_compliance_results(db):
@@ -773,3 +780,153 @@ def test_project_purge_covers_compliance():
         )
         assert purged.status_code == 200, purged.text
         assert purged.json()["purged"] is True
+
+
+# ---------------------------------------------------------------- 审计修复回归
+
+
+def test_warranty_parses_half_and_ignores_calendar_dates(db):
+    def candidates(text, unit="年"):
+        page = {
+            "text": text,
+            "file_id": "file-1",
+            "file_name": "投标文件.pdf",
+            "page_index": 1,
+        }
+        return compliance_service._warranty_candidates([page], ["质保期"], unit)
+
+    assert candidates("质保期半年")[0]["value"] == 0.5
+    assert candidates("质保期一年半")[0]["value"] == 1.5
+    assert candidates("质保期 1 年半")[0]["value"] == 1.5
+    assert candidates("质保期两年半")[0]["value"] == 2.5
+    assert candidates("质保期 2 年半")[0]["value"] == 2.5
+    assert candidates("质保期三个半月", "月")[0]["value"] == 3.5
+    assert candidates("1年 2年质保期")[0]["value"] == 2
+
+    assert candidates("质保期 2026 年") == []
+    assert candidates("质保期 2026年12月31日") == []
+    assert candidates("质保期 12月31日") == []
+    assert candidates("质保期二〇二五年") == []
+
+
+def test_tender_warranty_sync_ignores_calendar_year(db):
+    project = _make_project(db)
+    _add_page(
+        db,
+        project,
+        None,
+        "★ 免费质保期自2026年1月1日起计算。",
+        kind="tender",
+        file_name="招标文件.pdf",
+    )
+    rules = compliance_service.ensure_default_rules(db, project)
+    warranty = next(rule for rule in rules if rule.rule_code == "warranty_period")
+    assert warranty.config_json["min_value"] == 1
+
+
+def test_builtin_rule_code_cannot_be_modified(db):
+    project = _make_project(db)
+    rules = compliance_service.ensure_default_rules(db, project)
+    rule = next(item for item in rules if item.rule_code == "control_price_limit")
+    with pytest.raises(compliance_service.ComplianceError):
+        compliance_service.update_rule(
+            db, project, rule, {"rule_code": "hacked_code"}, None
+        )
+    assert rule.rule_code == "control_price_limit"
+
+
+def test_blind_bid_ignores_generic_industry_word(db):
+    project = _make_project(db)
+    rules = compliance_service.ensure_default_rules(db, project)
+    blind = next(rule for rule in rules if rule.rule_code == "blind_bid_leak")
+    compliance_service.update_rule(db, project, blind, {"enabled": True}, None)
+    company = _make_company(db, project, "北京科技有限公司", 0)
+    _add_page(
+        db,
+        project,
+        company,
+        "本公司高度重视科技创新，持续提升服务水平。",
+    )
+    _run(db, project)
+    result = _result_for(db, project, company, "blind_bid_leak")
+    assert result.auto_status == "pass"
+    assert result.evidence_json["core_name"] == "科技"
+    assert result.evidence_json["hits"] == []
+
+
+def test_boq_sum_detects_line_arithmetic_error(db):
+    project = _make_project(db)
+    company = _make_company(db, project, "甲")
+    _add_quote(db, project, company, 1000)
+    _add_item(db, project, company, "A", 100, quantity=3, line_total=250)
+    _add_item(db, project, company, "B", 750, quantity=1, line_total=750)
+    _run(db, project)
+    result = _result_for(db, project, company, "boq_sum_check")
+    assert result.auto_status == "warn"
+    assert result.summary == "分项行内算术不符 1 项"
+    mismatches = result.evidence_json["line_mismatches"]
+    assert len(mismatches) == 1
+    assert mismatches[0]["key"] == "A"
+    assert mismatches[0]["diff"] == 50
+
+
+def test_boq_sum_partial_items_report_missing_not_total_diff(db):
+    project = _make_project(db)
+    company = _make_company(db, project, "甲")
+    _add_quote(db, project, company, 1000)
+    _add_item(db, project, company, "A", 400, quantity=1)
+    _add_item(db, project, company, "B", 600)
+    _run(db, project)
+    result = _result_for(db, project, company, "boq_sum_check")
+    assert result.auto_status == "warn"
+    assert result.summary == "部分分项缺少数量/合价"
+    assert result.evidence_json["diff"] is None
+    assert result.evidence_json["incomplete_count"] == 1
+
+
+def test_export_compliance_audit_action_and_report_todo(db):
+    from app.services import project_service
+
+    admin = db.scalars(select(User).where(User.username == "admin")).first()
+    project = Project(
+        project_name="导出/审计项目",
+        created_by=admin.id if admin is not None else None,
+    )
+    db.add(project)
+    db.commit()
+    company = _make_company(db, project, "甲公司")
+    _add_quote(db, project, company, 900000)
+    db.add(
+        AnalysisTask(
+            project_id=project.id,
+            task_no=1,
+            status=TaskStatus.COMPLETED.value,
+        )
+    )
+    db.commit()
+    before = project_service.collect_todos(db, project)
+    assert any(todo["code"] == "report_not_exported" for todo in before)
+
+    with _client() as client:
+        headers = _login(client)
+        response = client.get(
+            f"/api/v1/projects/{project.id}/compliance/export", headers=headers
+        )
+        assert response.status_code == 200, response.text
+        disposition = response.headers["content-disposition"]
+        encoded_name = disposition.split("filename*=UTF-8''", 1)[1]
+        assert "%2F" in encoded_name
+        assert "/" not in encoded_name
+
+    db.expire_all()
+    project = db.get(Project, project.id)
+    actions = [
+        log.action
+        for log in db.scalars(
+            select(AuditLog).where(AuditLog.entity_id == project.id)
+        )
+    ]
+    assert "compliance.export" in actions
+    assert "report.export" not in actions
+    after = project_service.collect_todos(db, project)
+    assert any(todo["code"] == "report_not_exported" for todo in after)

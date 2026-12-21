@@ -25,6 +25,13 @@ from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 class ComplianceRule(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "compliance_rule"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "rule_code",
+            name="uq_compliance_rule_project_code",
+        ),
+    )
 
     project_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("project.id", ondelete="CASCADE"), nullable=False, index=True

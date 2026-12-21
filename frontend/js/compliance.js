@@ -9,23 +9,23 @@
     fail: { label: "疑似废标", text: "✖ 疑似废标" },
   };
 
-  function statusBadge(status, manual) {
-    const item = STATUS[status];
-    if (!item) return `<span class="comp-badge comp-badge--none">未预审</span>`;
-    return `<span class="comp-badge comp-badge--${esc(status)}">${esc(item.text)}</span>${manual ? `<span class="comp-manual-tag">已裁定</span>` : ""}`;
-  }
-
-  function sourceLink(source) {
-    if (!source || !source.file_name) return "";
-    if (source.file_id) {
-      return `<button type="button" class="link-btn comp-source-open" data-open-file="${esc(source.file_id)}" data-page="${Number(source.page_index) || 1}">${esc(source.file_name)} 第${Number(source.page_index) || 1}页</button>`;
-    }
-    return `<span class="small muted">${esc(source.file_name)}${source.page_index ? ` 第${Number(source.page_index)}页` : ""}</span>`;
-  }
-
   async function renderCompliance(container, project, ctx) {
     const { api, canManage, canReview, openModal, toast, withBusy, icon, esc, num, priceText } = ctx;
     const base = `/projects/${project.id}/compliance`;
+
+    function statusBadge(status, manual) {
+      const item = STATUS[status];
+      if (!item) return `<span class="comp-badge comp-badge--none">未预审</span>`;
+      return `<span class="comp-badge comp-badge--${esc(status)}">${esc(item.text)}</span>${manual ? `<span class="comp-manual-tag">已裁定</span>` : ""}`;
+    }
+
+    function sourceLink(source) {
+      if (!source || !source.file_name) return "";
+      if (source.file_id) {
+        return `<button type="button" class="link-btn comp-source-open" data-open-file="${esc(source.file_id)}" data-page="${Number(source.page_index) || 1}">${esc(source.file_name)} 第${Number(source.page_index) || 1}页</button>`;
+      }
+      return `<span class="small muted">${esc(source.file_name)}${source.page_index ? ` 第${Number(source.page_index)}页` : ""}</span>`;
+    }
     const ui = {
       view: null,
       mode: "matrix",
@@ -266,6 +266,9 @@
             });
             const index = ui.view.rules.findIndex((rule) => rule.id === ruleId);
             if (index >= 0) ui.view.rules[index] = updated;
+            if (!updated.enabled && ui.selected && ui.selected.split(":")[0] === ruleId) {
+              ui.selected = null;
+            }
             render();
           } catch (error) {
             input.checked = !input.checked;
@@ -289,7 +292,7 @@
       const [ruleId, companyId] = ui.selected.split(":");
       const rule = ruleById(ruleId);
       const company = companyById(companyId);
-      if (!rule || !company) {
+      if (!rule || !rule.enabled || !company) {
         host.innerHTML = "";
         return;
       }
@@ -371,6 +374,9 @@
         try {
           await api(`${base}/rules/${ruleId}`, { method: "DELETE" });
           modal.close();
+          if (ui.selected && ui.selected.split(":")[0] === ruleId) {
+            ui.selected = null;
+          }
           ui.view = await api(base);
           toast("已删除审查项", "success");
           render();
@@ -394,6 +400,11 @@
         footer: `<button class="btn" data-close>取消</button><button class="btn primary" id="comp-rule-submit">保存</button>`,
       });
       const submit = modal.root.querySelector("#comp-rule-submit");
+      const form = modal.root.querySelector("#comp-rule-form");
+      form?.addEventListener("submit", (event) => {
+        event.preventDefault();
+        submit.click();
+      });
       submit.addEventListener("click", () => withBusy(submit, async () => {
         const root = modal.root;
         const name = root.querySelector("#comp-rule-name").value.trim();

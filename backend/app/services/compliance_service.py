@@ -16,6 +16,7 @@ from datetime import datetime
 from io import BytesIO
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -142,9 +143,22 @@ _LEGAL_SUFFIXES = (
     "有限责任公司", "股份有限公司", "有限公司", "集团公司", "集团", "公司",
     "合伙企业（有限合伙）", "合伙企业(有限合伙)", "企业", "商行", "事务所", "中心",
 )
-_NUMBER_UNIT_RE = re.compile(
-    r"(?P<num>\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千]+)\s*(?P<unit>个月|年|月|天|日)"
+_GENERIC_COMPANY_WORDS = (
+    "科技", "建设", "工程", "信息", "电子", "贸易", "实业", "发展", "投资",
+    "咨询", "服务", "网络", "智能", "系统", "数据", "建筑", "机电", "软件",
+    "通信", "物流", "环保", "能源", "装饰", "设计", "管理", "医疗", "金融",
+    "技术", "开发", "销售", "制造", "设备", "材料", "照明", "园林", "市政",
 )
+_NUMBER_UNIT_RE = re.compile(
+    r"(?P<num>\d+(?:\.\d+)?|半|[零〇一二两三四五六七八九十百千]+)"
+    r"\s*"
+    r"(?P<unit>个半月|个月|年|月|天|日)"
+    r"(?P<half>半)?"
+)
+_DATE_RANGE_RE = re.compile(
+    r"(?:19|20)\d{2}\s*年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?)?"
+)
+_MONTH_DAY_RE = re.compile(r"\d{1,2}\s*月\s*\d{1,2}\s*[日号]")
 _PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d(?:[ -]?\d{4}){2}(?!\d)")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _CN_DIGITS = {
@@ -202,6 +216,9 @@ def _parse_number_token(token: str) -> float | None:
             return float(token)
         except ValueError:
             return None
+    # 连续中文数字（如「二〇二五」）没有进位单位，不能按个位数字相加/覆盖成 5
+    if len(token) > 1 and all(char in _CN_DIGITS for char in token):
+        return None
     total = 0.0
     current = 0
     seen = False
@@ -218,6 +235,55 @@ def _parse_number_token(token: str) -> float | None:
     if not seen:
         return None
     return float(total + current)
+
+
+def _parse_number_unit(match: re.Match) -> tuple[float, str] | None:
+    """解析「数字 + 时间单位（含半）」表达式，返回 (数值, 规范化前单位)。"""
+    token = match.group("num")
+    unit = match.group("unit")
+    half = bool(match.groupdict().get("half"))
+    if token == "半":
+        if half:
+            return None
+        value = 0.0
+        half = True
+    else:
+        parsed = _parse_number_token(token)
+        if parsed is None:
+            return None
+        value = parsed
+    if unit == "个半月":
+        return value + 0.5, "个月"
+    if half:
+        return value + 0.5, unit
+    return value, unit
+
+
+def _date_spans(text: str) -> list[tuple[int, int]]:
+    spans = [match.span() for match in _DATE_RANGE_RE.finditer(text)]
+    spans.extend(match.span() for match in _MONTH_DAY_RE.finditer(text))
+    return spans
+
+
+def _is_calendar_match(
+    match_start: int,
+    match_end: int,
+    spans: list[tuple[int, int]],
+    num_token: str,
+    raw_unit: str,
+    raw_value: float,
+) -> bool:
+    if any(start < match_end and end > match_start for start, end in spans):
+        return True
+    # 单独的 4 位公历年份（如 2026年）绝不能当成质保年限
+    if (
+        raw_unit == "年"
+        and re.fullmatch(r"\d+(?:\.\d+)?", num_token)
+        and len(num_token.split(".")[0]) >= 4
+        and raw_value >= 1900
+    ):
+        return True
+    return False
 
 
 def _convert_unit(value: float, from_unit: str, to_unit: str) -> float | None:
@@ -347,6 +413,40 @@ def _source_from_ref(ref: dict | None, snippet: str = "") -> dict | None:
     }
 
 
+def _find_warranty_match(
+    window: str,
+    offset: int,
+    spans: list[tuple[int, int]],
+    target_unit: str,
+    *,
+    last: bool = False,
+):
+    chosen = None
+    for match in _NUMBER_UNIT_RE.finditer(window):
+        parsed = _parse_number_unit(match)
+        if parsed is None:
+            continue
+        raw_value, raw_unit = parsed
+        match_start = offset + match.start()
+        match_end = offset + match.end()
+        if _is_calendar_match(
+            match_start,
+            match_end,
+            spans,
+            match.group("num"),
+            raw_unit,
+            raw_value,
+        ):
+            continue
+        converted = _convert_unit(raw_value, raw_unit, target_unit)
+        if converted is None:
+            continue
+        chosen = (match, match_start, match_end, raw_value, raw_unit, converted)
+        if not last:
+            break
+    return chosen
+
+
 def _warranty_candidates(
     pages: list[dict], keywords: list[str], target_unit: str
 ) -> list[dict]:
@@ -354,6 +454,7 @@ def _warranty_candidates(
     candidates: list[dict] = []
     for page in pages:
         text = page["text"]
+        spans = _date_spans(text)
         for keyword in keywords:
             needle = keyword
             start = 0
@@ -364,27 +465,23 @@ def _warranty_candidates(
                 start = pos + max(1, len(needle))
                 after_start = pos + len(needle)
                 window = text[after_start : after_start + 50]
-                match = _NUMBER_UNIT_RE.search(window)
-                if match is None:
-                    before = text[max(0, pos - 20) : pos]
-                    match = _NUMBER_UNIT_RE.search(before)
-                    if match is None:
-                        continue
-                    between = ""
-                    match_start = max(0, pos - 20) + match.start()
-                    match_end = max(0, pos - 20) + match.end()
-                else:
+                resolved = _find_warranty_match(
+                    window, after_start, spans, target_unit
+                )
+                if resolved is not None:
+                    match, match_start, match_end, raw_value, unit, converted = resolved
                     between = window[: match.start()]
-                    match_start = after_start + match.start()
-                    match_end = after_start + match.end()
+                else:
+                    before_start = max(0, pos - 20)
+                    before = text[before_start:pos]
+                    resolved = _find_warranty_match(
+                        before, before_start, spans, target_unit, last=True
+                    )
+                    if resolved is None:
+                        continue
+                    match, match_start, match_end, raw_value, unit, converted = resolved
+                    between = ""
                 if match_start - pos > 40:
-                    continue
-                raw_value = _parse_number_token(match.group("num"))
-                if raw_value is None:
-                    continue
-                unit = match.group("unit")
-                converted = _convert_unit(raw_value, unit, target_unit)
-                if converted is None:
                     continue
                 cue = bool(
                     re.search(
@@ -422,6 +519,13 @@ def _core_company_name(name: str) -> str:
                 stripped = True
                 break
     return core.strip()
+
+
+def _strip_generic_company_words(name: str) -> str:
+    result = name or ""
+    for word in sorted(_GENERIC_COMPANY_WORDS, key=len, reverse=True):
+        result = result.replace(word, "")
+    return result.strip()
 
 
 def _normalize_clause_key(text: str) -> str:
@@ -531,15 +635,22 @@ def ensure_default_rules(db: Session, project: Project) -> list[ComplianceRule]:
         )
         db.add(rule)
         created.append(rule)
-    db.flush()
-    warranty = next(
-        (r for r in created + existing if r.rule_code == "warranty_period"), None
-    )
-    if warranty is not None and any(item["rule_code"] == "warranty_period" for item in missing):
-        _sync_warranty_from_tender(db, project, warranty)
-    db.commit()
-    for rule in created:
-        db.refresh(rule)
+    try:
+        db.flush()
+        warranty = next(
+            (r for r in created + existing if r.rule_code == "warranty_period"), None
+        )
+        if warranty is not None and any(
+            item["rule_code"] == "warranty_period" for item in missing
+        ):
+            _sync_warranty_from_tender(db, project, warranty)
+        db.commit()
+    except IntegrityError:
+        # 并发首次访问时另一个事务已插入内置规则：回滚后重新读取即可
+        db.rollback()
+    else:
+        for rule in created:
+            db.refresh(rule)
     return list(
         db.scalars(
             select(ComplianceRule)
@@ -592,26 +703,67 @@ def _check_boq_sum(
         "total_price": total,
         "sum": None,
         "diff": None,
+        "line_mismatches": [],
+        "incomplete_count": 0,
     }
     if not items:
         return "warn", "未识别清单分项", None, evidence
     line_sum = 0.0
     computed = 0
     source_ref = None
+    line_mismatches: list[dict] = []
     for item in items:
-        line_total = item.get("line_total")
+        unit_price = item.get("unit_price")
         quantity = item.get("quantity")
+        line_total = item.get("line_total")
+        if (
+            unit_price is not None
+            and quantity is not None
+            and line_total is not None
+        ):
+            expected = float(unit_price) * float(quantity)
+            line_diff = abs(expected - float(line_total))
+            line_tolerance = max(1.0, abs(float(line_total)) * 0.001)
+            if line_diff > line_tolerance:
+                line_mismatches.append(
+                    {
+                        "key": item.get("key"),
+                        "name": item.get("name"),
+                        "unit_price": float(unit_price),
+                        "quantity": float(quantity),
+                        "line_total": float(line_total),
+                        "expected_total": round(expected, 2),
+                        "diff": round(line_diff, 2),
+                    }
+                )
         if line_total is not None:
             line_sum += float(line_total)
             computed += 1
-        elif quantity is not None:
-            line_sum += float(item["unit_price"]) * float(quantity)
+        elif unit_price is not None and quantity is not None:
+            line_sum += float(unit_price) * float(quantity)
             computed += 1
         if source_ref is None and (item.get("source_ref") or {}).get("file_id"):
             source_ref = item.get("source_ref")
+    evidence["line_mismatches"] = line_mismatches
     if computed == 0:
         return "warn", "未识别清单分项", None, evidence
     evidence["sum"] = round(line_sum, 2)
+    evidence["computed_count"] = computed
+    evidence["incomplete_count"] = len(items) - computed
+    if computed < len(items):
+        source = _source_from_ref(source_ref, "部分分项缺少数量或合价")
+        return "warn", "部分分项缺少数量/合价", source, evidence
+    if line_mismatches:
+        source = _source_from_ref(
+            source_ref,
+            f"检出 {len(line_mismatches)} 项分项单价×数量与合价不符",
+        )
+        return (
+            "warn",
+            _clip_summary(f"分项行内算术不符 {len(line_mismatches)} 项"),
+            source,
+            evidence,
+        )
     if total is None:
         return "warn", "未识别总报价", _source_from_ref(source_ref), evidence
     diff = abs(line_sum - total)
@@ -745,7 +897,12 @@ def _check_blind_bid(
     name_needles: list[str] = []
     if len(full_name) >= 2:
         name_needles.append(full_name)
-    if core_name and len(core_name) >= 2 and core_name != full_name:
+    if (
+        core_name
+        and len(core_name) >= 2
+        and core_name != full_name
+        and _strip_generic_company_words(core_name)
+    ):
         name_needles.append(core_name)
     hits: list[dict] = []
     seen: set[tuple[str, str]] = set()
@@ -891,74 +1048,97 @@ def _evaluate(
 def run_compliance_check(db: Session, project: Project, user: User | None) -> dict:
     """执行一键预审；保留所有已有专家裁定字段。"""
     ensure_default_rules(db, project)
+    project_id = project.id
+    project_name = project.project_name
     rules = list(
         db.scalars(
             select(ComplianceRule)
-            .where(ComplianceRule.project_id == project.id, ComplianceRule.enabled.is_(True))
+            .where(
+                ComplianceRule.project_id == project_id,
+                ComplianceRule.enabled.is_(True),
+            )
             .order_by(ComplianceRule.sort_order, ComplianceRule.created_at)
         )
     )
     companies = list(
         db.scalars(
             select(Company)
-            .where(Company.project_id == project.id, Company.deleted_at.is_(None))
+            .where(Company.project_id == project_id, Company.deleted_at.is_(None))
             .order_by(Company.sort_order, Company.created_at)
         )
     )
-    existing_results = {
-        (result.rule_id, result.company_id): result
-        for result in db.scalars(
-            select(ComplianceResult).where(ComplianceResult.project_id == project.id)
-        )
-    }
-    pages_by_company: dict[str, list[dict]] = {}
     now = utcnow()
-    evaluated = 0
+    computed: list[dict] = []
+    pages_by_company: dict[str, list[dict]] = {}
     for rule in rules:
         for company in companies:
             if company.id not in pages_by_company:
                 pages_by_company[company.id] = _pages_for(
-                    db, project.id, company_id=company.id, file_kind="bid"
+                    db, project_id, company_id=company.id, file_kind="bid"
                 )
             status, summary, bid_source, evidence = _evaluate(
                 db, project, company, rule, pages_by_company[company.id]
             )
-            key = (rule.id, company.id)
-            result = existing_results.get(key)
-            if result is None:
-                result = ComplianceResult(
-                    project_id=project.id,
-                    rule_id=rule.id,
-                    company_id=company.id,
-                )
-                db.add(result)
-                existing_results[key] = result
-            # 只刷新机器结论，绝不触碰 manual_status / manual_note / reviewed_by / reviewed_at
-            result.auto_status = status
-            result.summary = _clip_summary(summary)
-            result.bid_source = bid_source
-            result.evidence_json = evidence
-            result.evaluated_at = now
-            evaluated += 1
-    audit.log_audit(
-        db,
-        "compliance.run",
-        "project",
-        project.id,
-        user,
-        {
-            "rules": len(rules),
-            "companies": len(companies),
-            "evaluated": evaluated,
-        },
-        entity_name=project.project_name,
-    )
-    db.commit()
-    return {
-        "evaluated": evaluated,
+            computed.append(
+                {
+                    "rule_id": rule.id,
+                    "company_id": company.id,
+                    "status": status,
+                    "summary": _clip_summary(summary),
+                    "bid_source": bid_source,
+                    "evidence_json": evidence,
+                }
+            )
+    evaluated = len(computed)
+    payload = {
         "rules": len(rules),
         "companies": len(companies),
+        "evaluated": evaluated,
     }
+    for attempt in range(2):
+        try:
+            existing_results = {
+                (result.rule_id, result.company_id): result
+                for result in db.scalars(
+                    select(ComplianceResult).where(
+                        ComplianceResult.project_id == project_id
+                    )
+                )
+            }
+            for item in computed:
+                key = (item["rule_id"], item["company_id"])
+                result = existing_results.get(key)
+                if result is None:
+                    result = ComplianceResult(
+                        project_id=project_id,
+                        rule_id=item["rule_id"],
+                        company_id=item["company_id"],
+                    )
+                    db.add(result)
+                    existing_results[key] = result
+                # 只刷新机器结论，绝不触碰 manual_* / reviewed_* 字段
+                result.auto_status = item["status"]
+                result.summary = item["summary"]
+                result.bid_source = item["bid_source"]
+                result.evidence_json = item["evidence_json"]
+                result.evaluated_at = now
+            audit.log_audit(
+                db,
+                "compliance.run",
+                "project",
+                project_id,
+                user,
+                payload,
+                entity_name=project_name,
+            )
+            db.commit()
+            break
+        except IntegrityError:
+            db.rollback()
+            if attempt == 0:
+                continue
+            raise
+    return payload
 
 
 # --------------------------------------------------------------------------- 招标条款抽取
@@ -1108,7 +1288,12 @@ def _apply_rule_payload(rule: ComplianceRule, payload: dict) -> None:
             raise ComplianceError("审查规则类型不正确")
         rule.check_kind = check_kind
     if "rule_code" in payload:
-        rule.rule_code = payload["rule_code"]
+        new_code = payload["rule_code"]
+        if rule.source == "builtin":
+            if new_code is not None and new_code != rule.rule_code:
+                raise ComplianceError("内置规则的规则编码不可修改")
+        else:
+            rule.rule_code = new_code
     for flag in ("is_critical", "enabled"):
         if flag in payload and payload[flag] is not None:
             setattr(rule, flag, bool(payload[flag]))
@@ -1474,7 +1659,6 @@ def export_compliance_excel(db: Session, project: Project) -> tuple[bytes, str]:
         for index, width in enumerate(widths, start=1):
             ws.column_dimensions[get_column_letter(index)].width = width
         ws.freeze_panes = "A2"
-        ws.auto_filter.ref = ws.dimensions
 
     def style_body(ws):
         for row in ws.iter_rows(min_row=2):
@@ -1588,6 +1772,7 @@ def export_compliance_excel(db: Session, project: Project) -> tuple[bytes, str]:
     )
     for row in detail_rows:
         detail_ws.append([cell_value(value) for value in row])
+    detail_ws.auto_filter.ref = detail_ws.dimensions
     style_body(detail_ws)
 
     buffer = BytesIO()

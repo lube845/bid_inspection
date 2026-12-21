@@ -64,6 +64,7 @@ ACTION_LABELS = {
     "compliance.run": "执行合规审查",
     "compliance.review": "合规审查裁定",
     "compliance.rule_update": "调整合规清单",
+    "compliance.export": "导出合规审查表",
     "user.create": "新增用户",
     "user.update": "修改用户",
     "user.reset_password": "重置密码",

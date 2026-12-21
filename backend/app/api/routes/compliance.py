@@ -134,7 +134,7 @@ def export_compliance(
     content, filename = compliance_service.export_compliance_excel(db, project)
     audit.log_audit(
         db,
-        "report.export",
+        "compliance.export",
         "project",
         project.id,
         user,
@@ -145,7 +145,7 @@ def export_compliance(
     headers = {
         "Content-Disposition": (
             f"attachment; filename=compliance-review.xlsx; "
-            f"filename*=UTF-8''{quote(filename)}"
+            f"filename*=UTF-8''{quote(filename, safe='')}"
         )
     }
     return StreamingResponse(
