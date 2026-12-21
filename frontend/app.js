@@ -415,7 +415,8 @@ function setDrawer(open) {
   if (open && !wasOpen) {
     drawerPreviousFocus = document.activeElement;
     requestAnimationFrame(() => {
-      const first = $("#sidebar .side-nav a");
+      /* 项目态隐藏全局导航，聚焦当前可见导航里的第一个链接 */
+      const first = $$("#sidebar nav a[href]").find((el) => el.getClientRects().length > 0);
       if (first) first.focus({ preventScroll: true });
     });
   } else if (!open && wasOpen) {
@@ -475,6 +476,8 @@ function logout() {
   clearTimeout(pollTimer);
   pollTimer = null;
   apiGetCache.clear();
+  invalidateProjectSwitcherCache();
+  exitProjectSidebar();
   state.authenticated = false;
   state.user = null;
   selectedCompanyByProject = {};
@@ -488,12 +491,116 @@ function navigate(hash) {
   else location.hash = hash;
 }
 function setNav(name) {
-  $$(".side-nav a[data-nav]").forEach((link) => {
+  $$("#global-side-nav a[data-nav]").forEach((link) => {
     const active = link.dataset.nav === name;
     link.classList.toggle("active", active);
     if (active) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   });
+}
+
+/* 项目上下文侧边栏：进入项目页时替换全局导航，提供返回、项目切换与分组页签 */
+const PROJECT_NAV_GROUPS = [
+  {
+    title: "资料准备",
+    items: [
+      ["overview", "项目概览", "workbench"],
+      ["files", "文件管理", "file"],
+      ["parse", "解析中心", "scan"],
+    ],
+  },
+  {
+    title: "比对分析",
+    items: [
+      ["task", "分析任务", "clock"],
+      ["results", "比对总览", "layers"],
+      ["analysis", "比对分析", "arrow-left-right"],
+      ["price-matrix", "价格比对", "coins"],
+    ],
+  },
+  {
+    title: "输出与管理",
+    items: [
+      ["report", "分析报告", "download"],
+      ["permissions", "权限管理", "shield"],
+    ],
+  },
+];
+
+let projectSwitcherCache = null;
+function invalidateProjectSwitcherCache() {
+  projectSwitcherCache = null;
+}
+
+function exitProjectSidebar() {
+  $("#global-side-nav")?.classList.remove("hidden");
+  $("#project-side-nav")?.classList.add("hidden");
+}
+
+async function loadProjectSwitcherProjects() {
+  if (projectSwitcherCache) return projectSwitcherCache;
+  try {
+    const data = await api("/projects?page_size=200");
+    const items = Array.isArray(data?.items) ? data.items : [];
+    projectSwitcherCache = items;
+    return items;
+  } catch (_) {
+    /* 列表拉取失败时仍保证当前项目可选，不阻塞项目页主体 */
+    return [];
+  }
+}
+
+async function enterProjectSidebar(project, tab, canManage) {
+  const globalNav = $("#global-side-nav");
+  const projectNav = $("#project-side-nav");
+  if (!projectNav) return;
+  if (globalNav) globalNav.classList.add("hidden");
+  projectNav.classList.remove("hidden");
+
+  const listed = await loadProjectSwitcherProjects();
+  const currentId = String(project.id);
+  const options = listed.map((item) => ({
+    id: item.id,
+    name: item.project_name || "未命名项目",
+    canManage: item.my_role === "manager",
+  }));
+  const currentIndex = options.findIndex((item) => String(item.id) === currentId);
+  if (currentIndex >= 0) {
+    options[currentIndex] = {
+      ...options[currentIndex],
+      name: project.project_name,
+      canManage: Boolean(canManage),
+    };
+  } else {
+    options.unshift({ id: project.id, name: project.project_name, canManage: Boolean(canManage) });
+  }
+
+  const optionHtml = options.map((item) => {
+    const selected = String(item.id) === currentId;
+    return `<option value="${esc(item.id)}" data-can-manage="${item.canManage ? "true" : "false"}"${selected ? " selected" : ""}>${esc(item.name)}</option>`;
+  }).join("");
+
+  const groupsHtml = PROJECT_NAV_GROUPS.map((group) => {
+    const links = group.items
+      .filter(([key]) => key !== "permissions" || canManage)
+      .map(([key, label, iconName]) => {
+        const active = key === tab;
+        return `<a class="project-nav-link${active ? " active" : ""}" href="#/projects/${esc(project.id)}?tab=${esc(key)}"${active ? ' aria-current="page"' : ""}>${icon(iconName, "nav-icon")}<span>${esc(label)}</span></a>`;
+      })
+      .join("");
+    if (!links) return "";
+    return `<div class="project-nav-group"><div class="project-nav-group-title">${esc(group.title)}</div>${links}</div>`;
+  }).join("");
+
+  projectNav.innerHTML = `
+    <a class="project-back-link" href="#/projects"><span class="project-back-arrow" aria-hidden="true">←</span><span>返回全部项目</span></a>
+    <div class="project-switcher-wrap">
+      <label class="project-switcher-label" for="project-switcher">当前项目</label>
+      <select id="project-switcher" class="project-switcher" aria-label="切换项目" data-current-tab="${esc(tab)}">
+        ${optionHtml}
+      </select>
+    </div>
+    ${groupsHtml}`;
 }
 
 async function route() {
@@ -521,6 +628,8 @@ async function route() {
   showApp();
   const main = $("#main");
   if (!main) return;
+  const isProjectRoute = /^\/projects\/[^/]+$/.test(path);
+  if (!isProjectRoute) exitProjectSidebar();
   try {
     let match;
     if (path === "/workbench" || path === "") {
@@ -575,6 +684,11 @@ async function route() {
     }
   } catch (error) {
     console.error(error);
+    if (isProjectRoute) {
+      /* 项目加载失败时侧边栏回到全局态，避免残留上一个项目的上下文导航 */
+      exitProjectSidebar();
+      setNav("projects");
+    }
     main.innerHTML = errorPageHtml(error.message || "页面加载失败");
   }
   /* 路由切换后把焦点移到主内容，便于屏幕阅读器感知页面已更新 */
@@ -788,6 +902,7 @@ function openDeleteProject(btn) {
       try {
         const result = await api(`/projects/${projectId}?purge=true`, { method: "DELETE" });
         modal.close();
+        invalidateProjectSwitcherCache();
         toast(result.message || "项目已彻底删除", "success");
         renderProjects();
       } catch (error) { fail(error.message); }
@@ -829,6 +944,7 @@ async function openCreateProject() {
     try {
       const project = await api("/projects", { method: "POST", body: data });
       modal.close();
+      invalidateProjectSwitcherCache();
       navigate(`#/projects/${project.id}`);
     } catch (error) { toast(error.message, "error"); }
   }, "创建中…"));
@@ -1002,17 +1118,6 @@ async function renderProject(projectId, tab, options = {}) {
   const perms = await api(`/projects/${projectId}/permissions`).catch(() => null);
   state.projectRole = perms?.my_role || null;
   const canManage = Boolean(perms?.can_manage);
-  const tabs = [
-    ["overview", "项目概览"], ["files", "文件管理"], ["parse", "解析中心"],
-    ["task", "分析任务"], ["results", "比对总览"], ["analysis", "比对分析"],
-    ["price-matrix", "价格比对"],
-    ["report", "分析报告"], ["permissions", "权限管理"],
-  ].filter(([key]) => {
-    /* 管理类页签（文件/解析/任务/报价）对查看者仍然可见，只是写操作会 403；
-       这里只隐藏纯管理入口，避免查看者一进页面就点到一堆报错 */
-    if (key === "permissions") return canManage;
-    return true;
-  });
   $("#main").innerHTML = `
     <div class="page-head">
       <div>
@@ -1028,9 +1133,6 @@ async function renderProject(projectId, tab, options = {}) {
           : `<span class="pill ${esc(perms?.my_role || "none")}">${esc({viewer: "查看权限", reviewer: "审批权限", manager: "管理权限"}[perms?.my_role] || "只读")}</span>`}
       </div>
     </div>
-    <div class="tabs" role="tablist" aria-label="项目页面">
-      ${tabs.map(([key, label]) => `<a role="tab" href="#/projects/${projectId}?tab=${key}" class="${key === tab ? "active" : ""}" ${key === tab ? 'aria-current="page" aria-selected="true"' : 'aria-selected="false"'}>${label}</a>`).join("")}
-    </div>
     <div id="tab-content">${skeletonPage(3)}</div>`;
 
   $("#edit-project")?.addEventListener("click", () => openEditProject(project));
@@ -1039,6 +1141,7 @@ async function renderProject(projectId, tab, options = {}) {
     const data = perms || await api(`/projects/${projectId}/permissions`);
     openShareProjectModal(project, data);
   });
+  await enterProjectSidebar(project, tab, canManage);
   const content = $("#tab-content");
   if (tab === "overview") await renderOverview(content, project);
   else if (tab === "files") await renderFiles(content, project);
@@ -1082,6 +1185,7 @@ async function openEditProject(project) {
     }
     try {
       await api(`/projects/${project.id}`, { method: "PATCH", body: data });
+      invalidateProjectSwitcherCache();
       modal.close(); toast("项目已更新", "success"); renderProject(project.id, "overview");
     } catch (error) { toast(error.message, "error"); }
   }, "保存中…"));
@@ -5644,7 +5748,23 @@ $("#menu-btn")?.addEventListener("click", () => {
 });
 $("#drawer-scrim")?.addEventListener("click", () => setDrawer(false));
 $("#drawer-close")?.addEventListener("click", () => setDrawer(false));
-$$(".side-nav a[data-nav]").forEach((link) => link.addEventListener("click", () => setDrawer(false)));
+$$("#global-side-nav a[data-nav]").forEach((link) => link.addEventListener("click", () => setDrawer(false)));
+/* 项目上下文导航是动态渲染的，用事件委托处理点击关闭抽屉与项目切换 */
+const projectSideNav = $("#project-side-nav");
+projectSideNav?.addEventListener("click", (event) => {
+  if (event.target.closest("a")) setDrawer(false);
+});
+projectSideNav?.addEventListener("change", (event) => {
+  const select = event.target.closest("#project-switcher");
+  if (!select) return;
+  const option = select.selectedOptions[0];
+  if (!option) return;
+  let nextTab = select.dataset.currentTab || "overview";
+  /* 新项目无管理权限时，权限管理页不可见，自动回落到项目概览 */
+  if (nextTab === "permissions" && option.dataset.canManage !== "true") nextTab = "overview";
+  setDrawer(false);
+  navigate(`#/projects/${encodeURIComponent(option.value)}?tab=${encodeURIComponent(nextTab)}`);
+});
 document.addEventListener("keydown", (event) => {
   const sidebar = $("#sidebar");
   if (!sidebar || !sidebar.classList.contains("open")) return;

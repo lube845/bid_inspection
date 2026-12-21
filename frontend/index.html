@@ -113,7 +113,7 @@
       <button id="drawer-close" class="icon-btn drawer-close" type="button" aria-label="关闭导航菜单">
         <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
       </button>
-      <nav class="side-nav">
+      <nav id="global-side-nav" class="side-nav">
         <a href="#/workbench" data-nav="workbench"><svg class="icon nav-icon" aria-hidden="true"><use href="#i-workbench"></use></svg><span>工作台</span></a>
         <a href="#/projects" data-nav="projects"><svg class="icon nav-icon" aria-hidden="true"><use href="#i-projects"></use></svg><span>项目管理</span></a>
         <a href="#/settings" data-nav="settings" data-admin-only><svg class="icon nav-icon" aria-hidden="true"><use href="#i-system"></use></svg><span>系统配置</span></a>
@@ -121,6 +121,7 @@
         <a href="#/audit" data-nav="audit" data-admin-only><svg class="icon nav-icon" aria-hidden="true"><use href="#i-activity"></use></svg><span>审计日志</span></a>
         <a href="#/users" data-nav="users" data-admin-only><svg class="icon nav-icon" aria-hidden="true"><use href="#i-users"></use></svg><span>用户管理</span></a>
       </nav>
+      <div id="project-side-nav" class="project-side-nav hidden" aria-label="当前项目导航"></div>
       <div class="side-foot">
         <div class="account-row">
           <div id="user-box" class="user-box"></div>
