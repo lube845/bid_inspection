@@ -463,7 +463,8 @@ def test_extract_rules_from_tender_dedup_and_warranty(db):
             ComplianceRule.source == "tender",
         )
     ).all()
-    assert len(subsidiary_rules) == 15
+    # 不再限制最多 15 条：20 条带 ★ 的实质性条款全部保留
+    assert len(subsidiary_rules) == 20
 
 
 # ---------------------------------------------------------------- 专家裁定保留

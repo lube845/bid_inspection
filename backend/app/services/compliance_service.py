@@ -42,6 +42,39 @@ from app.services.semantic import HttpEmbeddingProvider
 
 logger = logging.getLogger(__name__)
 
+# 默认 Prompt 与系统配置共用同一份常量，避免两处写死不一致。
+DEFAULT_LLM_EXTRACT_PROMPT = rule_service.DEFAULT_LLM_EXTRACT_PROMPT
+DEFAULT_LLM_REVIEW_PROMPT = rule_service.DEFAULT_LLM_REVIEW_PROMPT
+
+# 防止异常输出失控的安全上限（不再限制“最多 15 条”）。
+_MAX_EXTRACTED_RULES = 200
+
+# 即使用户自定义 Prompt 遗漏格式说明，也在 system 消息末尾补上 JSON 约束，
+# 保证结构化解析稳定。
+_LLM_EXTRACT_JSON_CONSTRAINT = (
+    "【输出格式约束】只输出一个合法 JSON 对象，不要输出 Markdown 代码块或额外说明，"
+    '格式严格为：{"rules":[{"name":"审查项名称",'
+    '"category":"qualification|commercial|technical|price_format",'
+    '"is_critical":true,"tender_requirement":"招标原文要求","page_index":1,'
+    '"keywords":["关键词"],"min_value":null,"unit":""}]}。'
+    "category 必须是 qualification/commercial/technical/price_format 之一；"
+    "没有明确数值要求时 min_value 为 null、unit 为空字符串。"
+)
+_LLM_REVIEW_JSON_CONSTRAINT = (
+    "【输出格式约束】只输出一个合法 JSON 对象，不要输出 Markdown 代码块或额外说明，"
+    '格式严格为：{"status":"pass|warn|fail","summary":"不超过28字的简短结论",'
+    '"reason":"简短判定依据","page_index":1,"quote":"原文关键句"}。'
+    "status 必须是 pass/warn/fail 之一；quote 必须来自提供的原文片段。"
+)
+
+
+def _resolve_llm_prompt(value, default_prompt: str) -> str:
+    """自定义 Prompt 优先；空白字符串自动回退系统默认。"""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return default_prompt
+
+
 CATEGORY_LABELS = {
     "price_format": "报价与形式红线",
     "qualification": "资格性审查",
@@ -1218,6 +1251,7 @@ def _evaluate_llm_rag(
     pages: list[dict],
     llm_provider,
     embedding_provider: HttpEmbeddingProvider | None,
+    prompt: str | None = None,
 ) -> tuple[str, str, dict | None, dict | None] | None:
     candidates, keywords, recall_mode = _recall_candidates(
         rule, pages, embedding_provider
@@ -1239,10 +1273,11 @@ def _evaluate_llm_rag(
             f"[片段{index}] {page.get('file_name') or ''} 第{page.get('page_index')}页："
             f"{_compact(candidate['text'], 1200)}"
         )
+    review_prompt = _resolve_llm_prompt(prompt, DEFAULT_LLM_REVIEW_PROMPT)
     messages = [
         {
             "role": "system",
-            "content": "你是招投标合规审查专家，只能依据提供的原文片段判断，不得编造原文。",
+            "content": f"{review_prompt}\n\n{_LLM_REVIEW_JSON_CONSTRAINT}",
         },
         {"role": "user", "content": "\n".join(prompt_lines)},
     ]
@@ -1304,6 +1339,7 @@ def _evaluate(
     *,
     llm_provider=None,
     embedding_provider: HttpEmbeddingProvider | None = None,
+    review_prompt: str | None = None,
 ) -> tuple[str, str, dict | None, dict | None]:
     kind = rule.check_kind
     if kind == "control_price":
@@ -1320,7 +1356,11 @@ def _evaluate(
         if llm_provider is not None and pages:
             try:
                 judged = _evaluate_llm_rag(
-                    rule, pages, llm_provider, embedding_provider
+                    rule,
+                    pages,
+                    llm_provider,
+                    embedding_provider,
+                    prompt=review_prompt,
                 )
                 if judged is not None:
                     return judged
@@ -1357,7 +1397,9 @@ def run_compliance_check(db: Session, project: Project, user: User | None) -> di
         )
     )
     now = utcnow()
-    llm_provider = build_llm_provider(rule_service.active_llm_config(db))
+    llm_config = rule_service.active_llm_config(db)
+    llm_provider = build_llm_provider(llm_config)
+    review_prompt = llm_config.get("llm_review_prompt")
     embedding_provider = _build_embedding_provider(db)
     computed: list[dict] = []
     pages_by_company: dict[str, list[dict]] = {}
@@ -1375,6 +1417,7 @@ def run_compliance_check(db: Session, project: Project, user: User | None) -> di
                 pages_by_company[company.id],
                 llm_provider=llm_provider,
                 embedding_provider=embedding_provider,
+                review_prompt=review_prompt,
             )
             computed.append(
                 {
@@ -1639,26 +1682,21 @@ def _clean_llm_rule_item(raw, pages: list[dict]) -> dict | None:
     }
 
 
-def _extract_llm_rules(provider, pages: list[dict]) -> list:
+def _extract_llm_rules(
+    provider, pages: list[dict], prompt: str | None = None
+) -> list:
     context = _tender_llm_context(pages)
     if not context.strip():
         raise LLMError("招标文件没有可用文本")
+    extract_prompt = _resolve_llm_prompt(prompt, DEFAULT_LLM_EXTRACT_PROMPT)
     messages = [
         {
             "role": "system",
-            "content": (
-                "你是招投标合规审查专家。请从招标文件文本中抽取最多 15 条可核验的"
-                "审查项，只输出 JSON 对象，格式："
-                '{"rules":[{"name":"审查项名称","category":"qualification|commercial|'
-                'technical|price_format","is_critical":true,"tender_requirement":"招标原文要求",'
-                '"page_index":1,"keywords":["关键词"],"min_value":null,"unit":""}]}。'
-                "category 必须是 qualification/commercial/technical/price_format 之一；"
-                "没有明确数值要求时 min_value 为 null、unit 为空字符串。"
-            ),
+            "content": f"{extract_prompt}\n\n{_LLM_EXTRACT_JSON_CONSTRAINT}",
         },
         {"role": "user", "content": f"招标文件节选：\n{context}"},
     ]
-    payload = provider.chat_json(messages, max_tokens=3000)
+    payload = provider.chat_json(messages, max_tokens=4096)
     return _parse_llm_extract_payload(payload)
 
 
@@ -1735,11 +1773,15 @@ def extract_rules_from_tender(
         warranty_updated = _sync_warranty_from_tender(db, project, warranty_rule)
 
     pages = _pages_for(db, project.id, file_kind="tender")
-    llm_provider = build_llm_provider(rule_service.active_llm_config(db))
+    llm_config = rule_service.active_llm_config(db)
+    llm_provider = build_llm_provider(llm_config)
+    extract_prompt = llm_config.get("llm_extract_prompt")
     llm_items: list | None = None
     if llm_provider is not None and pages:
         try:
-            llm_items = _extract_llm_rules(llm_provider, pages)
+            llm_items = _extract_llm_rules(
+                llm_provider, pages, prompt=extract_prompt
+            )
         except Exception as exc:  # noqa: BLE001 - 静默降级，绝不报 500
             logger.warning("LLM 招标条款抽取失败，降级为正则抽取：%s", exc)
             llm_items = None
@@ -1758,7 +1800,7 @@ def extract_rules_from_tender(
             if rule.tender_requirement
         }
         for raw in llm_items:
-            if len(existing_tender) + added >= 15:
+            if len(existing_tender) + added >= _MAX_EXTRACTED_RULES:
                 break
             item = _clean_llm_rule_item(raw, pages)
             if item is None:
@@ -1805,7 +1847,7 @@ def extract_rules_from_tender(
             if rule.tender_requirement
         }
         for item in _tender_clauses(pages):
-            if len(existing_tender) + added >= 15:
+            if len(existing_tender) + added >= _MAX_EXTRACTED_RULES:
                 break
             clause = item["text"]
             key = _normalize_clause_key(clause)

@@ -1300,6 +1300,34 @@ summary:focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; 
 .rule-group .kv dt { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
 .rule-group .kv dt .hint { display: block; font-size: 11px; color: var(--muted); font-weight: 400; margin-top: 1px; }
 .rule-group .kv dd { font-size: 13px; }
+.rule-group-wide { grid-column: 1 / -1; }
+.rule-prompt {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-2);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+}
+.rule-prompt-edit {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.rule-prompt-edit textarea {
+  min-height: 132px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+}
 
 /* 开关 */
 .switch, .switch-row {

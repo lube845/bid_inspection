@@ -132,6 +132,47 @@ SEMANTIC_PARAMS = {
     "semantic_timeout_seconds": 30,
 }
 
+
+# 合规审查两套默认 Prompt 的单一来源：compliance_service 直接引用这里，
+# 避免“默认提示词”与“系统配置默认值”两处写死导致不一致。
+DEFAULT_LLM_EXTRACT_PROMPT = (
+    "你是银行招投标评审专家，精通招标文件实质性条款识别与废标风险审查。"
+    "请从招标文件中完整提取所有可核验的实质性审查项，不遗漏关键条款，不限制审查项数量。\n\n"
+    "提取优先级：\n"
+    "1. 带 ★、▲、“实质性要求”“无效投标”“否决”“废标”标记的硬条款；\n"
+    "2. 关键资格条件（营业执照、资质等级、业绩、人员、社保、纳税、保证金等）；\n"
+    "3. 商务条款（质保期/保修期、工期/交货期、付款方式与比例、投标有效期等）；\n"
+    "4. 核心技术指标、参数下限或强制配置要求；\n"
+    "5. 报价红线（最高限价、报价唯一性、税率、币种、大小写金额等）。\n"
+    "忽略装订、封面排版、页码格式、目录样式等非实质性细枝末节。\n\n"
+    "每条审查项须给出可核验的招标原文要求与页码，关键词用于在投标文件中检索。"
+    "只输出 JSON 对象，不要输出 Markdown 代码块或解释文字，格式严格为：\n"
+    '{"rules":[{"name":"审查项名称","category":"qualification|commercial|technical|price_format",'
+    '"is_critical":true,"tender_requirement":"招标原文要求","page_index":1,'
+    '"keywords":["关键词"],"min_value":null,"unit":""}]}\n'
+    "其中 category 必须是 qualification/commercial/technical/price_format 之一；"
+    "is_critical 为布尔值；没有明确数值要求时 min_value 为 null、unit 为空字符串；"
+    '若没有可提取的实质性审查项，输出 {"rules":[]}。'
+)
+
+DEFAULT_LLM_REVIEW_PROMPT = (
+    "你是银行招投标评审专家，负责逐条核验投标文件对招标要求的响应是否符合。"
+    "只能依据用户提供的投标原文片段作出判断，严禁编造原文、页码、附件或未出现的信息；"
+    "引用原文必须来自片段。\n\n"
+    "三档判别红线：\n"
+    "- pass（符合）：投标原文明确作出正面响应，且满足招标要求；\n"
+    "- fail（疑似废标/偏离）：仅当投标原文明确给出低于、相反或违背招标要求的承诺或参数时，才判 fail；\n"
+    "- warn（待核实）：片段中未提及、信息不全、表述模糊，或需核对扫描件/附件时，一律判 warn；"
+    "不得仅因片段未提及就直接判 fail。\n\n"
+    "只输出 JSON 对象，不要输出 Markdown 代码块或解释文字，格式严格为：\n"
+    '{"status":"pass|warn|fail","summary":"不超过28字的简短结论","reason":"简短判定依据",'
+    '"page_index":1,"quote":"原文关键句"}\n'
+    "status 必须是 pass/warn/fail 之一；page_index 为提供片段所在页码；"
+    'quote 为片段原文关键句，无原文依据时为空字符串。'
+)
+
+LLM_PROMPT_MAX_CHARS = 4000
+
 # 大模型（LLM）配置，与语义查重 / OCR 一样走规则版本管理：开关、接口、
 # 模型与凭据均可在线配置、留痕并脱敏展示。
 LLM_PARAMS = {
@@ -142,6 +183,8 @@ LLM_PARAMS = {
     "llm_api_key": "",
     "llm_timeout_seconds": 60,
     "llm_temperature": 0.1,
+    "llm_extract_prompt": DEFAULT_LLM_EXTRACT_PROMPT,
+    "llm_review_prompt": DEFAULT_LLM_REVIEW_PROMPT,
 }
 
 DIMENSION_PARAMS: dict[str, dict] = {
@@ -266,6 +309,8 @@ def default_params(dimension: str) -> dict:
             "llm_api_key": settings.llm_api_key,
             "llm_timeout_seconds": settings.llm_timeout_seconds,
             "llm_temperature": settings.llm_temperature,
+            "llm_extract_prompt": DEFAULT_LLM_EXTRACT_PROMPT,
+            "llm_review_prompt": DEFAULT_LLM_REVIEW_PROMPT,
         }
     return dict(PERSONNEL_PARAMS)
 
@@ -661,6 +706,24 @@ def _validate_llm_params(params: dict) -> None:
         raise RuleError("大模型生成温度必须在 0～1 之间")
     params["llm_timeout_seconds"] = timeout
     params["llm_temperature"] = temperature
+    for key, default_prompt in (
+        ("llm_extract_prompt", DEFAULT_LLM_EXTRACT_PROMPT),
+        ("llm_review_prompt", DEFAULT_LLM_REVIEW_PROMPT),
+    ):
+        raw_prompt = params.get(key)
+        if raw_prompt is None:
+            prompt_text = default_prompt
+        elif not isinstance(raw_prompt, str):
+            raise RuleError("大模型提示词必须是文本")
+        else:
+            prompt_text = raw_prompt.strip()
+        if not prompt_text:
+            prompt_text = default_prompt
+        if len(prompt_text) > LLM_PROMPT_MAX_CHARS:
+            raise RuleError(
+                f"大模型提示词长度不能超过 {LLM_PROMPT_MAX_CHARS} 个字符"
+            )
+        params[key] = prompt_text
     if params.get("llm_enabled") and provider != "none":
         endpoint = str(params.get("llm_endpoint") or "").strip()
         if not endpoint:

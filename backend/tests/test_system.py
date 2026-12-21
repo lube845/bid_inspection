@@ -4,6 +4,7 @@
 操作日志可查询、用户管理，以及非管理员的授权控制。
 """
 
+import pytest
 from sqlalchemy import select
 
 from app.core.config import settings
@@ -786,3 +787,49 @@ def test_last_admin_cannot_be_demoted(db):
         assert "管理员" in str(exc)
     else:
         raise AssertionError("降级最后一个管理员应当被拒绝")
+
+
+def test_llm_prompt_params_defaults_validation_and_traceability(db):
+    rule_service.ensure_initial_version(db)
+    db.commit()
+    factory = rule_service.default_params("llm")
+    assert factory["llm_extract_prompt"] == rule_service.DEFAULT_LLM_EXTRACT_PROMPT
+    assert factory["llm_review_prompt"] == rule_service.DEFAULT_LLM_REVIEW_PROMPT
+
+    record = rule_service.create_version(
+        db,
+        "llm",
+        {
+            "llm_extract_prompt": "  自定义提取 Prompt  ",
+            "llm_review_prompt": "自定义核验 Prompt",
+        },
+        "调整合规审查提示词",
+        activate=True,
+    )
+    db.commit()
+    assert record.params["llm_extract_prompt"] == "自定义提取 Prompt"
+    assert record.params["llm_review_prompt"] == "自定义核验 Prompt"
+    active = rule_service.active_llm_config(db)
+    assert active["llm_extract_prompt"] == "自定义提取 Prompt"
+    assert active["llm_review_prompt"] == "自定义核验 Prompt"
+
+    # 留空保存自动回退系统默认
+    blank = rule_service.create_version(
+        db,
+        "llm",
+        {"llm_extract_prompt": "   ", "llm_review_prompt": ""},
+        "恢复默认提示词",
+        activate=True,
+    )
+    db.commit()
+    assert blank.params["llm_extract_prompt"] == rule_service.DEFAULT_LLM_EXTRACT_PROMPT
+    assert blank.params["llm_review_prompt"] == rule_service.DEFAULT_LLM_REVIEW_PROMPT
+
+    # 超过 4000 字符应拒绝保存
+    with pytest.raises(rule_service.RuleError):
+        rule_service.create_version(
+            db,
+            "llm",
+            {"llm_extract_prompt": "长" * 4001},
+            "超长提示词",
+        )

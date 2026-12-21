@@ -617,3 +617,217 @@ def test_compliance_rag_llm_preserves_expert_manual_review(db, monkeypatch):
     assert refreshed.auto_status == "pass"
     assert refreshed.manual_status == "pass"
     assert refreshed.manual_note == "专家人工确认营业执照已提供"
+
+def test_extract_rules_from_tender_keeps_all_twenty_llm_rules(db, monkeypatch):
+    """超过 15 条时不被截断，且默认 Prompt 已放开条数限制、long 清单放宽 max_tokens。"""
+    project = _make_project(db, "LLM 多条抽取项目")
+    _add_page(
+        db,
+        project,
+        None,
+        "\n".join(
+            f"★ 实质性要求第 {i} 条：投标人须提供对应证明材料。" for i in range(1, 21)
+        ),
+        kind="tender",
+        file_name="招标文件-多条.pdf",
+    )
+    payload = {
+        "rules": [
+            {
+                "name": f"实质性要求第 {i} 条",
+                "category": "qualification",
+                "is_critical": True,
+                "tender_requirement": f"实质性要求第 {i} 条：投标人须提供对应证明材料。",
+                "page_index": 1,
+                "keywords": [f"第 {i} 条"],
+            }
+            for i in range(1, 21)
+        ]
+    }
+    calls = _mock_llm_reply(monkeypatch, json.dumps(payload, ensure_ascii=False))
+    _enable_llm(db)
+
+    result = compliance_service.extract_rules_from_tender(db, project, None)
+    assert result["extract_mode"] == "llm"
+    assert result["added"] == 20
+    rules = db.scalars(
+        select(ComplianceRule).where(
+            ComplianceRule.project_id == project.id,
+            ComplianceRule.source == "tender",
+        )
+    ).all()
+    assert len(rules) == 20
+
+    assert len(calls) == 1
+    assert calls[0]["body"]["max_tokens"] == 4096
+    system_prompt = calls[0]["body"]["messages"][0]["content"]
+    assert "不限制审查项数量" in system_prompt
+    assert "最多 15 条" not in system_prompt
+    assert "★" in system_prompt and "废标" in system_prompt
+    assert "【输出格式约束】" in system_prompt
+
+
+def _set_llm_prompts(db, extract_prompt: str, review_prompt: str) -> None:
+    rule_service.ensure_initial_version(db)
+    db.commit()
+    rule_service.create_version(
+        db,
+        "llm",
+        {
+            "llm_enabled": True,
+            "llm_provider": "http",
+            "llm_endpoint": "http://llm.local/v1/chat/completions",
+            "llm_model": "test-llm",
+            "llm_api_key": "saved-llm-key",
+            "llm_timeout_seconds": 20,
+            "llm_temperature": 0.1,
+            "llm_extract_prompt": extract_prompt,
+            "llm_review_prompt": review_prompt,
+        },
+        "测试自定义提示词",
+        activate=True,
+    )
+    db.commit()
+
+
+def test_custom_llm_prompts_take_effect_for_extract_and_review(db, monkeypatch):
+    custom_extract = "自定义抽取提示词：严格遵循银行评标口径，完整列出实质性条款。"
+    custom_review = "自定义核验提示词：只能依据片段判断，不得编造。"
+    _set_llm_prompts(db, custom_extract, custom_review)
+
+    # 抽取阶段使用 llm_extract_prompt
+    extract_project = _make_project(db, "自定义抽取提示词项目")
+    _add_page(
+        db,
+        extract_project,
+        None,
+        "★ 投标人须提供有效营业执照。",
+        kind="tender",
+        file_name="招标文件-自定义.pdf",
+    )
+    extract_calls = _mock_llm_reply(monkeypatch, json.dumps({"rules": []}))
+    extract_result = compliance_service.extract_rules_from_tender(
+        db, extract_project, None
+    )
+    assert extract_result["extract_mode"] == "llm"
+    assert len(extract_calls) == 1
+    system_prompt = extract_calls[0]["body"]["messages"][0]["content"]
+    assert system_prompt.startswith(custom_extract)
+    # 用户自定义 Prompt 忘写格式说明时，仍自动补齐 JSON 格式约束
+    assert "【输出格式约束】" in system_prompt
+
+    # 逐条核验阶段使用 llm_review_prompt
+    review_project = _make_project(db, "自定义核验提示词项目")
+    company = _make_company(db, review_project)
+    _add_page(
+        db,
+        review_project,
+        company,
+        "本公司已提供有效营业执照。",
+        file_name="投标响应.pdf",
+        page_index=1,
+    )
+    compliance_service.ensure_default_rules(db, review_project)
+    compliance_service.create_rule(
+        db,
+        review_project,
+        {
+            "name": "营业执照核查",
+            "category": "qualification",
+            "check_kind": "llm_semantic",
+            "keywords": ["营业执照"],
+            "tender_requirement": "投标人须提供有效营业执照。",
+        },
+    )
+    review_calls = _mock_llm_reply(
+        monkeypatch,
+        json.dumps(
+            {
+                "status": "pass",
+                "summary": "已提供营业执照",
+                "reason": "片段明确响应。",
+                "page_index": 1,
+                "quote": "本公司已提供有效营业执照。",
+            },
+            ensure_ascii=False,
+        ),
+    )
+    compliance_service.run_compliance_check(db, review_project, None)
+    assert len(review_calls) == 1
+    review_system = review_calls[0]["body"]["messages"][0]["content"]
+    assert review_system.startswith(custom_review)
+    assert "【输出格式约束】" in review_system
+
+
+def test_blank_llm_prompts_fall_back_to_system_defaults(db, monkeypatch):
+    # 留空保存时，规则层自动回退系统默认 Prompt
+    _set_llm_prompts(db, "   ", "")
+    config = rule_service.active_llm_config(db)
+    assert config["llm_extract_prompt"] == rule_service.DEFAULT_LLM_EXTRACT_PROMPT
+    assert config["llm_review_prompt"] == rule_service.DEFAULT_LLM_REVIEW_PROMPT
+    assert (
+        compliance_service.DEFAULT_LLM_EXTRACT_PROMPT
+        == rule_service.DEFAULT_LLM_EXTRACT_PROMPT
+    )
+    assert (
+        compliance_service.DEFAULT_LLM_REVIEW_PROMPT
+        == rule_service.DEFAULT_LLM_REVIEW_PROMPT
+    )
+
+    project = _make_project(db, "默认提示词回退项目")
+    _add_page(
+        db,
+        project,
+        None,
+        "★ 投标人须提供有效营业执照。",
+        kind="tender",
+        file_name="招标文件-默认.pdf",
+    )
+    calls = _mock_llm_reply(monkeypatch, json.dumps({"rules": []}))
+    compliance_service.extract_rules_from_tender(db, project, None)
+    assert len(calls) == 1
+    system_prompt = calls[0]["body"]["messages"][0]["content"]
+    assert system_prompt.startswith(rule_service.DEFAULT_LLM_EXTRACT_PROMPT)
+    assert "【输出格式约束】" in system_prompt
+
+    # 执行层兜底：即使传入空字符串也回退默认核验 Prompt
+    review_project = _make_project(db, "默认核验提示词回退项目")
+    company = _make_company(db, review_project)
+    _add_page(
+        db,
+        review_project,
+        company,
+        "本公司已提供有效营业执照。",
+        file_name="投标响应.pdf",
+        page_index=1,
+    )
+    compliance_service.ensure_default_rules(db, review_project)
+    compliance_service.create_rule(
+        db,
+        review_project,
+        {
+            "name": "营业执照核查",
+            "category": "qualification",
+            "check_kind": "llm_semantic",
+            "keywords": ["营业执照"],
+            "tender_requirement": "投标人须提供有效营业执照。",
+        },
+    )
+    review_calls = _mock_llm_reply(
+        monkeypatch,
+        json.dumps(
+            {
+                "status": "warn",
+                "summary": "待核实",
+                "reason": "片段信息不全。",
+                "page_index": 1,
+                "quote": "",
+            },
+            ensure_ascii=False,
+        ),
+    )
+    compliance_service.run_compliance_check(db, review_project, None)
+    review_system = review_calls[0]["body"]["messages"][0]["content"]
+    assert review_system.startswith(rule_service.DEFAULT_LLM_REVIEW_PROMPT)
+    assert "不得仅因片段未提及就直接判 fail" in review_system
+    assert "【输出格式约束】" in review_system

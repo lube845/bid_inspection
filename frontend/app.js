@@ -4651,6 +4651,7 @@ const RULE_PARAM_GROUPS = {
   llm: [
     { title: "OpenAI 兼容接口", keys: ["llm_provider", "llm_endpoint", "llm_model", "llm_api_key"] },
     { title: "生成参数", keys: ["llm_timeout_seconds", "llm_temperature"] },
+    { title: "合规审查提示词", keys: ["llm_extract_prompt", "llm_review_prompt"] },
   ],
 };
 
@@ -4710,6 +4711,8 @@ const RULE_PARAM_HINTS = {
   llm_api_key: "接口鉴权密钥（可选）",
   llm_timeout_seconds: "单次大模型请求超时时间",
   llm_temperature: "采样温度（越低越稳定）",
+  llm_extract_prompt: "从招标文件抽取实质性审查项的 System Prompt；留空保存时自动回退系统默认",
+  llm_review_prompt: "逐条核验投标响应是否符合的 System Prompt；留空保存时自动回退系统默认",
 };
 
 /* 参数在编辑表单里的呈现方式 */
@@ -4734,6 +4737,8 @@ const RULE_PARAM_KINDS = {
   llm_api_key: "secret",
   llm_timeout_seconds: "number",
   llm_temperature: "number",
+  llm_extract_prompt: "textarea",
+  llm_review_prompt: "textarea",
 };
 
 const SEMANTIC_PROVIDER_OPTIONS = [
@@ -4833,6 +4838,8 @@ function ruleParamLabel(key) {
     llm_api_key: "API Key（可选）",
     llm_timeout_seconds: "请求超时（秒）",
     llm_temperature: "采样温度",
+    llm_extract_prompt: "招标条款提取 Prompt",
+    llm_review_prompt: "合规偏离核验 Prompt",
   }[key] || key;
 }
 
@@ -4841,6 +4848,19 @@ function ruleParamValue(value) {
   if (Array.isArray(value)) return value.join("、");
   if (typeof value === "number") return String(value);
   return String(value ?? "—");
+}
+
+function isRulePromptKey(key) {
+  return key === "llm_extract_prompt" || key === "llm_review_prompt";
+}
+
+/* 详情/历史里的长文本：等宽多行预格式化，保持换行且不撑破布局 */
+function ruleParamCell(key, value) {
+  if (isRulePromptKey(key)) {
+    const text = String(value ?? "").trim();
+    return `<pre class="rule-prompt">${esc(text || "系统默认")}</pre>`;
+  }
+  return esc(ruleParamDisplay(key, value));
 }
 
 /* 敏感参数在清单里只显示「已配置 / 未配置」，不显示真实值 */
@@ -4944,8 +4964,9 @@ async function renderSystemRules(container) {
       .filter((key) => key in params)
       .map((key) => `
         <dt title="${esc(RULE_PARAM_HINTS[key] || "")}">${esc(ruleParamLabel(key))}</dt>
-        <dd>${esc(ruleParamDisplay(key, params[key]))}</dd>`).join("");
-    return rows ? `<section class="rule-group"><h3>${esc(group.title)}</h3><dl class="kv">${rows}</dl></section>` : "";
+        <dd>${ruleParamCell(key, params[key])}</dd>`).join("");
+    const wide = group.keys.some(isRulePromptKey) ? " rule-group-wide" : "";
+    return rows ? `<section class="rule-group${wide}"><h3>${esc(group.title)}</h3><dl class="kv">${rows}</dl></section>` : "";
   }).join("");
 
   const ocrPanel = systemRuleDim === "ocr" ? `
@@ -4999,8 +5020,8 @@ async function renderSystemRules(container) {
   const historyRows = history.map((version) => {
     const changed = (version.changed || []).map((item) => `
       <tr><td>${esc(ruleParamLabel(item.key))}</td>
-        <td class="mono small">${esc(ruleParamDisplay(item.key, item.before))}</td>
-        <td class="mono small">${esc(ruleParamDisplay(item.key, item.after))}</td></tr>`).join("");
+        <td class="mono small">${ruleParamCell(item.key, item.before)}</td>
+        <td class="mono small">${ruleParamCell(item.key, item.after)}</td></tr>`).join("");
     return `<tr>
       <td>#${num(version.version_no)}</td>
       <td>${pill(version.status, version.status_label)}</td>
@@ -5155,12 +5176,22 @@ async function renderSystemRules(container) {
 }
 
 /* 编辑表单里的一个参数控件 */
-function ruleParamField(key, value, providers) {
+function ruleParamField(key, value, providers, defaults) {
   const label = ruleParamLabel(key);
   const hint = RULE_PARAM_HINTS[key] || "";
   const kind = RULE_PARAM_KINDS[key]
     || (typeof value === "boolean" ? "switch"
       : (typeof value === "number" ? "number" : (Array.isArray(value) ? "list" : "text")));
+  if (kind === "textarea") {
+    return `<label class="small">${esc(label)}
+      <div class="rule-prompt-edit">
+        <textarea rows="6" name="param" data-param="${esc(key)}" data-kind="textarea"
+          maxlength="4000">${esc(value ?? "")}</textarea>
+        <button type="button" class="btn small" data-reset-default="${esc(key)}">恢复默认</button>
+      </div>
+      <span class="field-hint">${esc(hint)}</span>
+    </label>`;
+  }
   if (kind === "switch") {
     return `<label class="switch-row">
       <input type="checkbox" name="param" data-param="${esc(key)}" ${value ? "checked" : ""}>
@@ -5228,8 +5259,9 @@ function openRuleVersionModal(dimension, data, container) {
   const params = active ? active.params : dimension.default_params;
   /* 参数键一律走 data-param（值在 value 里）：用 value 当键会把 {text_similarity: 0.6}
      提交成 {"0.6": 0.6}，阈值被静默写坏。 */
+  const defaults = dimension.default_params || {};
   const fields = Object.entries(params || {}).map(([key, value]) =>
-    ruleParamField(key, value, data?.ocr_providers)).join("");
+    ruleParamField(key, value, data?.ocr_providers, defaults)).join("");
 
   const modal = openModal({
     title: `新建规则版本 · ${dimension.label}`,
@@ -5269,6 +5301,15 @@ function openRuleVersionModal(dimension, data, container) {
     return result;
   };
 
+  $$("[data-reset-default]", modal.root).forEach((button) => button.addEventListener("click", () => {
+    const key = button.dataset.resetDefault;
+    const input = modal.root.querySelector(`textarea[data-param="${key}"]`);
+    if (!input) return;
+    const fallback = defaults[key];
+    if (typeof fallback === "string") input.value = fallback;
+    input.focus();
+  }));
+
   $$("[data-clear-secret]", modal.root).forEach((button) => button.addEventListener("click", () => {
     const input = button.closest("label").querySelector("input");
     if (!input) return;
@@ -5300,6 +5341,11 @@ function openRuleVersionModal(dimension, data, container) {
         const optionalList = key === "key_positions" || key === "common_tail_values";
         if (!optionalList && (!Array.isArray(payload[key]) || payload[key].length === 0)) {
           problems.push(`「${label}」至少填写一项`);
+        }
+      } else if (input.dataset.kind === "textarea") {
+        const raw = String(payload[key] ?? "").trim();
+        if (raw.length > 4000) {
+          problems.push(`「${label}」不能超过 4000 个字符`);
         }
       }
     });
