@@ -526,6 +526,16 @@ const PROJECT_NAV_GROUPS = [
   },
 ];
 
+function exitProjectSidebar() {
+  const globalNav = $("#global-side-nav");
+  const projectNav = $("#project-side-nav");
+  if (globalNav) globalNav.classList.remove("hidden");
+  if (projectNav) {
+    projectNav.classList.add("hidden");
+    projectNav.innerHTML = "";
+  }
+}
+
 function enterProjectSidebar(project, tab, canManage) {
   const globalNav = $("#global-side-nav");
   const projectNav = $("#project-side-nav");
