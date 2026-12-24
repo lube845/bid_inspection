@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import urllib.error
 
 import pytest
 from fastapi.testclient import TestClient
@@ -39,6 +41,7 @@ def _enable_llm(
     endpoint: str = "http://llm.local/v1/chat/completions",
     model: str = "test-llm",
     api_key: str = "saved-llm-key",
+    reasoning_effort: str = "",
 ) -> None:
     rule_service.ensure_initial_version(db)
     db.commit()
@@ -51,6 +54,7 @@ def _enable_llm(
             "llm_endpoint": endpoint,
             "llm_model": model,
             "llm_api_key": api_key,
+            "llm_reasoning_effort": reasoning_effort,
             "llm_timeout_seconds": 20,
             "llm_temperature": 0.1,
         },
@@ -214,6 +218,108 @@ def test_http_llm_provider_errors_never_leak_api_key(monkeypatch):
     assert "sk-must-not-leak" not in str(exc_info.value)
 
 
+def test_http_llm_provider_supports_unauth_reasoning_gateway_curl(monkeypatch):
+    """精确复现用户行内网关 curl：无 Key、带模型路径前缀、reasoning_effort=max。"""
+    calls = _mock_llm_reply(monkeypatch, "9.8 更大")
+    provider = llm.HttpLLMProvider(
+        "http://98.1.4.1:8080/deepseek-v4-flash-0731/v1/chat/completions",
+        model="deepseek-v4-flash-0731",
+        api_key="",
+        reasoning_effort="max",
+    )
+    reply = provider.chat(
+        [{"role": "user", "content": "9.11和9.8哪个大？"}],
+        max_tokens=None,
+    )
+    assert reply == "9.8 更大"
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["url"] == (
+        "http://98.1.4.1:8080/deepseek-v4-flash-0731/v1/chat/completions"
+    )
+    assert call["auth"] is None
+    assert "max_tokens" not in call["body"]
+    assert call["body"]["model"] == "deepseek-v4-flash-0731"
+    assert call["body"]["messages"] == [
+        {"role": "user", "content": "9.11和9.8哪个大？"}
+    ]
+    assert call["body"]["reasoning_effort"] == "max"
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_http_llm_provider_strips_unsupported_optional_fields(monkeypatch, status):
+    calls: list[dict] = []
+
+    def fake_urlopen(request, timeout=None):
+        body = json.loads(request.data.decode("utf-8"))
+        calls.append(
+            {
+                "url": request.full_url,
+                "auth": request.get_header("Authorization"),
+                "body": body,
+            }
+        )
+        if len(calls) <= 2:
+            raise urllib.error.HTTPError(
+                request.full_url,
+                status,
+                "Bad Request",
+                {},
+                io.BytesIO(b"unsupported optional field"),
+            )
+        return _FakeResponse(_chat_payload('{"status": "pass"}'))
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    provider = llm.HttpLLMProvider(
+        "http://98.1.4.1:8080/deepseek-v4-flash-0731/v1/chat/completions",
+        model="deepseek-v4-flash-0731",
+        api_key="",
+        reasoning_effort="max",
+    )
+    result = provider.chat_json(
+        [{"role": "user", "content": "判断"}], max_tokens=None
+    )
+    assert result == {"status": "pass"}
+    assert len(calls) == 3
+    assert calls[0]["body"]["response_format"] == {"type": "json_object"}
+    assert "temperature" in calls[0]["body"]
+    assert "response_format" not in calls[1]["body"]
+    assert "temperature" in calls[1]["body"]
+    assert set(calls[2]["body"]) == {"model", "messages", "reasoning_effort"}
+    assert calls[2]["body"]["reasoning_effort"] == "max"
+    assert all(call["auth"] is None for call in calls)
+
+
+def test_http_llm_provider_parse_json_strips_think_blocks(monkeypatch):
+    content = (
+        "<THINK>\n先比较 9.11 与 9.8 的大小\n</THINK>\n"
+        "<think>第二段思考</think>\n"
+        '{"status": "pass", "summary": "符合"}'
+    )
+    _mock_llm_reply(monkeypatch, content)
+    provider = llm.HttpLLMProvider(
+        "http://llm.local/v1/chat/completions", model="test-model"
+    )
+    result = provider.chat_json([{"role": "user", "content": "测试"}])
+    assert result == {"status": "pass", "summary": "符合"}
+
+
+def test_http_llm_provider_reports_reasoning_exhausted_budget():
+    data = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "仍在思考中",
+                }
+            }
+        ]
+    }
+    with pytest.raises(llm.LLMError, match="思考可能耗尽"):
+        llm.HttpLLMProvider._extract_content(data)
+
+
 # ------------------------------------------------------------------ 系统配置与连通性测试
 
 
@@ -261,6 +367,44 @@ def test_llm_rule_validation_and_secret_masking(db):
     assert rule_service.active_llm_config(db)["llm_api_key"] == "plain-secret"
 
 
+def test_llm_reasoning_effort_validation_and_provider_build(db):
+    rule_service.ensure_initial_version(db)
+    db.commit()
+    assert rule_service.default_params("llm")["llm_reasoning_effort"] == ""
+    with pytest.raises(rule_service.RuleError):
+        rule_service.create_version(
+            db, "llm", {"llm_reasoning_effort": "extreme"}, "非法推理强度"
+        )
+    record = rule_service.create_version(
+        db,
+        "llm",
+        {"llm_reasoning_effort": " MAX "},
+        "保存推理强度",
+        activate=True,
+    )
+    db.commit()
+    assert record.params["llm_reasoning_effort"] == "max"
+    assert rule_service.active_llm_config(db)["llm_reasoning_effort"] == "max"
+    provider = llm.build_llm_provider(
+        {
+            "llm_enabled": True,
+            "llm_provider": "http",
+            "llm_endpoint": (
+                "http://98.1.4.1:8080/deepseek-v4-flash-0731/v1/chat/completions"
+            ),
+            "llm_model": "deepseek-v4-flash-0731",
+            "llm_api_key": "",
+            "llm_reasoning_effort": " MAX ",
+        }
+    )
+    assert provider is not None
+    assert provider.api_key == ""
+    assert provider.reasoning_effort == "max"
+    assert provider.endpoint.endswith(
+        "/deepseek-v4-flash-0731/v1/chat/completions"
+    )
+
+
 def test_llm_connection_test_requires_admin_and_mask_falls_back(db, monkeypatch):
     system_service.create_user(
         db, "llm_user", "pass1234", "普通用户", UserRole.USER.value, employee_no="LLMU1"
@@ -292,7 +436,7 @@ def test_llm_connection_test_requires_admin_and_mask_falls_back(db, monkeypatch)
     assert len(calls) == 1
     assert calls[0]["url"] == "http://llm.local/v1/chat/completions"
     assert calls[0]["auth"] == "Bearer saved-api-key"
-    assert calls[0]["body"]["max_tokens"] == 16
+    assert calls[0]["body"]["max_tokens"] == 64
 
     db.expire_all()
     audit_entry = db.scalars(
@@ -306,6 +450,39 @@ def test_llm_connection_test_requires_admin_and_mask_falls_back(db, monkeypatch)
         and (item.payload or {}).get("result") == "success"
         for item in audit_entry
     )
+
+
+def test_llm_connection_test_reasoning_effort_uses_unbounded_tokens(db, monkeypatch):
+    endpoint = "http://98.1.4.1:8080/deepseek-v4-flash-0731/v1/chat/completions"
+    _enable_llm(
+        db,
+        endpoint=endpoint,
+        model="deepseek-v4-flash-0731",
+        api_key="",
+        reasoning_effort="max",
+    )
+    calls = _mock_llm_reply(monkeypatch, "<think>内部推理过程</think>\nOK")
+
+    with TestClient(app) as client:
+        headers = _login(client)
+        response = client.post(
+            "/api/v1/system/llm/test", headers=headers, json={}
+        )
+        override = client.post(
+            "/api/v1/system/llm/test",
+            headers=headers,
+            json={"reasoning_effort": "low"},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["reply_preview"] == "OK"
+    assert override.status_code == 200, override.text
+    assert len(calls) == 2
+    for call in calls:
+        assert call["url"] == endpoint
+        assert call["auth"] is None
+        assert "max_tokens" not in call["body"]
+    assert calls[0]["body"]["reasoning_effort"] == "max"
+    assert calls[1]["body"]["reasoning_effort"] == "low"
 
 
 def test_llm_connection_test_failure_returns_400_and_audits(db, monkeypatch):
@@ -507,6 +684,80 @@ def test_compliance_rag_llm_per_rule_and_deterministic_engine(db, monkeypatch):
     ).first()
     hard_result = _result_for(db, project, company, builtin)
     assert hard_result.evidence_json["engine"] == "rule"
+
+
+def test_compliance_reasoning_effort_uses_unbounded_max_tokens(db, monkeypatch):
+    project = _make_project(db, "推理强度 RAG 项目")
+    company = _make_company(db, project)
+    _add_page(
+        db,
+        project,
+        company,
+        "本公司已提供营业执照。",
+        file_name="投标响应.pdf",
+    )
+    compliance_service.ensure_default_rules(db, project)
+    compliance_service.create_rule(
+        db,
+        project,
+        {
+            "name": "营业执照核查",
+            "category": "qualification",
+            "check_kind": "llm_semantic",
+            "keywords": ["营业执照"],
+            "tender_requirement": "投标人须提供营业执照。",
+        },
+    )
+    _enable_llm(db, reasoning_effort="max")
+    review_reply = json.dumps(
+        {
+            "status": "pass",
+            "summary": "已提供营业执照",
+            "reason": "投标文件明确载明已提供营业执照。",
+            "page_index": 1,
+            "quote": "营业执照",
+        },
+        ensure_ascii=False,
+    )
+    review_calls = _mock_llm_reply(monkeypatch, review_reply)
+    compliance_service.run_compliance_check(db, project, None)
+    assert len(review_calls) == 1
+    assert "max_tokens" not in review_calls[0]["body"]
+    assert review_calls[0]["body"]["reasoning_effort"] == "max"
+
+    tender_project = _make_project(db, "推理强度抽取项目")
+    _add_page(
+        db,
+        tender_project,
+        None,
+        "投标人须提供营业执照。",
+        kind="tender",
+        file_name="招标文件.pdf",
+    )
+    extract_calls = _mock_llm_reply(
+        monkeypatch,
+        json.dumps(
+            {
+                "rules": [
+                    {
+                        "name": "营业执照要求",
+                        "category": "qualification",
+                        "is_critical": True,
+                        "tender_requirement": "投标人须提供营业执照。",
+                        "page_index": 1,
+                        "keywords": ["营业执照"],
+                        "min_value": None,
+                        "unit": "",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+    )
+    compliance_service.extract_rules_from_tender(db, tender_project, None)
+    assert len(extract_calls) == 1
+    assert "max_tokens" not in extract_calls[0]["body"]
+    assert extract_calls[0]["body"]["reasoning_effort"] == "max"
 
 
 def test_compliance_rag_llm_failure_falls_back_per_rule(db, monkeypatch):

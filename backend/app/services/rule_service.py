@@ -181,6 +181,7 @@ LLM_PARAMS = {
     "llm_endpoint": "",
     "llm_model": "",
     "llm_api_key": "",
+    "llm_reasoning_effort": "",
     "llm_timeout_seconds": 60,
     "llm_temperature": 0.1,
     "llm_extract_prompt": DEFAULT_LLM_EXTRACT_PROMPT,
@@ -307,6 +308,7 @@ def default_params(dimension: str) -> dict:
             "llm_endpoint": settings.llm_endpoint,
             "llm_model": settings.llm_model,
             "llm_api_key": settings.llm_api_key,
+            "llm_reasoning_effort": settings.llm_reasoning_effort,
             "llm_timeout_seconds": settings.llm_timeout_seconds,
             "llm_temperature": settings.llm_temperature,
             "llm_extract_prompt": DEFAULT_LLM_EXTRACT_PROMPT,
@@ -706,6 +708,16 @@ def _validate_llm_params(params: dict) -> None:
         raise RuleError("大模型生成温度必须在 0～1 之间")
     params["llm_timeout_seconds"] = timeout
     params["llm_temperature"] = temperature
+    raw_effort = params.get("llm_reasoning_effort")
+    if raw_effort is None:
+        reasoning_effort = ""
+    elif not isinstance(raw_effort, str):
+        raise RuleError("大模型推理强度必须是文本")
+    else:
+        reasoning_effort = raw_effort.strip().lower()
+    if reasoning_effort not in {"", "low", "medium", "high", "max"}:
+        raise RuleError("大模型推理强度必须是空、low、medium、high 或 max")
+    params["llm_reasoning_effort"] = reasoning_effort
     for key, default_prompt in (
         ("llm_extract_prompt", DEFAULT_LLM_EXTRACT_PROMPT),
         ("llm_review_prompt", DEFAULT_LLM_REVIEW_PROMPT),

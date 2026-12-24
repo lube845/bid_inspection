@@ -4650,7 +4650,7 @@ const RULE_PARAM_GROUPS = {
   ],
   llm: [
     { title: "OpenAI 兼容接口", keys: ["llm_provider", "llm_endpoint", "llm_model", "llm_api_key"] },
-    { title: "生成参数", keys: ["llm_timeout_seconds", "llm_temperature"] },
+    { title: "生成参数", keys: ["llm_reasoning_effort", "llm_timeout_seconds", "llm_temperature"] },
     { title: "合规审查提示词", keys: ["llm_extract_prompt", "llm_review_prompt"] },
   ],
 };
@@ -4708,7 +4708,8 @@ const RULE_PARAM_HINTS = {
   llm_provider: "大模型服务的调用方式",
   llm_endpoint: "OpenAI 兼容 Chat Completions 接口地址",
   llm_model: "大模型名称",
-  llm_api_key: "接口鉴权密钥（可选）",
+  llm_api_key: "接口鉴权密钥（可选，自建无鉴权网关可留空）",
+  llm_reasoning_effort: "推理强度：留空不传；推理模型可选 low / medium / high / max",
   llm_timeout_seconds: "单次大模型请求超时时间",
   llm_temperature: "采样温度（越低越稳定）",
   llm_extract_prompt: "从招标文件抽取实质性审查项的 System Prompt；留空保存时自动回退系统默认",
@@ -4735,6 +4736,7 @@ const RULE_PARAM_KINDS = {
   llm_enabled: "switch",
   llm_provider: "llm_provider",
   llm_api_key: "secret",
+  llm_reasoning_effort: "reasoning_effort",
   llm_timeout_seconds: "number",
   llm_temperature: "number",
   llm_extract_prompt: "textarea",
@@ -4750,6 +4752,14 @@ const SEMANTIC_PROVIDER_OPTIONS = [
 const LLM_PROVIDER_OPTIONS = [
   ["none", "未启用"],
   ["http", "OpenAI 兼容接口（HTTP）"],
+];
+
+const LLM_REASONING_EFFORT_OPTIONS = [
+  ["", "默认不传"],
+  ["low", "low（低）"],
+  ["medium", "medium（中）"],
+  ["high", "high（高）"],
+  ["max", "max（最高）"],
 ];
 
 const OCR_LANGUAGE_OPTIONS = [
@@ -4836,6 +4846,7 @@ function ruleParamLabel(key) {
     llm_endpoint: "Chat Completions 接口地址",
     llm_model: "模型名称",
     llm_api_key: "API Key（可选）",
+    llm_reasoning_effort: "推理强度（reasoning_effort）",
     llm_timeout_seconds: "请求超时（秒）",
     llm_temperature: "采样温度",
     llm_extract_prompt: "招标条款提取 Prompt",
@@ -4874,6 +4885,10 @@ function ruleParamDisplay(key, value) {
   }
   if (key === "llm_provider") {
     const found = LLM_PROVIDER_OPTIONS.find(([code]) => code === value);
+    return found ? found[1] : ruleParamValue(value);
+  }
+  if (key === "llm_reasoning_effort") {
+    const found = LLM_REASONING_EFFORT_OPTIONS.find(([code]) => code === (value || ""));
     return found ? found[1] : ruleParamValue(value);
   }
   return ruleParamValue(value);
@@ -5013,6 +5028,7 @@ async function renderSystemRules(container) {
       <span class="small">接口 <strong>${esc(params.llm_endpoint || "未配置")}</strong></span>
       <span class="spacer"></span>
       <span class="small muted">模型 ${esc(params.llm_model || "—")}</span>
+      ${params.llm_reasoning_effort ? `<span class="small muted">推理强度 ${esc(params.llm_reasoning_effort)}</span>` : ""}
       <span class="small muted">温度 ${num(params.llm_temperature, 0.1)}</span>
       ${isAdmin ? `<button type="button" class="btn small" id="llm-test">${icon("refresh")}测试连接</button>` : ""}
     </div>` : "";
@@ -5169,7 +5185,10 @@ async function renderSystemRules(container) {
   const llmTestBtn = $("#llm-test", container);
   llmTestBtn?.addEventListener("click", () => withBusy(llmTestBtn, async () => {
     try {
-      const result = await api("/system/llm/test", { method: "POST", body: {} });
+      const result = await api("/system/llm/test", {
+        method: "POST",
+        body: { reasoning_effort: params.llm_reasoning_effort || "" },
+      });
       toast(result.message, "success");
     } catch (error) { toast(error.message, "error"); }
   }, "测试中…"));
@@ -5220,6 +5239,15 @@ function ruleParamField(key, value, providers, defaults) {
       `<option value="${esc(code)}" ${code === value ? "selected" : ""}>${esc(text)}</option>`).join("");
     return `<label class="small">${esc(label)}
       <select name="param" data-param="${esc(key)}" data-kind="provider">${options}</select>
+      <span class="field-hint">${esc(hint)}</span>
+    </label>`;
+  }
+  if (kind === "reasoning_effort") {
+    const current = value || "";
+    const options = LLM_REASONING_EFFORT_OPTIONS.map(([code, text]) =>
+      `<option value="${esc(code)}" ${code === current ? "selected" : ""}>${esc(text)}</option>`).join("");
+    return `<label class="small">${esc(label)}
+      <select name="param" data-param="${esc(key)}" data-kind="reasoning_effort">${options}</select>
       <span class="field-hint">${esc(hint)}</span>
     </label>`;
   }

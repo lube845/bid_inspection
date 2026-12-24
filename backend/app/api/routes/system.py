@@ -216,6 +216,9 @@ def test_llm_connection(
     endpoint = options.endpoint.strip() or str(config.get("llm_endpoint") or "").strip()
     model = options.model.strip() or str(config.get("llm_model") or "").strip()
     api_key = _resolve_secret(options.api_key, config.get("llm_api_key"))
+    reasoning_effort = (options.reasoning_effort or "").strip().lower() or str(
+        config.get("llm_reasoning_effort") or ""
+    ).strip().lower()
     timeout = int(
         options.timeout_seconds
         or config.get("llm_timeout_seconds")
@@ -268,10 +271,14 @@ def test_llm_connection(
             api_key=api_key,
             timeout=timeout,
             temperature=temperature,
+            reasoning_effort=reasoning_effort,
         )
         reply = provider.chat(
             [{"role": "user", "content": "请只回复 OK"}],
-            max_tokens=16,
+            # 推理模型（尤其 reasoning_effort=max）思考阶段会消耗大量 token，
+            # 过小的 max_tokens 会导致 content 为空；开启推理强度时不传上限，
+            # 与用户 curl 的最简请求保持一致。
+            max_tokens=None if reasoning_effort else 64,
         )
         if not str(reply or "").strip():
             raise llm.LLMError("大模型接口未返回内容")
@@ -281,7 +288,10 @@ def test_llm_connection(
         raise HTTPException(400, f"大模型接口连通性检测失败：{reason}") from exc
 
     latency_ms = int(round((time.monotonic() - started) * 1000))
-    preview = _redact(str(reply or "").strip().replace("\n", " ")[:80])
+    cleaned_reply = _redact(
+        llm.strip_think_blocks(str(reply or "")).strip().replace("\n", " ")
+    )
+    preview = cleaned_reply[:80]
     message = f"大模型接口连通正常（{model}）"
     _audit("success", message)
     return {

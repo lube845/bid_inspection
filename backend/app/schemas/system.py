@@ -45,6 +45,7 @@ class LLMConnectionTest(BaseModel):
     endpoint: str = Field(default="", max_length=1000)
     model: str = Field(default="", max_length=200)
     api_key: str = Field(default="", max_length=500)
+    reasoning_effort: str | None = None
     timeout_seconds: int | None = Field(default=None, ge=5, le=300)
     temperature: float | None = Field(default=None, ge=0, le=1)
 

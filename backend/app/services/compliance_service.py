@@ -1281,7 +1281,13 @@ def _evaluate_llm_rag(
         },
         {"role": "user", "content": "\n".join(prompt_lines)},
     ]
-    data = llm_provider.chat_json(messages, max_tokens=512)
+    # 开启 reasoning_effort 时思考阶段会占用大量 token，固定小上限会截断 JSON。
+    review_max_tokens = (
+        None
+        if str(getattr(llm_provider, "reasoning_effort", "") or "").strip()
+        else 512
+    )
+    data = llm_provider.chat_json(messages, max_tokens=review_max_tokens)
     if not isinstance(data, dict):
         raise LLMError("大模型判定结果不是 JSON 对象")
     status = str(data.get("status") or "").strip().lower()
@@ -1696,7 +1702,12 @@ def _extract_llm_rules(
         },
         {"role": "user", "content": f"招标文件节选：\n{context}"},
     ]
-    payload = provider.chat_json(messages, max_tokens=4096)
+    extract_max_tokens = (
+        None
+        if str(getattr(provider, "reasoning_effort", "") or "").strip()
+        else 4096
+    )
+    payload = provider.chat_json(messages, max_tokens=extract_max_tokens)
     return _parse_llm_extract_payload(payload)
 
 

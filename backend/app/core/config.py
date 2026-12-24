@@ -214,6 +214,8 @@ class Settings(BaseSettings):
     llm_endpoint: str = ""
     llm_model: str = ""
     llm_api_key: str = ""
+    # 推理强度（reasoning_effort）：留空不传；可选 low / medium / high / max。
+    llm_reasoning_effort: str = ""
     llm_timeout_seconds: int = 60
     llm_temperature: float = 0.1
 

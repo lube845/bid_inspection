@@ -833,3 +833,36 @@ def test_llm_prompt_params_defaults_validation_and_traceability(db):
             {"llm_extract_prompt": "长" * 4001},
             "超长提示词",
         )
+
+
+def test_llm_reasoning_effort_defaults_validation_and_activation(db):
+    rule_service.ensure_initial_version(db)
+    db.commit()
+    assert rule_service.default_params("llm")["llm_reasoning_effort"] == ""
+
+    with pytest.raises(rule_service.RuleError):
+        rule_service.create_version(
+            db, "llm", {"llm_reasoning_effort": "ultra"}, "非法推理强度"
+        )
+
+    record = rule_service.create_version(
+        db,
+        "llm",
+        {"llm_reasoning_effort": "  High  "},
+        "设置推理强度",
+        activate=True,
+    )
+    db.commit()
+    assert record.params["llm_reasoning_effort"] == "high"
+    assert rule_service.active_llm_config(db)["llm_reasoning_effort"] == "high"
+
+    blank = rule_service.create_version(
+        db,
+        "llm",
+        {"llm_reasoning_effort": ""},
+        "关闭推理强度",
+        activate=True,
+    )
+    db.commit()
+    assert blank.params["llm_reasoning_effort"] == ""
+    assert rule_service.active_llm_config(db)["llm_reasoning_effort"] == ""
