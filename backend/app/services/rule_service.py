@@ -188,6 +188,21 @@ LLM_PARAMS = {
     "llm_review_prompt": DEFAULT_LLM_REVIEW_PROMPT,
 }
 
+# 行内 OA 登录配置：默认值来自 .env，网页系统配置可在线覆盖并保留版本历史。
+OA_PARAMS = {
+    "oa_base_url": "",
+    "oa_secret_key": "",
+    "oa_api_identifier": "",
+    "oa_token_expire_minutes": 5,
+    "oa_time_offset_seconds": 0,
+}
+
+# 业务限额：单项目企业数与单目标文档份数。
+LIMITS_PARAMS = {
+    "max_companies_per_project": 20,
+    "max_documents_per_target": 30,
+}
+
 DIMENSION_PARAMS: dict[str, dict] = {
     "text": TEXT_PARAMS,
     "personnel": PERSONNEL_PARAMS,
@@ -195,6 +210,8 @@ DIMENSION_PARAMS: dict[str, dict] = {
     "ocr": OCR_PARAMS,
     "semantic": SEMANTIC_PARAMS,
     "llm": LLM_PARAMS,
+    "oa": OA_PARAMS,
+    "limits": LIMITS_PARAMS,
 }
 
 DIMENSION_LABELS = {
@@ -204,6 +221,8 @@ DIMENSION_LABELS = {
     "ocr": "OCR 识别",
     "semantic": "语义查重",
     "llm": "大模型（LLM）",
+    "oa": "行内 OA 登录",
+    "limits": "业务限额",
 }
 
 # 这些参数在 V1.0 只存储与展示，尚未接入检测引擎。
@@ -216,6 +235,7 @@ SENSITIVE_PARAMS = {
     "ocr_api_token",
     "semantic_api_key",
     "llm_api_key",
+    "oa_secret_key",
 }
 # 对外契约别名：敏感参数键集合
 SECRET_PARAM_KEYS = SENSITIVE_PARAMS
@@ -223,7 +243,7 @@ SECRET_MASK = "********"
 
 # OCR / 语义查重 / 大模型属于阶段增强设置：不进入分析任务的规则快照，
 # 既避免把调用参数混进分析配置，也避免密钥被写进任务记录。
-SNAPSHOT_EXCLUDED_DIMENSIONS = {"ocr", "semantic", "llm"}
+SNAPSHOT_EXCLUDED_DIMENSIONS = {"ocr", "semantic", "llm", "oa", "limits"}
 
 
 def default_params(dimension: str) -> dict:
@@ -300,6 +320,22 @@ def default_params(dimension: str) -> dict:
             "semantic_min_score": settings.semantic_min_score,
             "semantic_top_k": settings.semantic_top_k,
             "semantic_timeout_seconds": settings.semantic_timeout_seconds,
+        }
+    if dimension == "oa":
+        base_url = (settings.oa_base_url or "").strip()
+        if base_url == "<your_oa_base_url>":
+            base_url = ""
+        return {
+            "oa_base_url": base_url,
+            "oa_secret_key": settings.oa_secret_key,
+            "oa_api_identifier": settings.oa_api_identifier,
+            "oa_token_expire_minutes": settings.oa_token_expire_minutes,
+            "oa_time_offset_seconds": settings.oa_time_offset_seconds,
+        }
+    if dimension == "limits":
+        return {
+            "max_companies_per_project": settings.max_companies_per_project,
+            "max_documents_per_target": settings.max_documents_per_target,
         }
     if dimension == "llm":
         return {
@@ -744,6 +780,62 @@ def _validate_llm_params(params: dict) -> None:
             raise RuleError("LLM_ENDPOINT 必须是 http(s) 地址")
 
 
+def _validate_oa_params(params: dict) -> None:
+    """OA 登录参数校验：地址格式与超时/偏移范围在保存时暴露。"""
+    base_url = str(params.get("oa_base_url") or "").strip()
+    if base_url == "<your_oa_base_url>":
+        base_url = ""
+    if base_url and not base_url.lower().startswith(("http://", "https://")):
+        raise RuleError("OA 地址必须以 http:// 或 https:// 开头")
+    params["oa_base_url"] = base_url
+    secret = params.get("oa_secret_key")
+    if secret is None:
+        secret = ""
+    elif not isinstance(secret, str):
+        raise RuleError("OA 密钥必须是文本")
+    params["oa_secret_key"] = secret.strip()
+    identifier = params.get("oa_api_identifier")
+    if identifier is None:
+        identifier = ""
+    elif not isinstance(identifier, str):
+        raise RuleError("OA 接口标识必须是文本")
+    params["oa_api_identifier"] = identifier.strip()
+    try:
+        token_minutes = int(
+            params.get("oa_token_expire_minutes", settings.oa_token_expire_minutes)
+        )
+        time_offset = int(
+            params.get("oa_time_offset_seconds", settings.oa_time_offset_seconds)
+        )
+    except (TypeError, ValueError) as exc:
+        raise RuleError("OA 令牌有效期与时间偏移必须是整数") from exc
+    if not 1 <= token_minutes <= 1440:
+        raise RuleError("OA 令牌有效期必须在 1～1440 分钟之间")
+    if not -3600 <= time_offset <= 3600:
+        raise RuleError("OA 时间偏移必须在 -3600～3600 秒之间")
+    params["oa_token_expire_minutes"] = token_minutes
+    params["oa_time_offset_seconds"] = time_offset
+
+
+def _validate_limits_params(params: dict) -> None:
+    """业务限额参数校验：企业数与文档份数必须是约定范围内的整数。"""
+    try:
+        max_companies = int(
+            params.get("max_companies_per_project", settings.max_companies_per_project)
+        )
+        max_documents = int(
+            params.get("max_documents_per_target", settings.max_documents_per_target)
+        )
+    except (TypeError, ValueError) as exc:
+        raise RuleError("业务限额必须是整数") from exc
+    if not 2 <= max_companies <= 200:
+        raise RuleError("单项目投标企业数量上限必须在 2～200 之间")
+    if not 1 <= max_documents <= 200:
+        raise RuleError("单目标文档份数上限必须在 1～200 之间")
+    params["max_companies_per_project"] = max_companies
+    params["max_documents_per_target"] = max_documents
+
+
 def create_version(
     db: Session,
     dimension: str,
@@ -782,6 +874,10 @@ def create_version(
         _validate_semantic_params(merged)
     if dimension == "llm":
         _validate_llm_params(merged)
+    if dimension == "oa":
+        _validate_oa_params(merged)
+    if dimension == "limits":
+        _validate_limits_params(merged)
     record = DetectionRuleVersion(
         dimension=dimension,
         version_no=_next_version_no(db, dimension),
@@ -885,6 +981,48 @@ def active_llm_config(db: Session) -> dict:
             if isinstance(value, str) and not value.strip():
                 continue
             config[key] = value
+    return config
+
+
+def active_oa_config(db: Session) -> dict:
+    """当前生效的 OA 登录配置（含真实密钥，仅供认证流程内部使用）。
+
+    规则里留空的字符串回落部署级环境变量默认值，与语义查重 / 大模型一致。
+    """
+    config = default_params("oa")
+    record = active_version(db, "oa")
+    if record:
+        for key, value in (record.params or {}).items():
+            if value is None:
+                continue
+            if isinstance(value, str) and not value.strip():
+                continue
+            config[key] = value
+    base_url = str(config.get("oa_base_url") or "").strip()
+    if base_url == "<your_oa_base_url>":
+        base_url = ""
+    config["oa_base_url"] = base_url
+    return config
+
+
+def is_oa_auth_enabled(config: dict) -> bool:
+    """OA 地址为合法 http(s) 地址且非占位符时启用 OA 登录。"""
+    base_url = str((config or {}).get("oa_base_url") or "").strip()
+    if not base_url or base_url == "<your_oa_base_url>":
+        return False
+    return base_url.lower().startswith(("http://", "https://"))
+
+
+def active_limits_config(db: Session) -> dict:
+    """当前生效的业务限额配置（DB 优先，.env 默认值兜底）。"""
+    config = default_params("limits")
+    record = active_version(db, "limits")
+    if record:
+        params = record.params or {}
+        for key in ("max_companies_per_project", "max_documents_per_target"):
+            value = params.get(key)
+            if value is not None:
+                config[key] = value
     return config
 
 

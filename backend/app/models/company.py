@@ -1,9 +1,9 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, LONG_TEXT
 from app.models.enums import CompanyStatus
 
 
@@ -20,7 +20,7 @@ class Company(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     credit_code_type: Mapped[str] = mapped_column(
         String(16), nullable=False, default="uscc"
     )
-    remark: Mapped[str | None] = mapped_column(Text, nullable=True)
+    remark: Mapped[str | None] = mapped_column(LONG_TEXT, nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default=CompanyStatus.INCOMPLETE.value

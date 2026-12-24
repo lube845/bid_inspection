@@ -24,13 +24,13 @@ def _login(client, username="admin", password="admin123"):
 def test_ensure_initial_version_is_idempotent(db):
     created = rule_service.ensure_initial_version(db)
     db.commit()
-    assert len(created) == 6
+    assert len(created) == 8
     # 再次调用不应重复创建
     again = rule_service.ensure_initial_version(db)
     db.commit()
     assert again == []
     versions = list(db.scalars(select(DetectionRuleVersion)))
-    assert len(versions) == 6
+    assert len(versions) == 8
     assert {version.dimension for version in versions} == {
         "text",
         "personnel",
@@ -38,6 +38,8 @@ def test_ensure_initial_version_is_idempotent(db):
         "ocr",
         "semantic",
         "llm",
+        "oa",
+        "limits",
     }
     assert all(version.status == RuleStatus.ACTIVE.value for version in versions)
 
@@ -866,3 +868,295 @@ def test_llm_reasoning_effort_defaults_validation_and_activation(db):
     db.commit()
     assert blank.params["llm_reasoning_effort"] == ""
     assert rule_service.active_llm_config(db)["llm_reasoning_effort"] == ""
+
+
+def test_oa_and_limits_rule_versions_mask_and_validate(db):
+    rule_service.ensure_initial_version(db)
+    db.commit()
+
+    oa = rule_service.create_version(
+        db,
+        "oa",
+        {
+            "oa_base_url": "http://oa.internal:8000/",
+            "oa_secret_key": "oa-super-secret",
+            "oa_api_identifier": "bid-inspection",
+            "oa_token_expire_minutes": 30,
+            "oa_time_offset_seconds": -120,
+        },
+        "配置行内 OA 登录",
+        activate=True,
+    )
+    db.commit()
+    assert oa.params["oa_base_url"] == "http://oa.internal:8000/"
+    assert oa.params["oa_token_expire_minutes"] == 30
+    masked = rule_service.version_payload(oa, include_secrets=False)
+    assert masked["params"]["oa_secret_key"] == rule_service.SECRET_MASK
+    assert rule_service.version_payload(oa, include_secrets=True)["params"]["oa_secret_key"] == "oa-super-secret"
+
+    active = rule_service.active_oa_config(db)
+    assert active["oa_base_url"] == "http://oa.internal:8000/"
+    assert active["oa_secret_key"] == "oa-super-secret"
+    assert rule_service.is_oa_auth_enabled(active) is True
+
+    # 回传脱敏占位符时保留当前生效密钥
+    updated = rule_service.create_version(
+        db,
+        "oa",
+        {"oa_secret_key": rule_service.SECRET_MASK, "oa_base_url": "https://oa.internal"},
+        "更换地址但保留密钥",
+        activate=True,
+    )
+    db.commit()
+    assert updated.params["oa_secret_key"] == "oa-super-secret"
+    assert rule_service.active_oa_config(db)["oa_base_url"] == "https://oa.internal"
+
+    for bad in (
+        {"oa_base_url": "oa.internal:8000"},
+        {"oa_token_expire_minutes": 0},
+        {"oa_token_expire_minutes": 1441},
+        {"oa_time_offset_seconds": 3601},
+    ):
+        with pytest.raises(rule_service.RuleError):
+            rule_service.create_version(db, "oa", bad, "非法 OA 参数")
+
+    limits = rule_service.create_version(
+        db,
+        "limits",
+        {"max_companies_per_project": 8, "max_documents_per_target": 12},
+        "收紧业务限额",
+        activate=True,
+    )
+    db.commit()
+    assert limits.params == {
+        "max_companies_per_project": 8,
+        "max_documents_per_target": 12,
+    }
+    assert rule_service.active_limits_config(db) == {
+        "max_companies_per_project": 8,
+        "max_documents_per_target": 12,
+    }
+    for bad in (
+        {"max_companies_per_project": 1},
+        {"max_companies_per_project": 201},
+        {"max_documents_per_target": 0},
+        {"max_documents_per_target": 201},
+    ):
+        with pytest.raises(rule_service.RuleError):
+            rule_service.create_version(db, "limits", bad, "非法业务限额")
+
+
+def test_oa_and_limits_excluded_from_analysis_snapshot(db):
+    rule_service.ensure_initial_version(db)
+    db.commit()
+    snapshot = rule_service.active_snapshot(db)
+    assert "oa" not in snapshot
+    assert "limits" not in snapshot
+    assert "text" in snapshot
+
+
+def test_dynamic_oa_config_controls_auth_config_and_login(db, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from app.services import oa_auth
+
+    calls = []
+
+    def fake_login(loginid, password, *, base_url=None, timeout=10):
+        calls.append((loginid, password, base_url))
+        return True, {
+            "workcode": "OA9001",
+            "lastname": "李四",
+            "departmentname": "信息技术部",
+            "email": "lisi@example.com",
+            "loginid": loginid,
+        }, "登录成功"
+
+    monkeypatch.setattr(oa_auth, "oa_login_with_password", fake_login)
+
+    with TestClient(app) as client:
+        headers = _login(client)
+        assert client.get("/api/v1/auth/config").json() == {"oa_auth_enabled": False}
+
+        enabled = client.post(
+            "/api/v1/system/rules/versions",
+            headers=headers,
+            json={
+                "dimension": "oa",
+                "params": {
+                    "oa_base_url": "http://oa.dynamic:8000",
+                    "oa_secret_key": "oa-secret",
+                    "oa_api_identifier": "bid",
+                    "oa_token_expire_minutes": 5,
+                    "oa_time_offset_seconds": 0,
+                },
+                "change_reason": "启用动态 OA 登录",
+                "activate": True,
+                "confirmed": True,
+            },
+        )
+        assert enabled.status_code == 201, enabled.text
+        assert client.get("/api/v1/auth/config").json() == {"oa_auth_enabled": True}
+
+        logged_in = client.post(
+            "/api/v1/auth/login",
+            json={"username": "OA9001", "password": "oa-pass"},
+        )
+        assert logged_in.status_code == 200, logged_in.text
+        assert logged_in.json()["user"]["employee_no"] == "OA9001"
+        assert calls[-1] == ("OA9001", "oa-pass", "http://oa.dynamic:8000")
+
+        disabled = client.post(
+            "/api/v1/system/rules/versions",
+            headers=headers,
+            json={
+                "dimension": "oa",
+                "params": {"oa_base_url": "", "oa_secret_key": ""},
+                "change_reason": "停用动态 OA 登录",
+                "activate": True,
+                "confirmed": True,
+            },
+        )
+        assert disabled.status_code == 201, disabled.text
+        assert client.get("/api/v1/auth/config").json() == {"oa_auth_enabled": False}
+
+        before = len(calls)
+        denied = client.post(
+            "/api/v1/auth/login",
+            json={"username": "OA9002", "password": "oa-pass"},
+        )
+        assert denied.status_code == 401
+        assert len(calls) == before
+
+
+def test_dynamic_limits_take_effect_without_restart(db, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    monkeypatch.setattr(settings, "max_companies_per_project", 20)
+    monkeypatch.setattr(settings, "max_documents_per_target", 30)
+
+    with TestClient(app) as client:
+        headers = _login(client)
+        project = client.post(
+            "/api/v1/projects",
+            headers=headers,
+            json={"project_name": "动态限额项目", "project_code": "DYN-LIMIT"},
+        )
+        assert project.status_code == 201, project.text
+        project_id = project.json()["id"]
+
+        assert client.get(
+            f"/api/v1/projects/{project_id}/companies", headers=headers
+        ).json()["limit"] == 20
+        assert client.get("/api/v1/upload-config", headers=headers).json()[
+            "max_documents_per_target"
+        ] == 30
+
+        updated = client.post(
+            "/api/v1/system/rules/versions",
+            headers=headers,
+            json={
+                "dimension": "limits",
+                "params": {
+                    "max_companies_per_project": 2,
+                    "max_documents_per_target": 1,
+                },
+                "change_reason": "动态调整业务限额",
+                "activate": True,
+                "confirmed": True,
+            },
+        )
+        assert updated.status_code == 201, updated.text
+
+        assert client.get(
+            f"/api/v1/projects/{project_id}/companies", headers=headers
+        ).json()["limit"] == 2
+        assert client.get("/api/v1/upload-config", headers=headers).json()[
+            "max_documents_per_target"
+        ] == 1
+
+        for index in range(2):
+            created = client.post(
+                f"/api/v1/projects/{project_id}/companies",
+                headers=headers,
+                json={
+                    "company_name": f"限额企业{index}",
+                    "credit_code_type": "other",
+                },
+            )
+            assert created.status_code == 201, created.text
+        blocked = client.post(
+            f"/api/v1/projects/{project_id}/companies",
+            headers=headers,
+            json={"company_name": "超额企业", "credit_code_type": "other"},
+        )
+        assert blocked.status_code == 400
+        assert "最多支持 2 家" in blocked.json()["detail"]
+
+
+def test_oa_connection_test_endpoint_reports_result_and_audits(db, monkeypatch):
+    from urllib.error import URLError
+
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from app.models import AuditLog
+    from app.services import oa_auth
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout=5):
+        assert timeout == 5
+        if "oa.bad" in request.full_url:
+            raise URLError("connection refused")
+        return FakeResponse()
+
+    monkeypatch.setattr(oa_auth.urllib.request, "urlopen", fake_urlopen)
+
+    with TestClient(app) as client:
+        headers = _login(client)
+        ok = client.post(
+            "/api/v1/system/oa/test",
+            headers=headers,
+            json={"oa_base_url": "http://oa.good:8000"},
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["ok"] is True
+        assert "HTTP 200" in ok.json()["message"]
+
+        failed = client.post(
+            "/api/v1/system/oa/test",
+            headers=headers,
+            json={"oa_base_url": "http://oa.bad:8000"},
+        )
+        assert failed.status_code == 200, failed.text
+        assert failed.json()["ok"] is False
+
+        invalid = client.post(
+            "/api/v1/system/oa/test",
+            headers=headers,
+            json={"oa_base_url": "oa.good:8000"},
+        )
+        assert invalid.status_code == 200, invalid.text
+        assert invalid.json()["ok"] is False
+
+    logs = list(
+        db.scalars(
+            select(AuditLog)
+            .where(AuditLog.entity_type == "detection_rule_version", AuditLog.entity_id == "oa")
+            .order_by(AuditLog.created_at)
+        )
+    )
+    assert len(logs) >= 2
+    assert logs[-1].payload.get("action") == "oa_connection_test"
+    assert logs[-1].payload.get("result") == "failed"

@@ -4,7 +4,6 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_company, get_current_user, get_project
 from app.api.serializers import file_payload
-from app.core.config import settings
 from app.db.session import get_db
 from app.models import OriginalFile, User
 from app.models.enums import FileKind
@@ -15,6 +14,7 @@ from app.services import (
     file_service,
     logical_document_service,
     project_service,
+    rule_service,
 )
 
 router = APIRouter(tags=["companies"])
@@ -53,7 +53,7 @@ def list_companies(
             for company in companies
         ],
         "total": len(companies),
-        "limit": settings.max_companies_per_project,
+        "limit": rule_service.active_limits_config(db)["max_companies_per_project"],
     }
 
 

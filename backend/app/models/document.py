@@ -1,7 +1,7 @@
-from sqlalchemy import JSON, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Float, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, LONG_TEXT
 from app.models.enums import ExtractionMethod, PageStatus
 
 
@@ -19,7 +19,7 @@ class DocumentPage(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     parse_status: Mapped[str] = mapped_column(
         String(16), nullable=False, default=PageStatus.SUCCESS.value
     )
-    page_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    page_text: Mapped[str | None] = mapped_column(LONG_TEXT, nullable=True)
     page_width: Mapped[float | None] = mapped_column(Float, nullable=True)
     page_height: Mapped[float | None] = mapped_column(Float, nullable=True)
     note: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -43,8 +43,8 @@ class DocumentBlock(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     block_index: Mapped[int] = mapped_column(Integer, nullable=False)
     block_type: Mapped[str] = mapped_column(String(32), nullable=False, default="paragraph")
-    content: Mapped[str] = mapped_column(Text, nullable=False)
-    normalized_content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    content: Mapped[str] = mapped_column(LONG_TEXT, nullable=False)
+    normalized_content: Mapped[str] = mapped_column(LONG_TEXT, nullable=False, default="")
     start_offset: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     end_offset: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     bbox: Mapped[dict | None] = mapped_column(JSON, nullable=True)

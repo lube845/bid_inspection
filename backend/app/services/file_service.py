@@ -369,14 +369,17 @@ async def upload_files(
             )
         ) or 0
         total = existing + len(staged)
-        if total > settings.max_documents_per_target:
+        document_limit = int(
+            rule_service.active_limits_config(db)["max_documents_per_target"]
+        )
+        if total > document_limit:
             raise FileBatchError(
                 [
                     {
                         "file_name": "本次上传",
                         "reason": (
                             f"{'招标文件' if company is None else '该公司的标书'}最多 "
-                            f"{settings.max_documents_per_target} 份（已有 {existing} 份，"
+                            f"{document_limit} 份（已有 {existing} 份，"
                             f"本次 {len(staged)} 份，共 {total} 份），请先删除部分文件再上传"
                         ),
                     }

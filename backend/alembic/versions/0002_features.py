@@ -9,6 +9,16 @@ from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
+
+LONG_TEXT = sa.Text().with_variant(mysql.LONGTEXT(), "mysql")
+
+
+def _json_empty_default():
+    """MySQL 8 的 JSON 列不接受字面量 DEFAULT，需使用表达式默认值。"""
+    if op.get_bind().dialect.name == "mysql":
+        return sa.text("(JSON_OBJECT())")
+    return sa.text("'{}'")
 
 
 revision: str = "0002_features"
@@ -22,7 +32,7 @@ def upgrade() -> None:
     op.create_table('template_fragment',
     sa.Column('scope', sa.String(length=16), nullable=False),
     sa.Column('project_id', sa.String(length=36), nullable=True),
-    sa.Column('normalized_text', sa.Text(), nullable=False),
+    sa.Column('normalized_text', LONG_TEXT, nullable=False),
     sa.Column('content_hash', sa.String(length=64), nullable=False),
     sa.Column('shingle_size', sa.Integer(), nullable=False),
     sa.Column('shingle_hashes', sa.JSON(), nullable=False),
@@ -33,7 +43,7 @@ def upgrade() -> None:
     sa.Column('created_by', sa.String(length=36), nullable=True),
     sa.Column('revoked_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('revoked_by', sa.String(length=36), nullable=True),
-    sa.Column('revoke_reason', sa.Text(), nullable=True),
+    sa.Column('revoke_reason', LONG_TEXT, nullable=True),
     sa.Column('hit_count', sa.Integer(), nullable=False),
     sa.Column('last_hit_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('id', sa.String(length=36), nullable=False),
@@ -52,7 +62,7 @@ def upgrade() -> None:
     sa.Column('amount', sa.Numeric(precision=18, scale=2), nullable=False),
     sa.Column('amount_upper', sa.String(length=128), nullable=True),
     sa.Column('currency', sa.String(length=8), nullable=False),
-    sa.Column('raw_text', sa.Text(), nullable=False),
+    sa.Column('raw_text', LONG_TEXT, nullable=False),
     sa.Column('source_kind', sa.String(length=16), nullable=False),
     sa.Column('source_ref', sa.JSON(), nullable=False),
     sa.Column('version_no', sa.Integer(), nullable=False),
@@ -73,7 +83,7 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_price_quote_project_id'), ['project_id'], unique=False)
 
     with op.batch_alter_table('analysis_task', schema=None) as batch_op:
-        batch_op.add_column(sa.Column('template_snapshot', sa.JSON(), nullable=False, server_default=sa.text("'{}'")))
+        batch_op.add_column(sa.Column('template_snapshot', sa.JSON(), nullable=False, server_default=_json_empty_default()))
 
     with op.batch_alter_table('comparison_evidence', schema=None) as batch_op:
         batch_op.add_column(sa.Column('cluster_id', sa.String(length=64), nullable=True))

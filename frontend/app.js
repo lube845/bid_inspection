@@ -4653,6 +4653,13 @@ const RULE_PARAM_GROUPS = {
     { title: "生成参数", keys: ["llm_reasoning_effort", "llm_timeout_seconds", "llm_temperature"] },
     { title: "合规审查提示词", keys: ["llm_extract_prompt", "llm_review_prompt"] },
   ],
+  oa: [
+    { title: "行内 OA 登录", keys: ["oa_base_url", "oa_secret_key", "oa_api_identifier"] },
+    { title: "令牌与时钟", keys: ["oa_token_expire_minutes", "oa_time_offset_seconds"] },
+  ],
+  limits: [
+    { title: "业务限额", keys: ["max_companies_per_project", "max_documents_per_target"] },
+  ],
 };
 
 /* 参数说明：规则页只解释「这个参数管什么」，具体口径见各维度文档 */
@@ -4714,6 +4721,13 @@ const RULE_PARAM_HINTS = {
   llm_temperature: "采样温度（越低越稳定）",
   llm_extract_prompt: "从招标文件抽取实质性审查项的 System Prompt；留空保存时自动回退系统默认",
   llm_review_prompt: "逐条核验投标响应是否符合的 System Prompt；留空保存时自动回退系统默认",
+  oa_base_url: "行内泛微 OA 地址（http:// 或 https:// 开头）；留空回退 .env 默认值，未配置则不启用",
+  oa_secret_key: "OA 接口密钥；留空保存时保留当前已配置的密钥",
+  oa_api_identifier: "OA 接口标识（按行内 OA 要求填写）",
+  oa_token_expire_minutes: "OA 登录令牌有效期（分钟，1～1440）",
+  oa_time_offset_seconds: "OA 服务器与本地时钟偏移补偿（秒，-3600～3600）",
+  max_companies_per_project: "单个项目可添加的投标企业数量上限（2～200）",
+  max_documents_per_target: "单个招标文件或每家企业标书的文档份数上限（1～200）",
 };
 
 /* 参数在编辑表单里的呈现方式 */
@@ -4741,6 +4755,11 @@ const RULE_PARAM_KINDS = {
   llm_temperature: "number",
   llm_extract_prompt: "textarea",
   llm_review_prompt: "textarea",
+  oa_secret_key: "secret",
+  oa_token_expire_minutes: "number",
+  oa_time_offset_seconds: "number",
+  max_companies_per_project: "number",
+  max_documents_per_target: "number",
 };
 
 const SEMANTIC_PROVIDER_OPTIONS = [
@@ -4851,6 +4870,13 @@ function ruleParamLabel(key) {
     llm_temperature: "采样温度",
     llm_extract_prompt: "招标条款提取 Prompt",
     llm_review_prompt: "合规偏离核验 Prompt",
+    oa_base_url: "OA 地址",
+    oa_secret_key: "OA 接口密钥",
+    oa_api_identifier: "OA 接口标识",
+    oa_token_expire_minutes: "令牌有效期（分钟）",
+    oa_time_offset_seconds: "时间偏移（秒）",
+    max_companies_per_project: "单项目投标企业上限",
+    max_documents_per_target: "单目标文档份数上限",
   }[key] || key;
 }
 
@@ -4876,7 +4902,7 @@ function ruleParamCell(key, value) {
 
 /* 敏感参数在清单里只显示「已配置 / 未配置」，不显示真实值 */
 function ruleParamDisplay(key, value) {
-  if (key === "baidu_api_key" || key === "baidu_secret_key" || key === "semantic_api_key" || key === "ocr_api_token" || key === "llm_api_key") {
+  if (key === "baidu_api_key" || key === "baidu_secret_key" || key === "semantic_api_key" || key === "ocr_api_token" || key === "llm_api_key" || key === "oa_secret_key") {
     return String(value || "").trim() ? "已配置" : "未配置";
   }
   if (key === "semantic_provider") {
@@ -4938,6 +4964,10 @@ const RULE_PARAM_BOUND = {
   semantic_timeout_seconds: { min: 1, max: 600, step: 1 },
   llm_timeout_seconds: { min: 5, max: 300, step: 1 },
   llm_temperature: { min: 0, max: 1, step: 0.01 },
+  oa_token_expire_minutes: { min: 1, max: 1440, step: 1 },
+  oa_time_offset_seconds: { min: -3600, max: 3600, step: 1 },
+  max_companies_per_project: { min: 2, max: 200, step: 1 },
+  max_documents_per_target: { min: 1, max: 200, step: 1 },
 };
 
 function ruleParamBound(key, value) {
@@ -5033,6 +5063,16 @@ async function renderSystemRules(container) {
       ${isAdmin ? `<button type="button" class="btn small" id="llm-test">${icon("refresh")}测试连接</button>` : ""}
     </div>` : "";
 
+  const oaEnabled = /^https?:\/\//i.test(String(params.oa_base_url || "").trim());
+  const oaPanel = systemRuleDim === "oa" ? `
+    <div class="rule-ocr-bar">
+      <span class="small">OA 登录 <strong>${oaEnabled ? "已启用" : "未启用"}</strong></span>
+      <span class="small muted">地址 ${esc(params.oa_base_url || "未配置")}</span>
+      <span class="spacer"></span>
+      <span class="small muted">密钥 ${params.oa_secret_key ? "已配置" : "未配置"}</span>
+      ${isAdmin ? `<button type="button" class="btn small" id="oa-test">${icon("refresh")}测试连接</button>` : ""}
+    </div>` : "";
+
   const historyRows = history.map((version) => {
     const changed = (version.changed || []).map((item) => `
       <tr><td>${esc(ruleParamLabel(item.key))}</td>
@@ -5066,6 +5106,7 @@ async function renderSystemRules(container) {
           ${ocrPanel}
           ${semanticPanel}
           ${llmPanel}
+          ${oaPanel}
           ${groups ? `<div class="rule-groups">${groups}</div>` : `<div class="muted small" style="margin-top:12px">该维度暂无参数。</div>`}
           ${(active && (active.not_enforced_params || []).length) ? `<div class="warn-box small">以下参数在 V1.0 仅记录与展示，尚未接入检测引擎：${esc((active.not_enforced_params || []).map(ruleParamLabel).join("、"))}</div>` : ""}
         </div>
@@ -5192,6 +5233,17 @@ async function renderSystemRules(container) {
       toast(result.message, "success");
     } catch (error) { toast(error.message, "error"); }
   }, "测试中…"));
+
+  const oaTestBtn = $("#oa-test", container);
+  oaTestBtn?.addEventListener("click", () => withBusy(oaTestBtn, async () => {
+    try {
+      const result = await api("/system/oa/test", {
+        method: "POST",
+        body: { oa_base_url: params.oa_base_url || "" },
+      });
+      toast(result.message, result.ok === false ? "error" : "success");
+    } catch (error) { toast(error.message, "error"); }
+  }, "测试中…"));
 }
 
 /* 编辑表单里的一个参数控件 */
@@ -5221,7 +5273,7 @@ function ruleParamField(key, value, providers, defaults) {
   if (kind === "secret") {
     return `<label class="small">${esc(label)}
       <input type="password" name="param" data-param="${esc(key)}" data-kind="secret" value="" autocomplete="new-password"
-        placeholder="${value ? "已配置，留空表示不修改" : "请输入 API Key / 凭据"}">
+        placeholder="${value ? "已配置，留空表示不修改" : (key === "oa_secret_key" ? "请输入 OA 接口密钥" : "请输入 API Key / 凭据")}">
       <span class="field-hint">${esc(hint)}${value ? " · 已配置，留空表示不修改" : ""}
         <button type="button" class="link-btn" data-clear-secret>清除</button>
       </span>

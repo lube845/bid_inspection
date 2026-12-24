@@ -1,9 +1,9 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utcnow
+from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utcnow, LONG_TEXT
 
 
 class ReviewRecord(Base, UUIDPrimaryKeyMixin):
@@ -18,7 +18,7 @@ class ReviewRecord(Base, UUIDPrimaryKeyMixin):
     reviewer_name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     old_status: Mapped[str] = mapped_column(String(16), nullable=False)
     new_status: Mapped[str] = mapped_column(String(16), nullable=False)
-    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    comment: Mapped[str | None] = mapped_column(LONG_TEXT, nullable=True)
     # 「排除并记为模板」时记录本次学习到的片段，便于追溯
     template_fragment_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

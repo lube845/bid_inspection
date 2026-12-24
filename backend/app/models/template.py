@@ -16,11 +16,10 @@ from sqlalchemy import (
     Float,
     Integer,
     String,
-    Text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, LONG_TEXT
 
 
 class TemplateFragment(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -29,7 +28,7 @@ class TemplateFragment(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # project：只对本项目生效；global：全系统生效（需管理员）
     scope: Mapped[str] = mapped_column(String(16), nullable=False, default="project", index=True)
     project_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
-    normalized_text: Mapped[str] = mapped_column(Text, nullable=False)
+    normalized_text: Mapped[str] = mapped_column(LONG_TEXT, nullable=False)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     shingle_size: Mapped[int] = mapped_column(Integer, nullable=False)
     shingle_hashes: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
@@ -40,6 +39,6 @@ class TemplateFragment(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    revoke_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    revoke_reason: Mapped[str | None] = mapped_column(LONG_TEXT, nullable=True)
     hit_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_hit_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

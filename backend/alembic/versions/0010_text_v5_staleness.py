@@ -22,6 +22,13 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _json_empty_default():
+    """MySQL 8 的 JSON 列不接受字面量 DEFAULT，需使用表达式默认值。"""
+    if op.get_bind().dialect.name == "mysql":
+        return sa.text("(JSON_OBJECT())")
+    return sa.text("'{}'")
+
+
 def upgrade() -> None:
     with op.batch_alter_table("analysis_task", schema=None) as batch_op:
         batch_op.add_column(
@@ -29,7 +36,7 @@ def upgrade() -> None:
                 "input_snapshot",
                 sa.JSON(),
                 nullable=False,
-                server_default=sa.text("'{}'"),
+                server_default=_json_empty_default(),
             )
         )
     with op.batch_alter_table("comparison_pair", schema=None) as batch_op:

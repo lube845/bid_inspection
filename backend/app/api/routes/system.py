@@ -13,6 +13,7 @@ from app.models import User
 from app.models.enums import UserRole
 from app.schemas.system import (
     LLMConnectionTest,
+    OaConnectionTest,
     OCRConnectionTest,
     PasswordReset,
     RuleVersionActivate,
@@ -26,6 +27,7 @@ from app.schemas.system import (
 from app.services import (
     audit,
     llm,
+    oa_auth,
     ocr,
     rule_service,
     semantic,
@@ -301,6 +303,40 @@ def test_llm_connection(
         "reply_preview": preview,
         "latency_ms": latency_ms,
     }
+
+
+@router.post("/oa/test")
+def test_oa_connection(
+    payload: OaConnectionTest | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict:
+    """测试行内 OA 地址连通性（管理员）。
+
+    支持请求体覆盖 OA 地址，否则使用当前生效的「行内 OA 登录」配置。
+    只做一次轻量 HTTP 探测（5 秒超时），不校验账号密码，不改动规则版本。
+    """
+    options = payload or OaConnectionTest()
+    config = rule_service.active_oa_config(db)
+    base_url = options.oa_base_url.strip() or str(config.get("oa_base_url") or "").strip()
+
+    ok, message = oa_auth.probe_connection(base_url, timeout=5)
+    audit.log_audit(
+        db,
+        "rule.update",
+        "detection_rule_version",
+        "oa",
+        user,
+        {
+            "action": "oa_connection_test",
+            "base_url": _safe_endpoint(base_url),
+            "detail": message,
+        },
+        result="success" if ok else "failed",
+        entity_name="行内 OA 连通性测试",
+    )
+    db.commit()
+    return {"ok": ok, "message": message}
 
 
 @router.post("/rules/versions", status_code=201)

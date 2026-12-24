@@ -498,7 +498,7 @@ def test_known_oa_user_login_failure_and_disabled(db, monkeypatch):
     assert disabled.json()["detail"] == "账号已停用，请联系管理员"
 
 
-def test_unknown_account_when_oa_disabled(monkeypatch):
+def test_unknown_account_when_oa_disabled(db, monkeypatch):
     from app.main import app
 
     monkeypatch.setattr(settings, "oa_base_url", "")

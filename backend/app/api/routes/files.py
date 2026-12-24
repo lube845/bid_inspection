@@ -10,7 +10,7 @@ from app.core.config import settings
 from app.db.session import get_db
 from app.models import Company, DocumentPage, OriginalFile, User
 from app.models.enums import FileKind, FileParseStatus
-from app.services import access_service, audit, bulk_import_service, file_service
+from app.services import access_service, audit, bulk_import_service, file_service, rule_service
 from app.storage import get_storage
 from app.workers import dispatch
 
@@ -35,8 +35,9 @@ def _get_file(db: Session, file_id: str, user: User, role: str = access_service.
 
 
 @router.get("/upload-config")
-def upload_config() -> dict:
+def upload_config(db: Session = Depends(get_db)) -> dict:
     """前端据此显示上限文案、按批次拆分上传，避免两边各写一份常量。"""
+    limits = rule_service.active_limits_config(db)
     return {
         "max_file_mb": settings.max_upload_size_mb,
         "max_archive_mb": settings.max_archive_mb,
@@ -46,7 +47,7 @@ def upload_config() -> dict:
         "max_archive_compression_ratio": settings.max_archive_compression_ratio,
         "max_archive_entries": settings.max_archive_entries,
         "max_batch_mb": settings.effective_max_batch_mb,
-        "max_documents_per_target": settings.max_documents_per_target,
+        "max_documents_per_target": limits["max_documents_per_target"],
         "allowed_extensions": sorted(settings.allowed_extensions),
         "archive_extensions": sorted(settings.archive_extension_set),
     }

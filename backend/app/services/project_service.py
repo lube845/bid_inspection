@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.models import (
     AnalysisTask,
     AuditLog,
@@ -12,6 +11,7 @@ from app.models import (
     OriginalFile,
     Project,
 )
+from app.services import rule_service
 from app.models.enums import (
     CompanyStatus,
     FileKind,
@@ -162,7 +162,7 @@ def project_stats(db: Session, project: Project) -> dict:
 
     return {
         "company_count": len(companies),
-        "company_limit": settings.max_companies_per_project,
+        "company_limit": rule_service.active_limits_config(db)["max_companies_per_project"],
         "file_count": len(bid_files),
         "parsed_file_count": len(parsed_files),
         "analyzable_company_count": len(analyzable_companies),

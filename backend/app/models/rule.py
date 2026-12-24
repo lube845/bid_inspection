@@ -1,9 +1,9 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, Integer, String, Text
+from sqlalchemy import JSON, DateTime, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, LONG_TEXT
 from app.models.enums import RuleStatus
 
 
@@ -29,7 +29,7 @@ class DetectionRuleVersion(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     params: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     # 修改前内容（新建时取当前生效版本的内容）
     previous_params: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-    change_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    change_reason: Mapped[str | None] = mapped_column(LONG_TEXT, nullable=True)
     # 本版本取代的版本 id
     supersedes_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)

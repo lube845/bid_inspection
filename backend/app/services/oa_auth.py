@@ -144,3 +144,28 @@ def oa_login_with_password(
     if user_info is None:
         return False, None, "登录成功但无法获取员工信息，请联系管理员"
     return True, user_info, "登录成功"
+
+
+def probe_connection(base_url: str | None = None, *, timeout: int = 5) -> tuple[bool, str]:
+    """轻量探测 OA 地址是否可连通。
+
+    只发起一次 GET 请求，只要收到 HTTP 响应（包括 401 / 404 等业务状态码）
+    就认为网络可达；连接拒绝、DNS 失败或超时返回失败原因。
+    """
+    resolved_base = _resolve_base_url(base_url)
+    if not resolved_base:
+        return False, "未配置 OA 地址"
+    if not resolved_base.lower().startswith(("http://", "https://")):
+        return False, "OA 地址必须以 http:// 或 https:// 开头"
+    request = urllib.request.Request(url=resolved_base, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200) or 200
+    except urllib.error.HTTPError as exc:
+        status = exc.code or 0
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", None) or exc
+        return False, f"无法连接 OA 地址：{reason}"
+    if status >= 500:
+        return False, f"OA 地址返回服务端错误（HTTP {status}）"
+    return True, f"OA 地址可连通（HTTP {status}）"

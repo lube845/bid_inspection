@@ -20,12 +20,11 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
-    Text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, LONG_TEXT
 
 
 class PriceItem(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -89,7 +88,7 @@ class PriceQuote(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     amount_upper: Mapped[str | None] = mapped_column(String(128), nullable=True)
     currency: Mapped[str] = mapped_column(String(8), nullable=False, default="CNY")
     # 导入原文行 / 手工备注
-    raw_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    raw_text: Mapped[str] = mapped_column(LONG_TEXT, nullable=False, default="")
     # manual | import | auto（人工权威值优先于自动识别；自动写入不记人工审计）
     source_kind: Mapped[str] = mapped_column(String(16), nullable=False, default="manual")
     # 批次号、表格行号，以及可选的文件/页码定位

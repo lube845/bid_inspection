@@ -12,7 +12,7 @@ from app.db.session import get_db
 from app.models import User
 from app.models.enums import UserRole
 from app.schemas.common import LoginRequest, PasswordChange, TokenResponse
-from app.services import audit, oa_auth, rate_limit
+from app.services import audit, oa_auth, rate_limit, rule_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -60,6 +60,9 @@ def _authenticate(db: Session, account: str, password: str) -> User:
     account = (account or "").strip()
     if not account:
         raise HTTPException(status_code=401, detail="账号或密码错误")
+    oa_config = rule_service.active_oa_config(db)
+    oa_enabled = rule_service.is_oa_auth_enabled(oa_config)
+    oa_base_url = oa_config.get("oa_base_url") or ""
     user = db.scalars(select(User).where(User.employee_no == account)).first()
     if user is None:
         user = db.scalars(
@@ -68,10 +71,10 @@ def _authenticate(db: Session, account: str, password: str) -> User:
 
     if user is not None:
         if user.auth_source == "oa":
-            if not settings.oa_auth_enabled:
+            if not oa_enabled:
                 raise HTTPException(status_code=401, detail="当前环境未启用 OA 登录")
             ok, oa_info, message = oa_auth.oa_login_with_password(
-                user.employee_no or account, password
+                user.employee_no or account, password, base_url=oa_base_url
             )
             if not ok or oa_info is None:
                 raise HTTPException(
@@ -89,9 +92,11 @@ def _authenticate(db: Session, account: str, password: str) -> User:
             raise HTTPException(status_code=401, detail="账号已停用，请联系管理员")
         return user
 
-    if not settings.oa_auth_enabled:
+    if not oa_enabled:
         raise HTTPException(status_code=401, detail="账号或密码错误")
-    ok, oa_info, message = oa_auth.oa_login_with_password(account, password)
+    ok, oa_info, message = oa_auth.oa_login_with_password(
+        account, password, base_url=oa_base_url
+    )
     if not ok or oa_info is None:
         raise HTTPException(status_code=401, detail=message or "账号或密码错误")
 
@@ -238,9 +243,14 @@ def _token_response(user: User, password: str | None = None) -> TokenResponse:
 
 
 @router.get("/config")
-def auth_config() -> dict:
-    """公开登录配置：前端据此决定是否展示 OA 登录提示，不泄露任何凭据。"""
-    return {"oa_auth_enabled": settings.oa_auth_enabled}
+def auth_config(db: Session = Depends(get_db)) -> dict:
+    """公开登录配置：前端据此决定是否展示 OA 登录提示，不泄露任何凭据。
+
+    OA 登录开关优先读取系统配置中当前生效的「行内 OA 登录」规则，未配置时
+    回落到 .env 部署默认值，因此后台修改后无需重启即可生效。
+    """
+    config = rule_service.active_oa_config(db)
+    return {"oa_auth_enabled": rule_service.is_oa_auth_enabled(config)}
 
 
 @router.post("/login", response_model=TokenResponse)

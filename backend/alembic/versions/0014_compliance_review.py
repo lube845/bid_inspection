@@ -12,6 +12,9 @@ from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
+
+LONG_TEXT = sa.Text().with_variant(mysql.LONGTEXT(), "mysql")
 
 
 revision: str = "0014_compliance_review"
@@ -36,7 +39,7 @@ def upgrade() -> None:
             sa.Column("source", sa.String(length=32), nullable=False),
             sa.Column("check_kind", sa.String(length=32), nullable=False),
             sa.Column("config_json", sa.JSON(), nullable=True),
-            sa.Column("tender_requirement", sa.Text(), nullable=False),
+            sa.Column("tender_requirement", LONG_TEXT, nullable=False),
             sa.Column("tender_source", sa.JSON(), nullable=True),
             sa.Column("sort_order", sa.Integer(), nullable=False),
             sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
@@ -61,7 +64,7 @@ def upgrade() -> None:
             sa.Column("bid_source", sa.JSON(), nullable=True),
             sa.Column("evidence_json", sa.JSON(), nullable=True),
             sa.Column("manual_status", sa.String(length=16), nullable=True),
-            sa.Column("manual_note", sa.Text(), nullable=False),
+            sa.Column("manual_note", LONG_TEXT, nullable=False),
             sa.Column("reviewed_by", sa.String(length=36), nullable=True),
             sa.Column("reviewed_at", sa.DateTime(timezone=True), nullable=True),
             sa.Column("evaluated_at", sa.DateTime(timezone=True), nullable=True),

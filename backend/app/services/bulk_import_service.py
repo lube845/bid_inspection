@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models import Company, OriginalFile, Project, User
 from app.models.enums import CompanyStatus, FileKind
-from app.services import audit, file_service, project_service
+from app.services import audit, file_service, project_service, rule_service
 from app.services.archive import (
     ArchiveError,
     ArchiveResult,
@@ -111,7 +111,7 @@ def preview(db: Session, project: Project, result: ArchiveResult) -> dict:
         "companies": companies,
         "skipped": result.skipped,
         "total_files": len(result.documents) + len(result.skipped),
-        "company_limit": settings.max_companies_per_project,
+        "company_limit": rule_service.active_limits_config(db)["max_companies_per_project"],
     }
 
 
@@ -236,10 +236,13 @@ def import_archive(
         )
         or 0
     )
+    limits = rule_service.active_limits_config(db)
+    company_limit = int(limits["max_companies_per_project"])
+    document_limit = int(limits["max_documents_per_target"])
     new_names = [name for name in resolved if name not in existing]
-    if current_total + len(new_names) > settings.max_companies_per_project:
+    if current_total + len(new_names) > company_limit:
         raise BulkImportError(
-            f"项目企业数量将超过上限 {settings.max_companies_per_project} 家"
+            f"项目企业数量将超过上限 {company_limit} 家"
             f"（已有 {current_total} 家，本次新增 {len(new_names)} 家）"
         )
 
@@ -249,10 +252,10 @@ def import_archive(
     for name in resolved:
         company_id = existing.get(name)
         already = existing_file_counts.get(company_id, 0) if company_id else 0
-        if already + len(resolved[name]) > settings.max_documents_per_target:
+        if already + len(resolved[name]) > document_limit:
             raise BulkImportError(
                 f"企业「{name}」的投标文件将超过 "
-                f"{settings.max_documents_per_target} 份上限"
+                f"{document_limit} 份上限"
                 f"（已有 {already} 份，本次 {len(resolved[name])} 份）"
             )
 

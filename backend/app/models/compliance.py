@@ -15,12 +15,11 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
-    Text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, LONG_TEXT
 
 
 class ComplianceRule(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -51,7 +50,7 @@ class ComplianceRule(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         String(32), nullable=False, default="keyword_presence"
     )
     config_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    tender_requirement: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    tender_requirement: Mapped[str] = mapped_column(LONG_TEXT, nullable=False, default="")
     # {"file_id", "file_name", "page_index"}
     tender_source: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -83,7 +82,7 @@ class ComplianceResult(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     bid_source: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     evidence_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     manual_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    manual_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    manual_note: Mapped[str] = mapped_column(LONG_TEXT, nullable=False, default="")
     reviewed_by: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("app_user.id"), nullable=True
     )

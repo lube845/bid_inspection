@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 class RuleVersionCreate(BaseModel):
     """新建检测规则版本。"""
 
-    dimension: str = Field(pattern="^(text|personnel|price|ocr|semantic|llm)$")
+    dimension: str = Field(pattern="^(text|personnel|price|ocr|semantic|llm|oa|limits)$")
     params: dict = Field(default_factory=dict)
     change_reason: str = Field(min_length=1, max_length=500)
     # 立即生效需要同时给出 activate 与 confirmed（生效确认）
@@ -48,6 +48,12 @@ class LLMConnectionTest(BaseModel):
     reasoning_effort: str | None = None
     timeout_seconds: int | None = Field(default=None, ge=5, le=300)
     temperature: float | None = Field(default=None, ge=0, le=1)
+
+
+class OaConnectionTest(BaseModel):
+    """行内 OA 连通性测试。字段为空时使用当前生效的「行内 OA 登录」配置。"""
+
+    oa_base_url: str = Field(default="", max_length=1000)
 
 
 class RuleVersionActivate(BaseModel):

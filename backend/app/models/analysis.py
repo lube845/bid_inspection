@@ -7,12 +7,11 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
-    Text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utcnow
+from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utcnow, LONG_TEXT
 from app.models.enums import PairStatus, RiskLevel, TaskStatus
 
 
@@ -40,7 +39,7 @@ class AnalysisTask(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(LONG_TEXT, nullable=True)
 
     project = relationship("Project", back_populates="tasks")
     pairs = relationship(
@@ -62,7 +61,7 @@ class AnalysisTaskLog(Base, UUIDPrimaryKeyMixin):
         String(36), ForeignKey("analysis_task.id", ondelete="CASCADE"), nullable=False, index=True
     )
     level: Mapped[str] = mapped_column(String(16), nullable=False, default="info")
-    message: Mapped[str] = mapped_column(Text, nullable=False)
+    message: Mapped[str] = mapped_column(LONG_TEXT, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
@@ -119,7 +118,7 @@ class ComparisonPair(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default=PairStatus.PENDING.value
     )
-    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(LONG_TEXT, nullable=True)
 
     task = relationship("AnalysisTask", back_populates="pairs")
     evidences = relationship(
@@ -176,7 +175,7 @@ class AnalysisPairResult(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     dimension: Mapped[str] = mapped_column(String(16), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     metrics: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-    message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    message: Mapped[str | None] = mapped_column(LONG_TEXT, nullable=True)
     algorithm_version: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

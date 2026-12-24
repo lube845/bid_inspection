@@ -1,9 +1,9 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utcnow
+from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utcnow, LONG_TEXT
 from app.models.enums import FileKind, FileParseStatus
 
 
@@ -37,7 +37,7 @@ class OriginalFile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     parse_status: Mapped[str] = mapped_column(
         String(32), nullable=False, default=FileParseStatus.PENDING.value, index=True
     )
-    parse_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parse_message: Mapped[str | None] = mapped_column(LONG_TEXT, nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
     superseded_by_id: Mapped[str | None] = mapped_column(String(36), nullable=True)

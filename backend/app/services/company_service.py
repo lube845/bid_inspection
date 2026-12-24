@@ -1,11 +1,10 @@
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.models import Company, Project, User
 from app.models.base import utcnow
 from app.models.enums import CompanyStatus, TaskStatus
-from app.services import audit, project_service
+from app.services import audit, project_service, rule_service
 from app.utils.credit_code import credit_code_error, normalize_credit_code
 
 
@@ -33,8 +32,9 @@ def create_company(
         .select_from(Company)
         .where(Company.project_id == project.id, Company.deleted_at.is_(None))
     ) or 0
-    if count >= settings.max_companies_per_project:
-        raise CompanyError(f"当前项目最多支持 {settings.max_companies_per_project} 家投标企业")
+    company_limit = rule_service.active_limits_config(db)["max_companies_per_project"]
+    if count >= company_limit:
+        raise CompanyError(f"当前项目最多支持 {company_limit} 家投标企业")
     duplicate = db.scalar(
         select(Company.id).where(
             Company.project_id == project.id,

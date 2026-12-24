@@ -1,7 +1,7 @@
-from sqlalchemy import JSON, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, LONG_TEXT
 from app.models.enums import ReviewStatus, RiskLevel
 
 
@@ -27,7 +27,7 @@ class ComparisonEvidence(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     severity: Mapped[str] = mapped_column(
         String(16), nullable=False, default=RiskLevel.LOW.value
     )
-    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    summary: Mapped[str] = mapped_column(LONG_TEXT, nullable=False, default="")
     evidence_data: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     source_a: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     source_b: Mapped[dict | None] = mapped_column(JSON, nullable=True)
