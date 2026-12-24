@@ -1,7 +1,7 @@
 """Alembic 运行环境.
 
-数据库地址统一从 ``app.core.config.settings.database_url`` 读取：
-容器里是 Postgres，测试里是 SQLite，二者用同一套迁移脚本。
+数据库地址统一从 ``app.core.db_config.get_effective_database_url()`` 读取：
+支持页面保存的覆盖配置与 .env 默认值，容器里是 Postgres/MySQL，测试里是 SQLite。
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from app.core.config import settings
+from app.core.db_config import get_effective_database_url
 from app.models import Base
 
 config = context.config
@@ -31,7 +31,7 @@ def _database_url() -> str:
     ConfigParser 会把 % 当插值语法，URL 里的 % 需要转义。
     """
     configured = config.get_main_option("sqlalchemy.url", None)
-    url = configured or settings.database_url
+    url = configured or get_effective_database_url()
     return url.replace("%", "%%")
 
 

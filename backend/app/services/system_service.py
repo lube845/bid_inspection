@@ -71,6 +71,7 @@ ACTION_LABELS = {
     "user.oa_provision": "OA 首次登录自动建号",
     "system.recover_stale_tasks": "回收僵尸任务",
     "system.storage_cleanup": "清理孤儿文件",
+    "system.database_update": "更新数据库配置",
 }
 
 # 已下线的功能：保留标签只为让历史审计日志仍能显示中文，
@@ -482,6 +483,8 @@ _SENSITIVE_LOG_KEYS = {
     "ocr_api_token",
     "semantic_api_key",
     "llm_api_key",
+    "password",
+    "db_password",
 }
 _SECRET_MASK = "********"
 

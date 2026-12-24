@@ -7,11 +7,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import error_response, parse_date_bound, require_admin
+from app.core import db_config
 from app.core.config import settings
 from app.db.session import get_db
 from app.models import User
 from app.models.enums import UserRole
 from app.schemas.system import (
+    DatabaseConfigUpdate,
+    DatabaseConnectionTest,
+    DatabaseResetRequest,
     LLMConnectionTest,
     OaConnectionTest,
     OCRConnectionTest,
@@ -403,6 +407,225 @@ def activate_rule_version(
     db.commit()
     db.refresh(record)
     return rule_service.version_payload(record)
+
+
+# --------------------------------------------------------------------------- 数据库连接
+
+
+def schedule_process_restart(delay_seconds: float = 0.8) -> None:
+    """延迟重启当前 API 进程（独立函数便于测试替换）。"""
+    db_config.schedule_process_restart(delay_seconds)
+
+
+def _database_record_payload(record: dict, *, source: str) -> dict:
+    """把覆盖配置转换成可安全回传 / 审计的结构（绝不含明文密码）。"""
+    return {
+        "source": source,
+        "db_type": record.get("db_type", ""),
+        "host": record.get("host", ""),
+        "port": record.get("port"),
+        "database": record.get("database", ""),
+        "username": record.get("username", ""),
+        "has_password": bool(record.get("password")),
+        "updated_at": record.get("updated_at"),
+        "can_auto_restart": True,
+    }
+
+
+def _current_database_payload() -> dict:
+    override = db_config.load_db_override()
+    if override is not None:
+        return _database_record_payload(override, source="override")
+    try:
+        parsed = db_config.parse_database_url(db_config.get_effective_database_url())
+    except ValueError:
+        parsed = {
+            "db_type": "",
+            "host": "",
+            "port": None,
+            "database": "",
+            "username": "",
+            "has_password": False,
+        }
+    return {
+        "source": "env",
+        **parsed,
+        "updated_at": None,
+        "can_auto_restart": True,
+    }
+
+
+def _database_target_payload(payload: DatabaseConnectionTest) -> dict:
+    return {
+        "db_type": payload.db_type,
+        "host": payload.host,
+        "port": payload.port,
+        "database": payload.database,
+        "username": payload.username,
+        "has_password": bool(payload.password),
+    }
+
+
+def _audit_database(
+    db: Session,
+    user: User,
+    operation: str,
+    *,
+    before: dict | None = None,
+    after: dict | None = None,
+    result: str = "success",
+    message: str | None = None,
+) -> None:
+    payload = {"action": operation}
+    if message:
+        payload["message"] = message
+    audit.log_audit(
+        db,
+        "system.database_update",
+        "system",
+        None,
+        user,
+        payload,
+        result=result,
+        before=before,
+        after=after,
+        entity_name="数据库配置",
+    )
+    db.commit()
+
+
+@router.get("/database")
+def get_database_config(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict:
+    """当前生效数据库连接信息（管理员）；密码只回传是否已配置。"""
+    payload = _current_database_payload()
+    _audit_database(db, user, "database_view", after=payload)
+    return payload
+
+
+@router.post("/database/test")
+def test_database_config(
+    payload: DatabaseConnectionTest,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict:
+    """测试数据库连接（支持 ******** 密码回退），失败返回 400 与脱敏原因。"""
+    fields = payload.model_dump()
+    target = _database_target_payload(payload)
+    url = ""
+    try:
+        url = db_config.build_url_for_payload(fields)
+        result = db_config.test_database_connection(url)
+    except ValueError as exc:
+        reason = db_config.redact_database_error(str(exc), url) if url else str(exc)
+        _audit_database(
+            db,
+            user,
+            "database_test",
+            after=target,
+            result="failed",
+            message=reason,
+        )
+        raise HTTPException(400, reason) from exc
+    _audit_database(
+        db,
+        user,
+        "database_test",
+        after=target,
+        message=result["message"],
+    )
+    return result
+
+
+@router.put("/database")
+def update_database_config(
+    payload: DatabaseConfigUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict:
+    """保存数据库覆盖配置；连通性通过后才落盘，并按需触发自动重启。"""
+    fields = {
+        "db_type": payload.db_type,
+        "host": payload.host,
+        "port": payload.port,
+        "database": payload.database,
+        "username": payload.username,
+        "password": payload.password,
+    }
+    before = _current_database_payload()
+    url = ""
+    try:
+        url = db_config.build_url_for_payload(fields)
+        db_config.test_database_connection(url)
+        saved = db_config.save_db_override(fields)
+    except ValueError as exc:
+        reason = db_config.redact_database_error(str(exc), url) if url else str(exc)
+        _audit_database(
+            db,
+            user,
+            "database_update",
+            before=before,
+            after=_database_target_payload(payload),
+            result="failed",
+            message=reason,
+        )
+        raise HTTPException(400, reason) from exc
+
+    after = _database_record_payload(saved, source="override")
+    _audit_database(
+        db,
+        user,
+        "database_update",
+        before=before,
+        after=after,
+        message="数据库配置已保存",
+    )
+    restarting = bool(payload.auto_restart)
+    if restarting:
+        schedule_process_restart(0.8)
+    message = (
+        "数据库配置已保存，正在自动重启服务生效…"
+        if restarting
+        else "数据库配置已保存，请手动重启服务生效。"
+    )
+    return {
+        "ok": True,
+        "restarting": restarting,
+        "message": message,
+        "config": after,
+    }
+
+
+@router.delete("/database")
+def reset_database_config(
+    payload: DatabaseResetRequest | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict:
+    """删除页面覆盖配置，恢复使用 .env 默认数据库并按需自动重启。"""
+    options = payload or DatabaseResetRequest()
+    before = _current_database_payload()
+    db_config.clear_db_override()
+    after = _current_database_payload()
+    _audit_database(
+        db,
+        user,
+        "database_reset",
+        before=before,
+        after=after,
+        message="已恢复默认数据库配置",
+    )
+    restarting = bool(options.auto_restart)
+    if restarting:
+        schedule_process_restart(0.8)
+    message = (
+        "已恢复默认数据库配置，正在自动重启服务…"
+        if restarting
+        else "已恢复默认数据库配置，请手动重启服务生效。"
+    )
+    return {"ok": True, "restarting": restarting, "message": message}
 
 
 # --------------------------------------------------------------------------- 操作日志

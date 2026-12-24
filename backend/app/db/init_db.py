@@ -5,6 +5,7 @@ from pathlib import Path
 from sqlalchemy import inspect, select, text
 
 from app.core.config import settings
+from app.core.db_config import get_effective_database_url
 from app.core.security import hash_password
 from app.db.session import SessionLocal, engine
 from app.models import Base, User
@@ -80,7 +81,9 @@ def _alembic_config():
     config = Config(str(ALEMBIC_INI))
     config.set_main_option("script_location", str(BACKEND_ROOT / "alembic"))
     # ConfigParser 的插值语法要求转义 %
-    config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
+    config.set_main_option(
+        "sqlalchemy.url", get_effective_database_url().replace("%", "%%")
+    )
     return config
 
 

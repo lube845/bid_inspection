@@ -4977,6 +4977,201 @@ function ruleParamBound(key, value) {
   return { min: 0, max: magnitude * 100, step: Number.isInteger(value) ? 1 : 0.01 };
 }
 
+function ruleDimButton(item, isCurrent) {
+  const version = item.active;
+  return `<button type="button" class="rule-dim${isCurrent ? " active" : ""}" data-dim="${esc(item.dimension)}" aria-pressed="${isCurrent}">
+      <span class="name">${esc(item.label)}</span>
+      <span class="meta">${version ? `v${num(version.version_no)} · ${esc(version.status_label)}` : "未配置"}</span>
+    </button>`;
+}
+
+function databaseDimButton(isCurrent) {
+  return `<button type="button" class="rule-dim${isCurrent ? " active" : ""}" data-dim="database" aria-pressed="${isCurrent}">
+      <span class="name">数据库连接</span>
+      <span class="meta">${isCurrent ? "连接与自动重启" : "连接配置"}</span>
+    </button>`;
+}
+
+function bindSystemDimNav(container) {
+  $$("[data-dim]", container).forEach((button) => button.addEventListener("click", () => {
+    systemRuleDim = button.dataset.dim;
+    renderSystemRules(container);
+  }));
+}
+
+/* 数据库连接配置：测试连接、保存并自动重启、恢复默认 */
+async function renderSystemDatabasePanel(container, dimNav) {
+  const config = await api("/system/database");
+  const dbType = config.db_type || "postgresql";
+  const sourceLabel = config.source === "override" ? "页面配置" : ".env 默认";
+  const summary = `${dbType} · ${config.host || "—"}:${config.port ?? "—"} / ${config.database || "—"}`;
+  const typeOptions = [["postgresql", "PostgreSQL"], ["mysql", "MySQL 8"]];
+  const extraType = dbType && !typeOptions.some(([value]) => value === dbType)
+    ? `<option value="${esc(dbType)}" selected>${esc(dbType)}</option>`
+    : "";
+  const optionsHtml = typeOptions.map(([value, label]) =>
+    `<option value="${value}" ${value === dbType ? "selected" : ""}>${label}</option>`).join("") + extraType;
+  const portValue = config.port ?? (dbType === "mysql" ? 3306 : 5432);
+  const passwordValue = config.has_password ? "********" : "";
+
+  container.innerHTML = `
+    <div class="rule-layout">
+      <nav class="rule-dims" role="tablist" aria-label="系统配置">
+        ${dimNav}
+      </nav>
+      <div class="rule-main">
+        <div class="card db-config-card">
+          <div class="row" style="margin-bottom:12px">
+            <h2 style="margin:0">数据库连接</h2>
+            <span class="spacer"></span>
+            ${pill(config.source === "override" ? "active" : "none", sourceLabel)}
+          </div>
+          <div class="db-status-bar">
+            <div><span class="small muted">当前生效</span> <strong class="mono">${esc(summary)}</strong></div>
+            <div class="small muted">${config.source === "override" && config.updated_at ? `更新于 ${esc(fmtDate(config.updated_at))} · ` : ""}保存后自动重启 api 与解析 / 分析 Worker</div>
+          </div>
+          <form id="db-config-form" class="db-config-form" autocomplete="off" novalidate>
+            <div class="form-row">
+              <label for="db-type">数据库类型</label>
+              <select id="db-type" name="db_type">${optionsHtml}</select>
+            </div>
+            <div class="form-row">
+              <label for="db-host">主机地址</label>
+              <input id="db-host" name="host" value="${esc(config.host || "")}" placeholder="例如 db 或 10.0.0.8" required />
+            </div>
+            <div class="form-row">
+              <label for="db-port">端口</label>
+              <input id="db-port" name="port" type="number" min="1" max="65535" value="${esc(portValue)}" required />
+            </div>
+            <div class="form-row">
+              <label for="db-name">数据库名</label>
+              <input id="db-name" name="database" value="${esc(config.database || "")}" placeholder="bid_inspection" required />
+            </div>
+            <div class="form-row">
+              <label for="db-user">账号</label>
+              <input id="db-user" name="username" value="${esc(config.username || "")}" autocomplete="off" required />
+            </div>
+            <div class="form-row">
+              <label for="db-password">密码</label>
+              <input id="db-password" name="password" type="password" value="${esc(passwordValue)}" autocomplete="new-password"
+                placeholder="${config.has_password ? "已保存密码不回显，保留 ******** 表示不修改" : "请输入数据库密码"}" />
+            </div>
+          </form>
+          <div class="db-config-actions">
+            <button type="button" class="btn" id="db-test-btn">${icon("refresh")}测试连接</button>
+            <span class="spacer"></span>
+            ${config.source === "override" ? `<button type="button" class="btn danger" id="db-reset-btn">恢复默认配置</button>` : ""}
+            <button type="button" class="btn primary" id="db-save-btn">${icon("check")}保存并重启生效</button>
+          </div>
+          <div id="db-restart-status" class="db-restart-status hidden" role="status" aria-live="polite"></div>
+        </div>
+      </div>
+    </div>`;
+
+  bindSystemDimNav(container);
+
+  const typeSelect = $("#db-type", container);
+  const portInput = $("#db-port", container);
+  typeSelect?.addEventListener("change", () => {
+    const defaults = { postgresql: "5432", mysql: "3306" };
+    const currentPort = String(portInput?.value || "").trim();
+    if (portInput && defaults[typeSelect.value] && (!currentPort || currentPort === "5432" || currentPort === "3306")) {
+      portInput.value = defaults[typeSelect.value];
+    }
+  });
+
+  const collect = () => ({
+    db_type: typeSelect?.value || "postgresql",
+    host: ($("#db-host", container)?.value || "").trim(),
+    port: Number($("#db-port", container)?.value || 0),
+    database: ($("#db-name", container)?.value || "").trim(),
+    username: ($("#db-user", container)?.value || "").trim(),
+    password: $("#db-password", container)?.value || "",
+  });
+
+  const testBtn = $("#db-test-btn", container);
+  testBtn?.addEventListener("click", () => withBusy(testBtn, async () => {
+    try {
+      const result = await api("/system/database/test", { method: "POST", body: collect() });
+      toast(result.message || "数据库连接正常", "success");
+    } catch (error) { toast(error.message, "error"); }
+  }, "测试中…"));
+
+  const saveBtn = $("#db-save-btn", container);
+  saveBtn?.addEventListener("click", async () => {
+    const confirmed = await confirmDialog({
+      title: "保存数据库配置",
+      message: "保存后将自动重启服务并在新库建表，约需 5~10 秒，随后需重新登录。",
+      confirmLabel: "保存并重启",
+    });
+    if (!confirmed) return;
+    let result;
+    try {
+      result = await withBusy(saveBtn, () => api("/system/database", {
+        method: "PUT",
+        body: { ...collect(), auto_restart: true },
+      }), "保存中…");
+    } catch (error) { toast(error.message, "error"); return; }
+    if (result?.restarting) await handleDatabaseRestart(container);
+    else {
+      toast(result?.message || "数据库配置已保存", "success");
+      renderSystemRules(container);
+    }
+  });
+
+  const resetBtn = $("#db-reset-btn", container);
+  resetBtn?.addEventListener("click", async () => {
+    const confirmed = await confirmDialog({
+      title: "恢复默认数据库配置",
+      message: "删除页面配置并恢复使用 .env 默认数据库，保存后将自动重启服务。",
+      confirmLabel: "恢复并重启",
+      danger: true,
+    });
+    if (!confirmed) return;
+    let result;
+    try {
+      result = await withBusy(resetBtn, () => api("/system/database", {
+        method: "DELETE",
+        body: { auto_restart: true },
+      }), "处理中…");
+    } catch (error) { toast(error.message, "error"); return; }
+    if (result?.restarting) await handleDatabaseRestart(container);
+    else {
+      toast(result?.message || "已恢复默认数据库配置", "success");
+      renderSystemRules(container);
+    }
+  });
+}
+
+/* 服务自动重启：先等 2 秒避开旧进程，再轮询 /health 最多 45 秒 */
+async function handleDatabaseRestart(container) {
+  const status = $("#db-restart-status", container);
+  const controls = $$("input, select, button", container);
+  controls.forEach((el) => { el.disabled = true; });
+  if (status) {
+    status.classList.remove("hidden");
+    status.innerHTML = `<span class="spinner" aria-hidden="true"></span><span>服务重启中，请稍候…</span>`;
+  }
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  await sleep(2000);
+  const deadline = Date.now() + 45000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch("/health", { cache: "no-store" });
+      if (response.ok) {
+        toast("服务已重启，请重新登录", "success");
+        logout();
+        if (location.hash !== "#/login") location.hash = "#/login";
+        return;
+      }
+    } catch (_) { /* 重启期间短暂连接失败属于预期 */ }
+    await sleep(2000);
+  }
+  controls.forEach((el) => { el.disabled = false; });
+  if (status) status.innerHTML = `<span>服务重启超时，请稍后刷新页面或查看容器日志。</span>`;
+  toast("服务重启超时，请稍后刷新页面", "error");
+}
+
 async function renderSystemRules(container) {
   const data = await api("/system/rules");
   const isAdmin = state.user && state.user.role === "admin";
@@ -4985,6 +5180,12 @@ async function renderSystemRules(container) {
   (data.versions || []).forEach((version) => {
     (versionsByDimension[version.dimension] = versionsByDimension[version.dimension] || []).push(version);
   });
+  if (systemRuleDim === "database") {
+    const dimNav = dimensions.map((item) => ruleDimButton(item, false)).join("") + databaseDimButton(true);
+    await renderSystemDatabasePanel(container, dimNav);
+    return;
+  }
+
   const dimension = dimensions.find((item) => item.dimension === systemRuleDim) || dimensions[0];
   if (!dimension) {
     container.innerHTML = `<div class="empty">暂无检测规则。</div>`;
@@ -4995,14 +5196,7 @@ async function renderSystemRules(container) {
   const params = (active && active.params) || dimension.default_params || {};
   const history = versionsByDimension[dimension.dimension] || [];
 
-  const dimNav = dimensions.map((item) => {
-    const isCurrent = item.dimension === systemRuleDim;
-    const version = item.active;
-    return `<button type="button" class="rule-dim${isCurrent ? " active" : ""}" data-dim="${esc(item.dimension)}" aria-pressed="${isCurrent}">
-      <span class="name">${esc(item.label)}</span>
-      <span class="meta">${version ? `v${num(version.version_no)} · ${esc(version.status_label)}` : "未配置"}</span>
-    </button>`;
-  }).join("");
+  const dimNav = dimensions.map((item) => ruleDimButton(item, item.dimension === systemRuleDim)).join("") + databaseDimButton(false);
 
   const groups = (RULE_PARAM_GROUPS[systemRuleDim] || []).map((group) => {
     const rows = group.keys
@@ -5121,10 +5315,7 @@ async function renderSystemRules(container) {
       </div>
     </div>`;
 
-  $$("[data-dim]", container).forEach((button) => button.addEventListener("click", () => {
-    systemRuleDim = button.dataset.dim;
-    renderSystemRules(container);
-  }));
+  bindSystemDimNav(container);
 
   $$("[data-new-rule]", container).forEach((button) => button.addEventListener("click", () => {
     openRuleVersionModal(dimension, data, container);

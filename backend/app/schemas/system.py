@@ -101,3 +101,34 @@ class StorageCleanupRequest(BaseModel):
 
     dry_run: bool = True
     min_age_seconds: int = Field(default=3600, ge=0)
+
+
+class DatabaseConfigFields(BaseModel):
+    """页面配置数据库连接的表单字段。
+
+    ``port`` 允许字符串，交由 ``build_database_url`` 统一做严格校验并返回
+    明确的 400 错误；``password == "********"`` 时回退已保存密码。
+    """
+
+    db_type: str = "postgresql"
+    host: str = ""
+    port: int | str = 5432
+    database: str = ""
+    username: str = ""
+    password: str = ""
+
+
+class DatabaseConnectionTest(DatabaseConfigFields):
+    """测试数据库连接（不改动当前配置）。"""
+
+
+class DatabaseConfigUpdate(DatabaseConfigFields):
+    """保存数据库配置；默认保存后自动重启服务生效。"""
+
+    auto_restart: bool = True
+
+
+class DatabaseResetRequest(BaseModel):
+    """恢复默认 .env 数据库配置；默认自动重启服务。"""
+
+    auto_restart: bool = True

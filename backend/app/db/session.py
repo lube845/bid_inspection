@@ -3,11 +3,12 @@ from collections.abc import Generator
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import settings
+from app.core.db_config import get_effective_database_url
 
+database_url = get_effective_database_url()
 connect_args = {}
 engine_options = {"pool_pre_ping": True}
-if settings.database_url.startswith("sqlite"):
+if database_url.startswith("sqlite"):
     connect_args["check_same_thread"] = False
 else:
     # PostgreSQL / MySQL 都会回收空闲连接：MySQL 8 默认 wait_timeout 为 8 小时，
@@ -15,7 +16,7 @@ else:
     engine_options["pool_recycle"] = 1800
 
 engine = create_engine(
-    settings.database_url,
+    database_url,
     connect_args=connect_args,
     future=True,
     **engine_options,

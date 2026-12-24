@@ -1329,6 +1329,39 @@ summary:focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; 
   line-height: 1.6;
 }
 
+/* 数据库连接配置 */
+.db-config-card { max-width: 920px; }
+.db-status-bar {
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+}
+.db-config-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 16px;
+}
+.db-config-form .form-row { margin-bottom: 12px; }
+.db-config-actions {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding-top: 4px;
+}
+.db-restart-status {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  background: var(--primary-soft);
+  border: 1px solid var(--low-line);
+  border-radius: var(--radius-sm);
+  color: var(--primary-ink);
+  font-size: 13px;
+}
+.db-restart-status.hidden { display: none; }
+
 /* 开关 */
 .switch, .switch-row {
   display: inline-flex; align-items: center; gap: 10px;
@@ -1524,6 +1557,7 @@ summary:focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; 
     overflow-x: auto;
   }
   .rule-groups { grid-template-columns: 1fr; }
+  .db-config-form { grid-template-columns: 1fr; }
   .company-row { flex-wrap: wrap; }
   .company-row .name { min-width: 100%; }
   .file-row { flex-wrap: wrap; }
