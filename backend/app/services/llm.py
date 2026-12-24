@@ -21,6 +21,10 @@ logger = logging.getLogger(__name__)
 class LLMError(Exception):
     """大模型接口的配置 / 网络 / 协议 / 解析错误。"""
 
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class HttpLLMProvider:
     """OpenAI 兼容 Chat Completions HTTP 客户端。
@@ -28,10 +32,12 @@ class HttpLLMProvider:
     请求格式::
 
         POST <LLM_ENDPOINT>
+        Host: <LLM_HOST_HEADER>                    # 配置了虚拟主机头时
         Authorization: Bearer <LLM_API_KEY>        # 配置了密钥时
-        {"model": "<LLM_MODEL>", "messages": [...], "max_tokens": ..., "temperature": ...}
+        {"model": "<LLM_MODEL>", "messages": [...], "max_tokens": ..., "temperature": ...,
+         "reasoning_effort": "<LLM_REASONING_EFFORT>"}  # 配置了思考强度时
 
-    兼容端点示例：SiliconFlow、DeepSeek、行内 Ollama 等。
+    兼容端点示例：SiliconFlow、DeepSeek、行内 Ollama、行内私有化网关等。
     """
 
     name = "OpenAI 兼容大模型"
@@ -44,6 +50,8 @@ class HttpLLMProvider:
         api_key: str = "",
         timeout: int = 60,
         temperature: float = 0.1,
+        host_header: str = "",
+        reasoning_effort: str = "",
     ):
         endpoint = (endpoint or "").strip()
         if not endpoint:
@@ -53,6 +61,13 @@ class HttpLLMProvider:
         self.endpoint = endpoint
         self.model = (model or "").strip()
         self.api_key = (api_key or "").strip()
+        self.host_header = (host_header or "").strip()
+        if len(self.host_header) > 255 or any(
+            ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F
+            for ch in self.host_header
+        ):
+            raise LLMError("LLM_HOST_HEADER 不能包含空白或控制字符")
+        self.reasoning_effort = (reasoning_effort or "").strip()
         try:
             self.timeout = max(1, int(timeout or 60))
         except (TypeError, ValueError) as exc:
@@ -76,6 +91,7 @@ class HttpLLMProvider:
         max_tokens: int = 2048,
         temperature: float | None = None,
         json_mode: bool = False,
+        allow_reasoning_fallback: bool = False,
     ) -> str:
         """发送一次 Chat Completions 请求并返回助手文本。"""
         if not self.model:
@@ -86,6 +102,8 @@ class HttpLLMProvider:
             "max_tokens": int(max_tokens or 2048),
             "temperature": self.temperature if temperature is None else float(temperature),
         }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
         headers = {
@@ -100,6 +118,9 @@ class HttpLLMProvider:
             headers=headers,
             method="POST",
         )
+        if self.host_header:
+            # 通过 unredirected header 精确覆盖 Host，避免 urllib 再追加第二个 Host 头。
+            request.add_unredirected_header("Host", self.host_header)
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 raw = response.read().decode("utf-8", "ignore")
@@ -112,7 +133,8 @@ class HttpLLMProvider:
             raise LLMError(
                 self._redact(
                     f"大模型接口返回 HTTP {exc.code}：{detail or exc.reason}"
-                )
+                ),
+                status_code=exc.code,
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise LLMError(
@@ -125,10 +147,10 @@ class HttpLLMProvider:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise LLMError("大模型接口返回内容不是合法 JSON") from exc
-        return self._extract_content(data)
+        return self._extract_content(data, allow_reasoning_fallback=allow_reasoning_fallback)
 
     @staticmethod
-    def _extract_content(data) -> str:
+    def _extract_content(data, *, allow_reasoning_fallback: bool = False) -> str:
         if not isinstance(data, dict):
             raise LLMError("大模型接口响应格式不正确")
         choices = data.get("choices")
@@ -150,8 +172,16 @@ class HttpLLMProvider:
                 elif isinstance(item, str):
                     parts.append(item)
             content = "".join(parts)
+        if content is None and allow_reasoning_fallback:
+            content = ""
         if not isinstance(content, str):
             raise LLMError("大模型接口响应缺少 choices[0].message.content")
+        if allow_reasoning_fallback and not content.strip():
+            # 思考模型在测试连通性时可能把 token 全用在推理上，content 为空；
+            # 此时读取 reasoning_content，避免误判接口不可用。
+            reasoning = message.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning.strip():
+                return reasoning
         return content
 
     def chat_json(
@@ -161,13 +191,32 @@ class HttpLLMProvider:
         max_tokens: int = 2048,
         temperature: float | None = None,
     ) -> dict | list:
-        """调用大模型并解析 JSON 对象或数组。"""
-        content = self.chat(
-            messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            json_mode=True,
-        )
+        """调用大模型并解析 JSON 对象或数组。
+
+        部分私有化网关或开启 reasoning_effort 的思考模型不接受
+        ``response_format: {"type": "json_object"}``，会返回 HTTP 400/422；
+        此时自动降级去掉该字段重试一次，再按文本解析 JSON。
+        """
+        try:
+            content = self.chat(
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                json_mode=True,
+            )
+        except LLMError as exc:
+            if exc.status_code not in (400, 422):
+                raise
+            logger.info(
+                "大模型网关不支持 response_format（HTTP %s），去掉该字段重试",
+                exc.status_code,
+            )
+            content = self.chat(
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                json_mode=False,
+            )
         try:
             parsed = _parse_json_content(content)
         except LLMError as exc:
@@ -245,6 +294,15 @@ def build_llm_provider(config: dict | None = None) -> HttpLLMProvider | None:
     api_key = str(
         _config_value(config, "llm_api_key", settings.llm_api_key) or ""
     ).strip()
+    host_header = str(
+        _config_value(config, "llm_host_header", settings.llm_host_header) or ""
+    ).strip()
+    reasoning_effort = str(
+        _config_value(
+            config, "llm_reasoning_effort", settings.llm_reasoning_effort
+        )
+        or ""
+    ).strip()
     timeout = _config_value(
         config, "llm_timeout_seconds", settings.llm_timeout_seconds
     )
@@ -256,6 +314,8 @@ def build_llm_provider(config: dict | None = None) -> HttpLLMProvider | None:
             endpoint,
             model=model,
             api_key=api_key,
+            host_header=host_header,
+            reasoning_effort=reasoning_effort,
             timeout=int(timeout),
             temperature=float(temperature),
         )

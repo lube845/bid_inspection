@@ -181,6 +181,8 @@ LLM_PARAMS = {
     "llm_endpoint": "",
     "llm_model": "",
     "llm_api_key": "",
+    "llm_host_header": "",
+    "llm_reasoning_effort": "",
     "llm_timeout_seconds": 60,
     "llm_temperature": 0.1,
     "llm_extract_prompt": DEFAULT_LLM_EXTRACT_PROMPT,
@@ -307,6 +309,8 @@ def default_params(dimension: str) -> dict:
             "llm_endpoint": settings.llm_endpoint,
             "llm_model": settings.llm_model,
             "llm_api_key": settings.llm_api_key,
+            "llm_host_header": settings.llm_host_header,
+            "llm_reasoning_effort": settings.llm_reasoning_effort,
             "llm_timeout_seconds": settings.llm_timeout_seconds,
             "llm_temperature": settings.llm_temperature,
             "llm_extract_prompt": DEFAULT_LLM_EXTRACT_PROMPT,
@@ -706,6 +710,28 @@ def _validate_llm_params(params: dict) -> None:
         raise RuleError("大模型生成温度必须在 0～1 之间")
     params["llm_timeout_seconds"] = timeout
     params["llm_temperature"] = temperature
+    raw_host = params.get("llm_host_header")
+    if raw_host is None:
+        raw_host = ""
+    if not isinstance(raw_host, str):
+        raise RuleError("大模型 Host 请求头必须是文本")
+    host_header = raw_host.strip()
+    if len(host_header) > 255:
+        raise RuleError("大模型 Host 请求头长度不能超过 255 个字符")
+    if any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in host_header
+    ):
+        raise RuleError("大模型 Host 请求头不能包含空白或控制字符")
+    params["llm_host_header"] = host_header
+    raw_effort = params.get("llm_reasoning_effort")
+    if raw_effort is None:
+        raw_effort = ""
+    if not isinstance(raw_effort, str):
+        raise RuleError("大模型思考强度必须是文本")
+    reasoning_effort = raw_effort.strip()
+    if len(reasoning_effort) > 32:
+        raise RuleError("大模型思考强度长度不能超过 32 个字符")
+    params["llm_reasoning_effort"] = reasoning_effort
     for key, default_prompt in (
         ("llm_extract_prompt", DEFAULT_LLM_EXTRACT_PROMPT),
         ("llm_review_prompt", DEFAULT_LLM_REVIEW_PROMPT),

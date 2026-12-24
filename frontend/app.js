@@ -4649,7 +4649,7 @@ const RULE_PARAM_GROUPS = {
     { title: "召回参数", keys: ["semantic_min_score", "semantic_top_k", "semantic_timeout_seconds"] },
   ],
   llm: [
-    { title: "OpenAI 兼容接口", keys: ["llm_provider", "llm_endpoint", "llm_model", "llm_api_key"] },
+    { title: "接口与模型", keys: ["llm_provider", "llm_endpoint", "llm_host_header", "llm_model", "llm_api_key", "llm_reasoning_effort"] },
     { title: "生成参数", keys: ["llm_timeout_seconds", "llm_temperature"] },
     { title: "合规审查提示词", keys: ["llm_extract_prompt", "llm_review_prompt"] },
   ],
@@ -4707,8 +4707,10 @@ const RULE_PARAM_HINTS = {
   llm_enabled: "启用在招标条款提取与逐条偏离审查中调用大模型",
   llm_provider: "大模型服务的调用方式",
   llm_endpoint: "OpenAI 兼容 Chat Completions 接口地址",
+  llm_host_header: "内网按 IP 访问网关时填写虚拟主机名，如 aigc.com；留空不覆盖",
   llm_model: "大模型名称",
   llm_api_key: "接口鉴权密钥（可选）",
+  llm_reasoning_effort: "留空不传；思考模型可填 low / medium / high / max",
   llm_timeout_seconds: "单次大模型请求超时时间",
   llm_temperature: "采样温度（越低越稳定）",
   llm_extract_prompt: "从招标文件抽取实质性审查项的 System Prompt；留空保存时自动回退系统默认",
@@ -4834,8 +4836,10 @@ function ruleParamLabel(key) {
     llm_enabled: "启用大模型（LLM）",
     llm_provider: "调用方式",
     llm_endpoint: "Chat Completions 接口地址",
+    llm_host_header: "Host 请求头",
     llm_model: "模型名称",
     llm_api_key: "API Key（可选）",
+    llm_reasoning_effort: "思考强度（reasoning_effort）",
     llm_timeout_seconds: "请求超时（秒）",
     llm_temperature: "采样温度",
     llm_extract_prompt: "招标条款提取 Prompt",
@@ -5013,6 +5017,8 @@ async function renderSystemRules(container) {
       <span class="small">接口 <strong>${esc(params.llm_endpoint || "未配置")}</strong></span>
       <span class="spacer"></span>
       <span class="small muted">模型 ${esc(params.llm_model || "—")}</span>
+      ${params.llm_host_header ? `<span class="small muted">Host ${esc(params.llm_host_header)}</span>` : ""}
+      ${params.llm_reasoning_effort ? `<span class="small muted">思考 ${esc(params.llm_reasoning_effort)}</span>` : ""}
       <span class="small muted">温度 ${num(params.llm_temperature, 0.1)}</span>
       ${isAdmin ? `<button type="button" class="btn small" id="llm-test">${icon("refresh")}测试连接</button>` : ""}
     </div>` : "";

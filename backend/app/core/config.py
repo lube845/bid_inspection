@@ -214,6 +214,11 @@ class Settings(BaseSettings):
     llm_endpoint: str = ""
     llm_model: str = ""
     llm_api_key: str = ""
+    # 内网按 IP 访问网关时，可填写虚拟主机名覆盖 HTTP Host 请求头（如 aigc.com）；
+    # 留空则按 URL 原样发送。
+    llm_host_header: str = ""
+    # 思考强度参数（如 low / medium / high / max）；留空不传。
+    llm_reasoning_effort: str = ""
     llm_timeout_seconds: int = 60
     llm_temperature: float = 0.1
 

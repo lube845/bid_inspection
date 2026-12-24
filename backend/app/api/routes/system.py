@@ -216,6 +216,12 @@ def test_llm_connection(
     endpoint = options.endpoint.strip() or str(config.get("llm_endpoint") or "").strip()
     model = options.model.strip() or str(config.get("llm_model") or "").strip()
     api_key = _resolve_secret(options.api_key, config.get("llm_api_key"))
+    host_header = options.host_header.strip() or str(
+        config.get("llm_host_header") or ""
+    ).strip()
+    reasoning_effort = options.reasoning_effort.strip() or str(
+        config.get("llm_reasoning_effort") or ""
+    ).strip()
     timeout = int(
         options.timeout_seconds
         or config.get("llm_timeout_seconds")
@@ -266,12 +272,16 @@ def test_llm_connection(
             endpoint,
             model=model,
             api_key=api_key,
+            host_header=host_header,
+            reasoning_effort=reasoning_effort,
             timeout=timeout,
             temperature=temperature,
         )
         reply = provider.chat(
             [{"role": "user", "content": "请只回复 OK"}],
-            max_tokens=16,
+            # 思考模型需要预留推理 token，否则 content 容易为空。
+            max_tokens=256 if reasoning_effort else 32,
+            allow_reasoning_fallback=True,
         )
         if not str(reply or "").strip():
             raise llm.LLMError("大模型接口未返回内容")

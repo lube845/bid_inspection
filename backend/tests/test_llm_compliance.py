@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import urllib.error
 
 import pytest
 from fastapi.testclient import TestClient
@@ -39,6 +41,8 @@ def _enable_llm(
     endpoint: str = "http://llm.local/v1/chat/completions",
     model: str = "test-llm",
     api_key: str = "saved-llm-key",
+    host_header: str = "",
+    reasoning_effort: str = "",
 ) -> None:
     rule_service.ensure_initial_version(db)
     db.commit()
@@ -51,6 +55,8 @@ def _enable_llm(
             "llm_endpoint": endpoint,
             "llm_model": model,
             "llm_api_key": api_key,
+            "llm_host_header": host_header,
+            "llm_reasoning_effort": reasoning_effort,
             "llm_timeout_seconds": 20,
             "llm_temperature": 0.1,
         },
@@ -214,6 +220,87 @@ def test_http_llm_provider_errors_never_leak_api_key(monkeypatch):
     assert "sk-must-not-leak" not in str(exc_info.value)
 
 
+def test_http_llm_provider_internal_gateway_host_header_no_auth_and_reasoning(monkeypatch):
+    calls: list[dict] = []
+
+    def fake_urlopen(request, timeout=None):
+        calls.append(
+            {
+                "url": request.full_url,
+                "host": request.get_header("Host"),
+                "auth": request.get_header("Authorization"),
+                "unredirected_host": request.unredirected_hdrs.get("Host"),
+                "headers": dict(request.headers),
+                "body": json.loads(request.data.decode("utf-8")),
+            }
+        )
+        return _FakeResponse(_chat_payload("9.8 更大"))
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    provider = llm.build_llm_provider(
+        {
+            "llm_enabled": True,
+            "llm_provider": "http",
+            "llm_endpoint": "http://98.1.4.1:8080/deepseek-v4-flash-0731/v1/chat/completions",
+            "llm_model": "deepseek-v4-flash-0731",
+            "llm_api_key": "",
+            "llm_host_header": "aigc.com",
+            "llm_reasoning_effort": "max",
+        }
+    )
+    assert provider is not None
+    assert provider.chat([{"role": "user", "content": "9.11和9.8哪个大？"}]) == "9.8 更大"
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["url"] == (
+        "http://98.1.4.1:8080/deepseek-v4-flash-0731/v1/chat/completions"
+    )
+    assert call["host"] == "aigc.com"
+    assert call["unredirected_host"] == "aigc.com"
+    assert call["auth"] is None
+    assert "Authorization" not in call["headers"]
+    assert call["headers"].get("Host") is None
+    assert call["body"]["model"] == "deepseek-v4-flash-0731"
+    assert call["body"]["reasoning_effort"] == "max"
+
+
+@pytest.mark.parametrize("status_code", [400, 422])
+def test_http_llm_provider_chat_json_retries_without_response_format(
+    monkeypatch, status_code
+):
+    bodies: list[dict] = []
+
+    def fake_urlopen(request, timeout=None):
+        body = json.loads(request.data.decode("utf-8"))
+        bodies.append(body)
+        if "response_format" in body:
+            raise urllib.error.HTTPError(
+                request.full_url,
+                status_code,
+                "unsupported response_format",
+                {},
+                io.BytesIO(b'{"error":"response_format is not supported"}'),
+            )
+        return _FakeResponse(_chat_payload('{"status": "pass", "summary": "符合"}'))
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    provider = llm.HttpLLMProvider(
+        "http://98.1.4.1:8080/deepseek-v4-flash-0731/v1/chat/completions",
+        model="deepseek-v4-flash-0731",
+        host_header="aigc.com",
+        reasoning_effort="max",
+    )
+    result = provider.chat_json([{"role": "user", "content": "请判断"}])
+
+    assert result == {"status": "pass", "summary": "符合"}
+    assert len(bodies) == 2
+    assert bodies[0]["response_format"] == {"type": "json_object"}
+    assert bodies[0]["reasoning_effort"] == "max"
+    assert "response_format" not in bodies[1]
+    assert bodies[1]["reasoning_effort"] == "max"
+
+
 # ------------------------------------------------------------------ 系统配置与连通性测试
 
 
@@ -238,6 +325,27 @@ def test_llm_rule_validation_and_secret_masking(db):
         rule_service.create_version(
             db, "llm", {"llm_provider": "unit-test"}, "非法调用方式"
         )
+    with pytest.raises(rule_service.RuleError, match="Host"):
+        rule_service.create_version(
+            db,
+            "llm",
+            {"llm_host_header": "aigc.com\r\nX-Evil: 1"},
+            "Host 请求头注入",
+        )
+    with pytest.raises(rule_service.RuleError):
+        rule_service.create_version(
+            db,
+            "llm",
+            {"llm_host_header": "aigc.com " + "a" * 255},
+            "Host 请求头过长",
+        )
+    with pytest.raises(rule_service.RuleError):
+        rule_service.create_version(
+            db,
+            "llm",
+            {"llm_reasoning_effort": "x" * 33},
+            "思考强度过长",
+        )
     record = rule_service.create_version(
         db,
         "llm",
@@ -259,6 +367,23 @@ def test_llm_rule_validation_and_secret_masking(db):
     db.commit()
     assert masked.params["llm_api_key"] == "plain-secret"
     assert rule_service.active_llm_config(db)["llm_api_key"] == "plain-secret"
+    # 新增参数经规则保存时去除首尾空白，并随 active_llm_config 下发
+    trimmed = rule_service.create_version(
+        db,
+        "llm",
+        {
+            "llm_host_header": "  aigc.com  ",
+            "llm_reasoning_effort": "  max  ",
+        },
+        "保存网关兼容参数",
+        activate=True,
+    )
+    db.commit()
+    assert trimmed.params["llm_host_header"] == "aigc.com"
+    assert trimmed.params["llm_reasoning_effort"] == "max"
+    active_llm = rule_service.active_llm_config(db)
+    assert active_llm["llm_host_header"] == "aigc.com"
+    assert active_llm["llm_reasoning_effort"] == "max"
 
 
 def test_llm_connection_test_requires_admin_and_mask_falls_back(db, monkeypatch):
@@ -292,7 +417,7 @@ def test_llm_connection_test_requires_admin_and_mask_falls_back(db, monkeypatch)
     assert len(calls) == 1
     assert calls[0]["url"] == "http://llm.local/v1/chat/completions"
     assert calls[0]["auth"] == "Bearer saved-api-key"
-    assert calls[0]["body"]["max_tokens"] == 16
+    assert calls[0]["body"]["max_tokens"] == 32
 
     db.expire_all()
     audit_entry = db.scalars(
@@ -306,6 +431,62 @@ def test_llm_connection_test_requires_admin_and_mask_falls_back(db, monkeypatch)
         and (item.payload or {}).get("result") == "success"
         for item in audit_entry
     )
+
+
+def test_llm_connection_test_reasoning_model_empty_content_falls_back(db, monkeypatch):
+    _enable_llm(
+        db,
+        api_key="",
+        host_header="aigc.com",
+        reasoning_effort="max",
+    )
+    calls: list[dict] = []
+
+    def fake_urlopen(request, timeout=None):
+        calls.append(
+            {
+                "host": request.get_header("Host"),
+                "auth": request.get_header("Authorization"),
+                "body": json.loads(request.data.decode("utf-8")),
+            }
+        )
+        return _FakeResponse(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "先分析问题再给出结论",
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    with TestClient(app) as client:
+        headers = _login(client)
+        saved = client.post("/api/v1/system/llm/test", headers=headers, json={})
+        # 请求体可覆盖已保存的 Host / 思考强度
+        overridden = client.post(
+            "/api/v1/system/llm/test",
+            headers=headers,
+            json={"host_header": "override.example", "reasoning_effort": "low"},
+        )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["ok"] is True
+    assert "先分析问题" in saved.json()["reply_preview"]
+    assert overridden.status_code == 200, overridden.text
+    assert overridden.json()["ok"] is True
+    assert len(calls) == 2
+    assert calls[0]["host"] == "aigc.com"
+    assert calls[0]["auth"] is None
+    assert calls[0]["body"]["reasoning_effort"] == "max"
+    assert calls[0]["body"]["max_tokens"] == 256
+    assert calls[1]["host"] == "override.example"
+    assert calls[1]["body"]["reasoning_effort"] == "low"
+    assert calls[1]["body"]["max_tokens"] == 256
 
 
 def test_llm_connection_test_failure_returns_400_and_audits(db, monkeypatch):
