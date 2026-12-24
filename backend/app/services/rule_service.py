@@ -970,7 +970,8 @@ def active_semantic_config(db: Session) -> dict:
 def active_llm_config(db: Session) -> dict:
     """当前生效的大模型配置（含真实凭据，仅供审查流程内部使用）。
 
-    规则参数优先；规则里留空的字符串回落部署级环境变量默认值，与语义查重一致。
+    规则参数优先；仅密钥类字段留空时回落部署级环境变量默认值，其余字段
+    （例如推理强度）显式留空表示关闭，不再回退 ``.env``。
     """
     config = default_params("llm")
     record = active_version(db, "llm")
@@ -978,7 +979,7 @@ def active_llm_config(db: Session) -> dict:
         for key, value in (record.params or {}).items():
             if value is None:
                 continue
-            if isinstance(value, str) and not value.strip():
+            if key in SECRET_PARAM_KEYS and isinstance(value, str) and not value.strip():
                 continue
             config[key] = value
     return config
@@ -987,7 +988,8 @@ def active_llm_config(db: Session) -> dict:
 def active_oa_config(db: Session) -> dict:
     """当前生效的 OA 登录配置（含真实密钥，仅供认证流程内部使用）。
 
-    规则里留空的字符串回落部署级环境变量默认值，与语义查重 / 大模型一致。
+    规则参数优先；仅密钥类字段留空时回落部署级环境变量默认值，地址等字段
+    显式留空表示关闭该能力，不再回退 ``.env``。
     """
     config = default_params("oa")
     record = active_version(db, "oa")
@@ -995,7 +997,7 @@ def active_oa_config(db: Session) -> dict:
         for key, value in (record.params or {}).items():
             if value is None:
                 continue
-            if isinstance(value, str) and not value.strip():
+            if key in SECRET_PARAM_KEYS and isinstance(value, str) and not value.strip():
                 continue
             config[key] = value
     base_url = str(config.get("oa_base_url") or "").strip()

@@ -483,6 +483,7 @@ _SENSITIVE_LOG_KEYS = {
     "ocr_api_token",
     "semantic_api_key",
     "llm_api_key",
+    "oa_secret_key",
     "password",
     "db_password",
 }

@@ -87,17 +87,17 @@ def build_database_url(
         raise ValueError("账号不能为空")
 
     password_value = "" if password is None else str(password)
-    auth = quote_plus(username_value)
+    auth = quote(username_value, safe="")
     if password_value:
-        auth = f"{auth}:{quote_plus(password_value)}"
+        auth = f"{auth}:{quote(password_value, safe='')}"
     if kind == "postgresql":
         return (
             f"postgresql+psycopg2://{auth}@{host_value}:{port_value}/"
-            f"{quote_plus(database_value)}"
+            f"{quote(database_value, safe='')}"
         )
     return (
         f"mysql+pymysql://{auth}@{host_value}:{port_value}/"
-        f"{quote_plus(database_value)}?charset=utf8mb4"
+        f"{quote(database_value, safe='')}?charset=utf8mb4"
     )
 
 

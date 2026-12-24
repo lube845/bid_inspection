@@ -1,4 +1,5 @@
 import logging
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -32,6 +33,9 @@ from app.services.system_service import SystemError
 
 configure_logging(settings.log_level, settings.log_format)
 logger = logging.getLogger(__name__)
+
+# 进程级启动标识：每次进程重启都会变化，供前端确认新进程已上线。
+PROCESS_BOOT_ID = uuid.uuid4().hex
 
 
 def _recover_stale_tasks_on_startup() -> None:
@@ -128,7 +132,12 @@ def create_app(config: Settings | None = None) -> FastAPI:
 
     @application.get("/health", tags=["system"])
     def health() -> dict:
-        return {"status": "ok", "app": cfg.app_name, "environment": cfg.environment}
+        return {
+            "status": "ok",
+            "app": cfg.app_name,
+            "environment": cfg.environment,
+            "boot_id": PROCESS_BOOT_ID,
+        }
 
     @application.get("/api/v1/health", tags=["system"])
     def api_health() -> dict:

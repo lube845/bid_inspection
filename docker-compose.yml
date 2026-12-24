@@ -36,8 +36,18 @@ services:
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-production}
       SECRET_KEY: ${SECRET_KEY:-dev-secret-change-me}
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-bid}:${POSTGRES_PASSWORD:-bid_password}@db:5432/${POSTGRES_DB:-bid_inspection}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://${POSTGRES_USER:-bid}:${POSTGRES_PASSWORD:-bid}@db:5432/${POSTGRES_DB:-bid_inspection}}
       REDIS_URL: redis://redis:6379/0
+      EXPOSE_API_DOCS: ${EXPOSE_API_DOCS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-Asia/Shanghai}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-480}
+      SCOPED_TICKET_EXPIRE_SECONDS: ${SCOPED_TICKET_EXPIRE_SECONDS:-300}
+      ALLOW_DEFAULT_ADMIN_PASSWORD: ${ALLOW_DEFAULT_ADMIN_PASSWORD:-false}
+      LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS:-5}
+      LOGIN_LOCKOUT_SECONDS: ${LOGIN_LOCKOUT_SECONDS:-300}
+      LOGIN_RATE_LIMIT_ENABLED: ${LOGIN_RATE_LIMIT_ENABLED:-true}
       STORAGE_ROOT: /data/storage
       # local（默认）| s3；选择 s3 时需安装 boto3 并配置下方 S3_* 项
       STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
@@ -138,8 +148,18 @@ services:
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-production}
       SECRET_KEY: ${SECRET_KEY:-dev-secret-change-me}
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-bid}:${POSTGRES_PASSWORD:-bid_password}@db:5432/${POSTGRES_DB:-bid_inspection}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://${POSTGRES_USER:-bid}:${POSTGRES_PASSWORD:-bid}@db:5432/${POSTGRES_DB:-bid_inspection}}
       REDIS_URL: redis://redis:6379/0
+      EXPOSE_API_DOCS: ${EXPOSE_API_DOCS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-Asia/Shanghai}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-480}
+      SCOPED_TICKET_EXPIRE_SECONDS: ${SCOPED_TICKET_EXPIRE_SECONDS:-300}
+      ALLOW_DEFAULT_ADMIN_PASSWORD: ${ALLOW_DEFAULT_ADMIN_PASSWORD:-false}
+      LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS:-5}
+      LOGIN_LOCKOUT_SECONDS: ${LOGIN_LOCKOUT_SECONDS:-300}
+      LOGIN_RATE_LIMIT_ENABLED: ${LOGIN_RATE_LIMIT_ENABLED:-true}
       STORAGE_ROOT: /data/storage
       # local（默认）| s3；选择 s3 时需安装 boto3 并配置下方 S3_* 项
       STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
@@ -220,8 +240,18 @@ services:
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-production}
       SECRET_KEY: ${SECRET_KEY:-dev-secret-change-me}
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-bid}:${POSTGRES_PASSWORD:-bid_password}@db:5432/${POSTGRES_DB:-bid_inspection}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://${POSTGRES_USER:-bid}:${POSTGRES_PASSWORD:-bid}@db:5432/${POSTGRES_DB:-bid_inspection}}
       REDIS_URL: redis://redis:6379/0
+      EXPOSE_API_DOCS: ${EXPOSE_API_DOCS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-Asia/Shanghai}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-480}
+      SCOPED_TICKET_EXPIRE_SECONDS: ${SCOPED_TICKET_EXPIRE_SECONDS:-300}
+      ALLOW_DEFAULT_ADMIN_PASSWORD: ${ALLOW_DEFAULT_ADMIN_PASSWORD:-false}
+      LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS:-5}
+      LOGIN_LOCKOUT_SECONDS: ${LOGIN_LOCKOUT_SECONDS:-300}
+      LOGIN_RATE_LIMIT_ENABLED: ${LOGIN_RATE_LIMIT_ENABLED:-true}
       STORAGE_ROOT: /data/storage
       # local（默认）| s3；选择 s3 时需安装 boto3 并配置下方 S3_* 项
       STORAGE_BACKEND: ${STORAGE_BACKEND:-local}

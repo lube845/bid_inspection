@@ -71,7 +71,7 @@ def test_build_database_url_encodes_credentials_and_validates():
         "p@ss:word#1%",
     )
     assert url == (
-        "postgresql+psycopg2://us%40er:p%40ss%3Aword%231%25@db:5432/bid+db"
+        "postgresql+psycopg2://us%40er:p%40ss%3Aword%231%25@db:5432/bid%20db"
     )
 
     mysql_url = db_config.build_database_url(

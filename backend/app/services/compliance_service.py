@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from io import BytesIO
 
@@ -1203,24 +1204,60 @@ def _keyword_recall_candidates(
     ]
 
 
+def _company_fragments_and_vectors(
+    pages: list[dict],
+    embedding_provider: HttpEmbeddingProvider | None,
+    embedding_cache: dict[str, tuple[list[dict], list[list[float]] | None]] | None,
+    cache_key: str | None,
+) -> tuple[list[dict], list[list[float]] | None]:
+    """按企业缓存 RAG 片段及其向量，单次预审内同一企业正文最多向量化一次。"""
+    if (
+        embedding_cache is not None
+        and cache_key is not None
+        and cache_key in embedding_cache
+    ):
+        return embedding_cache[cache_key]
+    fragments = _rag_fragments(pages)
+    fragment_vectors: list[list[float]] | None = None
+    if embedding_provider is not None and fragments:
+        try:
+            vectors = embedding_provider.embed(
+                [item["text"] for item in fragments]
+            )
+            if len(vectors) != len(fragments):
+                raise ValueError("Embedding 返回向量数量不一致")
+            fragment_vectors = vectors
+        except Exception as exc:  # noqa: BLE001 - Embedding 失败自动回退
+            logger.warning("Embedding 向量化失败，回退关键词召回：%s", exc)
+    cached = (fragments, fragment_vectors)
+    if embedding_cache is not None and cache_key is not None:
+        embedding_cache[cache_key] = cached
+    return cached
+
+
 def _recall_candidates(
     rule: ComplianceRule,
     pages: list[dict],
     embedding_provider: HttpEmbeddingProvider | None,
+    *,
+    embedding_cache: dict[str, tuple[list[dict], list[list[float]] | None]] | None = None,
+    cache_key: str | None = None,
 ) -> tuple[list[dict], list[str], str]:
     """召回与审查项最相关的 Top-3 原文片段。
 
     优先用已启用的 Embedding 计算余弦相似度；未启用或异常时回退关键词打分。
+    企业正文片段向量按 ``cache_key`` 复用，避免每条规则重复向量化。
     """
-    fragments = _rag_fragments(pages)
+    fragments, fragment_vectors = _company_fragments_and_vectors(
+        pages, embedding_provider, embedding_cache, cache_key
+    )
     query, keywords = _rule_query(rule)
     if not fragments:
         return [], keywords, "keyword"
-    if embedding_provider is not None:
+    if embedding_provider is not None and fragment_vectors is not None:
         try:
             query_vectors = embedding_provider.embed([query])
-            fragment_vectors = embedding_provider.embed([item["text"] for item in fragments])
-            if len(query_vectors) != 1 or len(fragment_vectors) != len(fragments):
+            if len(query_vectors) != 1:
                 raise ValueError("Embedding 返回向量数量不一致")
             query_vector = query_vectors[0]
             scored: list[tuple[float, int, dict]] = []
@@ -1252,9 +1289,16 @@ def _evaluate_llm_rag(
     llm_provider,
     embedding_provider: HttpEmbeddingProvider | None,
     prompt: str | None = None,
+    *,
+    embedding_cache: dict[str, tuple[list[dict], list[list[float]] | None]] | None = None,
+    cache_key: str | None = None,
 ) -> tuple[str, str, dict | None, dict | None] | None:
     candidates, keywords, recall_mode = _recall_candidates(
-        rule, pages, embedding_provider
+        rule,
+        pages,
+        embedding_provider,
+        embedding_cache=embedding_cache,
+        cache_key=cache_key,
     )
     if not candidates:
         return None
@@ -1336,6 +1380,51 @@ def _evaluate_llm_rag(
     return status, summary, bid_source, evidence
 
 
+class _RuleSnapshot:
+    """只读规则快照：传给并发核验线程，避免子线程触碰 SQLAlchemy 实例与会话。"""
+
+    __slots__ = ("id", "name", "tender_requirement", "config_json")
+
+    def __init__(self, rule: ComplianceRule):
+        self.id = rule.id
+        self.name = rule.name
+        self.tender_requirement = rule.tender_requirement
+        self.config_json = dict(rule.config_json or {})
+
+
+def _evaluate_llm_rule(
+    rule: ComplianceRule | _RuleSnapshot,
+    pages: list[dict],
+    *,
+    llm_provider=None,
+    embedding_provider: HttpEmbeddingProvider | None = None,
+    review_prompt: str | None = None,
+    embedding_cache: dict[str, tuple[list[dict], list[list[float]] | None]] | None = None,
+    cache_key: str | None = None,
+) -> tuple[str, str, dict | None, dict | None]:
+    """纯计算 / HTTP 核验：只读取规则快照、页面数据与缓存向量，不访问数据库。"""
+    if llm_provider is not None and pages:
+        try:
+            judged = _evaluate_llm_rag(
+                rule,
+                pages,
+                llm_provider,
+                embedding_provider,
+                prompt=review_prompt,
+                embedding_cache=embedding_cache,
+                cache_key=cache_key,
+            )
+            if judged is not None:
+                return judged
+        except Exception as exc:  # noqa: BLE001 - 单条失败降级，不影响整次预审
+            logger.warning(
+                "规则 %s 的 LLM 判定失败，降级为关键词规则：%s",
+                rule.id,
+                exc,
+            )
+    return _with_rule_engine(_check_keyword_presence(pages, rule))
+
+
 def _evaluate(
     db: Session,
     project: Project,
@@ -1346,6 +1435,8 @@ def _evaluate(
     llm_provider=None,
     embedding_provider: HttpEmbeddingProvider | None = None,
     review_prompt: str | None = None,
+    embedding_cache: dict[str, tuple[list[dict], list[list[float]] | None]] | None = None,
+    cache_key: str | None = None,
 ) -> tuple[str, str, dict | None, dict | None]:
     kind = rule.check_kind
     if kind == "control_price":
@@ -1359,24 +1450,15 @@ def _evaluate(
     if kind == "blind_bid":
         return _with_rule_engine(_check_blind_bid(pages, company))
     if kind in {"llm_semantic", "keyword_presence"}:
-        if llm_provider is not None and pages:
-            try:
-                judged = _evaluate_llm_rag(
-                    rule,
-                    pages,
-                    llm_provider,
-                    embedding_provider,
-                    prompt=review_prompt,
-                )
-                if judged is not None:
-                    return judged
-            except Exception as exc:  # noqa: BLE001 - 单条失败降级，不影响整次预审
-                logger.warning(
-                    "规则 %s 的 LLM 判定失败，降级为关键词规则：%s",
-                    rule.id,
-                    exc,
-                )
-        return _with_rule_engine(_check_keyword_presence(pages, rule))
+        return _evaluate_llm_rule(
+            rule,
+            pages,
+            llm_provider=llm_provider,
+            embedding_provider=embedding_provider,
+            review_prompt=review_prompt,
+            embedding_cache=embedding_cache,
+            cache_key=cache_key,
+        )
     return _with_rule_engine(_check_keyword_presence(pages, rule))
 
 
@@ -1409,26 +1491,73 @@ def run_compliance_check(db: Session, project: Project, user: User | None) -> di
     embedding_provider = _build_embedding_provider(db)
     computed: list[dict] = []
     pages_by_company: dict[str, list[dict]] = {}
-    for rule in rules:
-        for company in companies:
-            if company.id not in pages_by_company:
-                pages_by_company[company.id] = _pages_for(
-                    db, project_id, company_id=company.id, file_kind="bid"
-                )
-            status, summary, bid_source, evidence = _evaluate(
-                db,
-                project,
-                company,
-                rule,
+    embedding_cache: dict[str, tuple[list[dict], list[list[float]] | None]] = {}
+    llm_like_kinds = {"llm_semantic", "keyword_presence"}
+    needs_embedding = (
+        llm_provider is not None
+        and embedding_provider is not None
+        and any(rule.check_kind in llm_like_kinds for rule in rules)
+    )
+    for company in companies:
+        pages_by_company[company.id] = _pages_for(
+            db, project_id, company_id=company.id, file_kind="bid"
+        )
+        if needs_embedding:
+            # 同一企业正文只向量化一次，供后续所有规则复用
+            _company_fragments_and_vectors(
                 pages_by_company[company.id],
-                llm_provider=llm_provider,
-                embedding_provider=embedding_provider,
-                review_prompt=review_prompt,
+                embedding_provider,
+                embedding_cache,
+                company.id,
             )
+
+    llm_tasks: list[tuple[object, str, str]] = []
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        for rule in rules:
+            snapshot = _RuleSnapshot(rule) if rule.check_kind in llm_like_kinds else None
+            for company in companies:
+                pages = pages_by_company[company.id]
+                if snapshot is not None:
+                    future = executor.submit(
+                        _evaluate_llm_rule,
+                        snapshot,
+                        pages,
+                        llm_provider=llm_provider,
+                        embedding_provider=embedding_provider,
+                        review_prompt=review_prompt,
+                        embedding_cache=embedding_cache,
+                        cache_key=company.id,
+                    )
+                    llm_tasks.append((future, rule.id, company.id))
+                    continue
+                status, summary, bid_source, evidence = _evaluate(
+                    db,
+                    project,
+                    company,
+                    rule,
+                    pages,
+                    llm_provider=llm_provider,
+                    embedding_provider=embedding_provider,
+                    review_prompt=review_prompt,
+                    embedding_cache=embedding_cache,
+                    cache_key=company.id,
+                )
+                computed.append(
+                    {
+                        "rule_id": rule.id,
+                        "company_id": company.id,
+                        "status": status,
+                        "summary": _clip_summary(summary),
+                        "bid_source": bid_source,
+                        "evidence_json": evidence,
+                    }
+                )
+        for future, rule_id, company_id in llm_tasks:
+            status, summary, bid_source, evidence = future.result()
             computed.append(
                 {
-                    "rule_id": rule.id,
-                    "company_id": company.id,
+                    "rule_id": rule_id,
+                    "company_id": company_id,
                     "status": status,
                     "summary": _clip_summary(summary),
                     "bid_source": bid_source,

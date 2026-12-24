@@ -222,9 +222,11 @@ def test_llm_connection(
     endpoint = options.endpoint.strip() or str(config.get("llm_endpoint") or "").strip()
     model = options.model.strip() or str(config.get("llm_model") or "").strip()
     api_key = _resolve_secret(options.api_key, config.get("llm_api_key"))
-    reasoning_effort = (options.reasoning_effort or "").strip().lower() or str(
-        config.get("llm_reasoning_effort") or ""
-    ).strip().lower()
+    reasoning_effort = (
+        options.reasoning_effort.strip().lower()
+        if options.reasoning_effort is not None
+        else str(config.get("llm_reasoning_effort") or "").strip().lower()
+    )
     timeout = int(
         options.timeout_seconds
         or config.get("llm_timeout_seconds")
@@ -466,6 +468,13 @@ def _database_target_payload(payload: DatabaseConnectionTest) -> dict:
     }
 
 
+def _process_boot_id() -> str:
+    """当前 API 进程的启动标识，供前端区分重启前后的 /health 响应。"""
+    from app.main import PROCESS_BOOT_ID
+
+    return PROCESS_BOOT_ID
+
+
 def _audit_database(
     db: Session,
     user: User,
@@ -499,10 +508,11 @@ def get_database_config(
     db: Session = Depends(get_db),
     user: User = Depends(require_admin),
 ) -> dict:
-    """当前生效数据库连接信息（管理员）；密码只回传是否已配置。"""
-    payload = _current_database_payload()
-    _audit_database(db, user, "database_view", after=payload)
-    return payload
+    """当前生效数据库连接信息（管理员）；密码只回传是否已配置。
+
+    只读接口，不写入变更审计日志（与 ``GET /system/rules`` 保持一致）。
+    """
+    return _current_database_payload()
 
 
 @router.post("/database/test")
@@ -595,6 +605,7 @@ def update_database_config(
         "restarting": restarting,
         "message": message,
         "config": after,
+        "boot_id": _process_boot_id(),
     }
 
 
@@ -625,7 +636,12 @@ def reset_database_config(
         if restarting
         else "已恢复默认数据库配置，请手动重启服务生效。"
     )
-    return {"ok": True, "restarting": restarting, "message": message}
+    return {
+        "ok": True,
+        "restarting": restarting,
+        "message": message,
+        "boot_id": _process_boot_id(),
+    }
 
 
 # --------------------------------------------------------------------------- 操作日志

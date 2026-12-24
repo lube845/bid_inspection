@@ -189,7 +189,7 @@ def test_settings_oa_defaults_match_voxaudit():
     assert loaded.oa_auth_enabled is False
 
 
-def test_auth_config_endpoint_does_not_leak_secret(monkeypatch):
+def test_auth_config_endpoint_does_not_leak_secret(db, monkeypatch):
     from app.main import app
 
     monkeypatch.setattr(settings, "oa_base_url", OA_BASE)
@@ -202,7 +202,7 @@ def test_auth_config_endpoint_does_not_leak_secret(monkeypatch):
     assert OA_BASE not in response.text
 
 
-def test_auth_config_endpoint_disabled(monkeypatch):
+def test_auth_config_endpoint_disabled(db, monkeypatch):
     from app.main import app
 
     monkeypatch.setattr(settings, "oa_base_url", "")

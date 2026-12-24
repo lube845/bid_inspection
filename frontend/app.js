@@ -5112,7 +5112,7 @@ async function renderSystemDatabasePanel(container, dimNav) {
         body: { ...collect(), auto_restart: true },
       }), "保存中…");
     } catch (error) { toast(error.message, "error"); return; }
-    if (result?.restarting) await handleDatabaseRestart(container);
+    if (result?.restarting) await handleDatabaseRestart(container, result?.boot_id);
     else {
       toast(result?.message || "数据库配置已保存", "success");
       renderSystemRules(container);
@@ -5135,7 +5135,7 @@ async function renderSystemDatabasePanel(container, dimNav) {
         body: { auto_restart: true },
       }), "处理中…");
     } catch (error) { toast(error.message, "error"); return; }
-    if (result?.restarting) await handleDatabaseRestart(container);
+    if (result?.restarting) await handleDatabaseRestart(container, result?.boot_id);
     else {
       toast(result?.message || "已恢复默认数据库配置", "success");
       renderSystemRules(container);
@@ -5143,8 +5143,8 @@ async function renderSystemDatabasePanel(container, dimNav) {
   });
 }
 
-/* 服务自动重启：先等 2 秒避开旧进程，再轮询 /health 最多 45 秒 */
-async function handleDatabaseRestart(container) {
+/* 服务自动重启：先记下旧进程 boot_id，再等 2 秒并轮询 /health 最多 45 秒 */
+async function handleDatabaseRestart(container, oldBootId = null) {
   const status = $("#db-restart-status", container);
   const controls = $$("input, select, button", container);
   controls.forEach((el) => { el.disabled = true; });
@@ -5153,16 +5153,33 @@ async function handleDatabaseRestart(container) {
     status.innerHTML = `<span class="spinner" aria-hidden="true"></span><span>服务重启中，请稍候…</span>`;
   }
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const readBootId = async () => {
+    try {
+      const response = await fetch("/health", { cache: "no-store" });
+      if (!response.ok) return null;
+      const data = await response.json();
+      return data && data.boot_id ? String(data.boot_id) : null;
+    } catch (_) { return null; }
+  };
+  if (!oldBootId) oldBootId = await readBootId();
   await sleep(2000);
   const deadline = Date.now() + 45000;
   while (Date.now() < deadline) {
     try {
       const response = await fetch("/health", { cache: "no-store" });
       if (response.ok) {
-        toast("服务已重启，请重新登录", "success");
-        logout();
-        if (location.hash !== "#/login") location.hash = "#/login";
-        return;
+        let newBootId = null;
+        try {
+          const data = await response.json();
+          if (data && data.boot_id) newBootId = String(data.boot_id);
+        } catch (_) { /* 非 JSON 响应按旧逻辑处理 */ }
+        const restarted = !oldBootId || (newBootId && newBootId !== oldBootId);
+        if (restarted) {
+          toast("服务已重启，请重新登录", "success");
+          logout();
+          if (location.hash !== "#/login") location.hash = "#/login";
+          return;
+        }
       }
     } catch (_) { /* 重启期间短暂连接失败属于预期 */ }
     await sleep(2000);
@@ -5208,6 +5225,9 @@ async function renderSystemRules(container) {
     return rows ? `<section class="rule-group${wide}"><h3>${esc(group.title)}</h3><dl class="kv">${rows}</dl></section>` : "";
   }).join("");
 
+  const ocrCredentialReady = params.ocr_provider === "http"
+    ? Boolean(params.ocr_endpoint)
+    : Boolean(params.baidu_api_key);
   const ocrPanel = systemRuleDim === "ocr" ? `
     <div class="rule-switch-row">
       <label class="switch">
@@ -5219,7 +5239,7 @@ async function renderSystemRules(container) {
     <div class="rule-ocr-bar">
       <span class="small">调用方式 <strong>${esc(params.ocr_provider === "http" ? "外部 OCR 容器（HTTP）" : "百度智能云 OCR")}</strong></span>
       <span class="spacer"></span>
-      <span class="small muted">凭据 ${params.baidu_api_key ? "已配置" : "未配置"}</span>
+      <span class="small muted">凭据 ${ocrCredentialReady ? "已配置" : "未配置"}</span>
       <span class="small muted">单次上限 ${num(params.ocr_max_file_mb, 6)} MB</span>
       ${isAdmin ? `<button type="button" class="btn small" id="ocr-test">${icon("refresh")}测试连接</button>` : ""}
     </div>` : "";
@@ -5589,6 +5609,17 @@ function openRuleVersionModal(dimension, data, container) {
     input.placeholder = "保存后将清空该凭据";
     button.disabled = true;
   }));
+
+  $$("[data-kind=secret]", modal.root).forEach((input) => {
+    const clearButton = input.closest("label")?.querySelector("[data-clear-secret]");
+    const originalPlaceholder = input.placeholder;
+    input.addEventListener("input", () => {
+      if (!input.value.trim()) return;
+      delete input.dataset.cleared;
+      input.placeholder = originalPlaceholder;
+      if (clearButton) clearButton.disabled = false;
+    });
+  });
 
   /* 提交前逐项校验：空值、非数值、越界都当场指出，不让坏阈值落库 */
   const validate = (payload) => {

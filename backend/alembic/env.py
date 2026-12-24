@@ -28,11 +28,11 @@ target_metadata = Base.metadata
 def _database_url() -> str:
     """优先使用调用方显式设置的 URL（测试 / 多库运维），否则取应用配置。
 
-    ConfigParser 会把 % 当插值语法，URL 里的 % 需要转义。
+    URL 中含 URL 编码字符（例如密码里的 ``%40``）时原样传给 SQLAlchemy，
+    不要再做 ConfigParser 的 ``%`` 双重转义。
     """
     configured = config.get_main_option("sqlalchemy.url", None)
-    url = configured or get_effective_database_url()
-    return url.replace("%", "%%")
+    return configured or get_effective_database_url()
 
 
 def run_migrations_offline() -> None:

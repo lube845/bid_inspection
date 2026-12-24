@@ -485,6 +485,23 @@ def test_llm_connection_test_reasoning_effort_uses_unbounded_tokens(db, monkeypa
     assert calls[1]["body"]["reasoning_effort"] == "low"
 
 
+def test_llm_connection_test_explicit_empty_reasoning_effort_disables_saved(db, monkeypatch):
+    _enable_llm(db, reasoning_effort="max")
+    calls = _mock_llm_reply(monkeypatch, "OK")
+
+    with TestClient(app) as client:
+        headers = _login(client)
+        response = client.post(
+            "/api/v1/system/llm/test",
+            headers=headers,
+            json={"reasoning_effort": ""},
+        )
+    assert response.status_code == 200, response.text
+    assert len(calls) == 1
+    assert "reasoning_effort" not in calls[0]["body"]
+    assert calls[0]["body"]["max_tokens"] == 64
+
+
 def test_llm_connection_test_failure_returns_400_and_audits(db, monkeypatch):
     _enable_llm(db)
 

@@ -300,12 +300,11 @@ def build_llm_provider(config: dict | None = None) -> HttpLLMProvider | None:
     api_key = str(
         _config_value(config, "llm_api_key", settings.llm_api_key) or ""
     ).strip()
-    reasoning_effort = str(
-        _config_value(
-            config, "llm_reasoning_effort", settings.llm_reasoning_effort
-        )
-        or ""
-    ).strip().lower()
+    # 显式空字符串表示关闭推理强度，不能当作「未配置」回退到 .env 默认值。
+    raw_reasoning_effort = config.get("llm_reasoning_effort", None)
+    if raw_reasoning_effort is None:
+        raw_reasoning_effort = settings.llm_reasoning_effort
+    reasoning_effort = str(raw_reasoning_effort or "").strip().lower()
     timeout = _config_value(
         config, "llm_timeout_seconds", settings.llm_timeout_seconds
     )
